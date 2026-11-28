@@ -67,6 +67,21 @@
 | audit A-02/A-06/A-19/A-22 | да | берёт из Anima |
 | checkpoint индекса | 0.5 | да |
 
-## 7. Совместимость
+## 7. Маппинг каталогов Nemeq ↔ поля Anima (по SDD v0.5 §8, строки 95–101)
+
+SDD v0.5 §8: строка 95 — «## 8. Память», 97 — `zikru-zi`, 98 — `zikru-su`, 99 — `data/epishu/<id>/atoms`, 101 — `read-after-sync`/classification.
+
+| Nemeq | Anima | Правило |
+|---|---|---|
+| `zikru-zi/*` (самознание, без ПД) | `memory_kind=self`, `classification=internal` | `personal/sealed` запрещены в zi (код 1) |
+| `zikru-su/*` (ПД пользователя) | `memory_kind=user`, `classification=personal` | по умолчанию скрыто из `recall` (нужен `--include-personal`) |
+| `data/epishu/<id>/atoms` | `memory_kind=fact`, `classification=internal` | обычные факты |
+| `claims`, `settlement`, `traces` | `claim_check`, `settle`, UL/OB | не атомы, не в recall |
+| `classification` (SDD §8:101) | `public/internal/personal/sealed` | наследуется на summary/chunks/embeddings |
+| `read-after-sync` | `version` + `changes --since` | барьер: `recall --min-version` |
+
+Правило переноса: при импорте атома из Nemeq в Anima каталог-источник задаёт `memory_kind`; обратно — `self→zikru-zi`, `user→zikru-su`, `fact→atoms`.
+
+## 8. Совместимость
 
 Старые атомы без новых полей читаются как `memory_kind=fact`, `classification=internal` — миграция не требуется.
