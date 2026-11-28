@@ -34,3 +34,14 @@ taskboard.py list [--status done]
 ## Дальше
 - Интеграция с Libbu (очередь + capabilities).
 - Event log → JetStream при нескольких узлах.
+
+## Интеграция с Libbu (минимальная)
+
+1. **Вход:** apiserver принимает задачу → `taskboard.add` (или объект `Task` в API).
+2. **Gate:** перед `claim` — `authorize(agent, tool=taskboard, effect=claim)`; `deny` → 403.
+3. **Lease:** Libbu выдаёт lease; `heartbeat` продлевает; истёкший — перевыдача по `reap`.
+4. **Приёмка:** `complete` → `review`; verifier (не исполнитель) вызывает `accept`; для необратимого эффекта — `settle` + HITL.
+5. **Trace:** события taskboard + `settle`/UL связаны `task_id`.
+6. **Sync:** `zone_version` при записи результата; `changes --since` для проекций.
+
+**DoD интеграции:** 5 задач проходят путь `queued→running→review→done`; отказ gate/lease/deps виден; повторная доставка не создаёт второй задачи (idempotency key).
