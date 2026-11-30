@@ -104,7 +104,7 @@
 |---|---|---|
 | `sweep` | `stale` по TTL | обратимо |
 | `evict` | архив (`archived`), скрыт из recall | обратимо |
-| `forget --hard` | удаление атома + индекса + дневника; в WAL tombstone `purged` **без исходного `value`** (сохраняются `page_id`; при `--keep-wal` — также `value_sha256` и `reason`) | **необратимо** |
+| `forget --hard` | удаление атома + индекса + дневника. **По умолчанию** — content-free tombstone `purged` (только `page_id`). **С `--keep-wal`** очистка WAL пропускается: остаётся исходная запись `forget` без raw `value` (`page_id`, `value_sha256`, `reason`). Каскадный `purged` из sync — `reason=sync-delete` | **необратимо** |
 | `erase_canary` | прибор: где остался маркер после hard-delete | диагностика |
 
 **Синхронизация удалений:** `export-changes` включает `forget`/`purged`
