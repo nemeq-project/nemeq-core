@@ -22,7 +22,7 @@
 | `source_class` | `primary/secondary/computed` | доверие к источнику |
 | `verified_at` | ISO | когда проверено |
 | `as_of` | ISO (дата) | к какому моменту факт |
-| `status` | `fact/hypothesis/stale/retired` | зрелость |
+| `status` | `fact/hypothesis/stale/archived` | зрелость |
 | `ttl` | дни/ISO | срок жизни |
 | `confidence` | 0..1 | уверенность |
 | `supersedes` | `page_id` | предыдущая версия факта |
