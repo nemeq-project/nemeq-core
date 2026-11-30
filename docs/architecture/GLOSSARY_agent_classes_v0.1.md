@@ -16,10 +16,10 @@
 
 | Термин | Перевод | Определение |
 |---|---|---|
-| **Epishu (Agent)** | «агент» | Зонтичное понятие: любой запущенный агент, встроенный или установленный. Объединяет два класса ниже. |
-| **Subur (Servant)** | «слуга», «прислужник» (аккад. *ṣuḫāru / ṣubāru*) | **Служебный агент.** `init`, `reu`, `adannu`, `capd`, `massaru`, `himem`, `llm-gateway`. Не имеет `anima` и `zikru`, но имеет service identity. Живёт на слое 4 вместе с Libbu. |
+| **Epishu (Agent)** | «агент» | Зонтичное понятие для двух классов ниже. Уточняет `HUMAN_OVERVIEW.md:11`: формула «душа + тело» относится к целевому Awilu; Subur — служебный агент без Zi (допускается `zikru-su`), с минимальным qatum (`SDD_nemeq_v0.4.md:32`). |
+| **Subur (Servant)** | «слуга», «прислужник» (аккад. *ṣuḫāru / ṣubāru*) | **Служебный агент.** `init`, `reu`, `adannu`, `capd`, `massaru`, `himem`, `llm-gateway`. Не имеет `anima` и `zikru-zi`; `zikru-su` допускается (`SDD_nemeq_v0.4.md:32`). Имеет service identity и минимальный qatum. Живёт на слое 4 вместе с Libbu. |
 | **Awilu (Person)** | «человек», «свободный» (аккад. *awīlum*) | **Целевой агент.** `anima` + тело + инкарнация. Имеет сон, смерть, продажу. Живёт на слое 5. Противоположность Subur: у него есть душа, а не только обязанность. |
-| **Kalam (Realm)** | «страна», «земля» (шумер. *kalam*) | **Инстанс Libbu на одной ОС.** Живёт как slice: `libbu.slice/kalam-<id>.slice` с вложенными `libbu`, `subur/<svc>`, `awilu/incarnation-<id>`. |
+| **Kalam (Realm)** | «страна», «земля» (шумер. *kalam*) | **Инстанс Libbu на одной ОС.** Живёт как systemd-срез: unit `kalam-<id>.slice` с `Slice=libbu.slice` (путь в дереве — `libbu.slice/kalam-<id>.slice`); внутри — `libbu`, `subur/<svc>`, `awilu/incarnation-<id>`. |
 
 ## 3. Модель слоёв (ARCHITECTURE.md, слой 4)
 
