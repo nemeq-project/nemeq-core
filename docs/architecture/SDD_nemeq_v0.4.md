@@ -54,7 +54,8 @@ Fencing: durable bump epoch → kill cgroup (оптимизация) → wait em
 - WAL `/var/nemeq/epishu/<id>/wal/<yyyymmdd>.jsonl`; atoms `/var/nemeq/epishu/<id>/atoms/`; index `/var/nemeq/epishu/<id>/state/{memory-index.json,fts.jsonl,hot.json}`; claims/settlement `/var/nemeq/epishu/<id>/*.jsonl` (epoch в записи); traces `/var/nemeq/epishu/<id>/traces/<task_id>/steps.jsonl`; raw off/debug; UL `/var/nemeq/data/upstream_log/<YYYY-MM>/`; OB `/var/nemeq/epishu/<id>/observability_log/<YYYY-MM>/`; archive per epishu.
 - L0/L1/L2 генерируются из zikru; **ПД только в `zikru-su`** (контур-специфичное, включая IP).
 
-**Контракт полей и маршрутизации:** `docs/architecture/MEMORY_MODEL_ZIKRU.md`
+**Контракт полей и маршрутизации:** `nemeq-runtime` → `docs/MEMORY_MODEL_ZIKRU.md`
+(http://192.168.96.51:8090/nemeq-project/anima-runtime/src/branch/main/docs/MEMORY_MODEL_ZIKRU.md)
 (Nemeq runtime 2.0): атом и страница, слои `self/user/fact`, классы
 `public/internal/personal/sealed`, правила zi/su, коды отказа, sync удалений,
 бюджет токенов. При расхождении с этим разделом источник истины — модель.
