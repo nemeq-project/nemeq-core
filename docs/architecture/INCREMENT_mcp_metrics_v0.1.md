@@ -5,7 +5,7 @@
 **Слой:** ядро (управление, без семантики агентов)
 **Относится к:** `README.md` (шесть примитивов, детерминизм); `docs/architecture/ARCH_SERVICES_v0.1.md:13` (exporter `:9101`); `agents/capd.py` (реестр qatum); `nemeq-harness` (llm-gateway, контракт `/v1/call`).
 
-**Изменения v0.1 → v0.2:** закрыты 12 блокеров ревью 30.11 — убраны несуществующие ссылки (AAL, `spec/00-glossary.md`), исправлена ложная ссылка на P-01, права переведены на `capd`, учтён существующий `Metrics` в apiserver, транспорты подтверждены замером, тесты разделены на unit/integration, метрики получили типы, `register` больше не принимает capabilities, `spawn` не возвращает pid, добавлены инварианты и решения по §7.
+**Изменения v0.2 → v0.3:** добавлены MCP-09 (аутентификация, секреты, endpoint-политика), интерфейс экспортера (scrape apiserver `/metrics`, mapping `nq_api_* → nq_core_*`), MCP-I02 помечен skip без `DSH_ENDPOINT`, тесты MCP-T09/T10, MET-T05, мутант M-4. **Изменения v0.1 → v0.2:** закрыты 12 блокеров ревью 30.11 — убраны несуществующие ссылки (AAL, `spec/00-glossary.md`), исправлена ложная ссылка на P-01, права переведены на `capd`, учтён существующий `Metrics` в apiserver, транспорты подтверждены замером, тесты разделены на unit/integration, метрики получили типы, `register` больше не принимает capabilities, `spawn` не возвращает pid, добавлены инварианты и решения по §7.
 
 ---
 
@@ -173,7 +173,24 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 **Мутант:** вписать вызов провайдера напрямую в `mcp/` → MCP-T08 падает.
 
+### MCP-09. Аутентификация, секреты и политика endpoint
+
+**Норма:** подключение MCP-хоста к агенту — только по TLS (или loopback) с токеном агента.
+
+| Что | Правило |
+|---|---|
+| Секрет агента | `/etc/nemeq/secrets/agents/<id>.token`, права `0600`, владелец `nemeq`; в конфиг и БД не попадает |
+| Передача | `Authorization: Bearer <token>`; TLS-сертификат проверяется по CA, `verify=on`; отключение проверки запрещено |
+| `agent_register.endpoint` | только схема `http`/`https`; хост резолвится и сверяется с allowlist CIDR; редиректы запрещены; DNS-pinning — проверка IP после резолва (защита от rebinding) |
+| Запрещённые адреса | `169.254.169.254`, link-local, multicast; loopback — только при явном флаге `local=true` |
+| Утечки | токен не пишется в audit, `agent_logs`, `agent_metrics`; при выдаче логов — маскирование `Bearer …` и `token=…` |
+
+**Проверка:** `agent_register` с `file://` или адресом вне allowlist → `400 EndpointRejected`; токен не встречается в audit и `/metrics`; TLS с неверным CA → отказ подключения.
+
+**Мутант:** убрать allowlist endpoint в `agent_register` → MCP-T09 падает.
+
 ---
+
 
 ## 3. Часть B: NQ-CORE-METRICS
 
@@ -186,6 +203,8 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 | Порт | `9101` |
 
 **Источник истины — один:** встроенный `Metrics` в `apiserver` (`apiserver/server.py:25`). Экспортер читает те же счётчики и отдаёт их на `:9101`; второго реестра нет.
+
+**Интерфейс чтения:** экспортер — отдельный процесс, который scrape'ит `https://127.0.0.1:8448/metrics` (mTLS-клиент, сертификат из `~/.nmeq/pki`), парсит Prometheus-текст и переименовывает по таблице `nq_api_* → nq_core_*`. Собственных счётчиков он не заводит; `agent_*` из MCP добавляются в тот же `Metrics` через API, а не в экспортере.
 
 **Миграция имён:** `nq_api_requests_total` и `nq_api_errors_total` не удаляются. На переходный период они отдаются рядом с `nq_core_*`; удаление — отдельным решением после подключения live. Демо на `192.168.96.30:9101` (`NEMEQ_MODE=demo`, префикс `nemeq_`) выключается в тот же момент.
 
@@ -238,7 +257,7 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 **Норма:** экспортер — часть `nemeq-core` (`metrics/`, отдельно от `mcp/`), читает `Metrics` apiserver; не внешний скрипт.
 
-**Проверка:** есть entrypoint `python -m nemeq_core.metrics` (или `metrics/exporter.py`) и тест, который поднимает его на порту 0 и читает `/metrics`; проверка по имени файла (`ls-files metrics`) недостаточна и не используется.
+**Проверка:** entrypoint `python -m nemeq_core.metrics --scrape-url https://127.0.0.1:8448/metrics --listen :9101`; тест поднимает фейковый apiserver с `nq_api_requests_total` и проверяет, что экспортер отдаёт `nq_core_*` с тем же значением; проверка по имени файла (`ls-files metrics`) недостаточна и не используется.
 
 **Мутант:** удалить entrypoint экспортера → тест запуска падает.
 
@@ -258,17 +277,20 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 | MCP-T06 | Неизвестный агент | `AgentUnknown`, не исключение |
 | MCP-T07 | Версия MCP | несовпадение → падение теста |
 | MCP-T08 | LLM через gateway | без `llm.call` → `QatumDenied`; в `mcp/` нет ключей |
+| MCP-T09 | Endpoint-политика | `file://`, адрес вне allowlist, metadata-IP → `400 EndpointRejected` |
+| MCP-T10 | Утечка секрета | токен агента отсутствует в audit, логах и `/metrics` |
 | MET-T01 | `/metrics` | валидный формат, парсер проходит (без `promtool`) |
 | MET-T02 | Запрещённые лейблы | парсер находит `session_id`/`request_id` → падение |
 | MET-T03 | ПД в метриках | нет имён/путей пользователя |
 | MET-T04 | Типы | `_total` только у counter; histogram имеет `_bucket/_sum/_count` |
+| MET-T05 | Интерфейс экспортера | scrape apiserver `/metrics`, `nq_api_*` → `nq_core_*` с тем же значением |
 
 **Integration (`@pytest.mark.integration`, не в CI):**
 
 | ID | Тест | Критерий |
 |---|---|---|
 | MCP-I01 | `agent_prompt` через OpenCode `:4096` | ответ получен |
-| MCP-I02 | `agent_prompt` через DSH (endpoint из env) | ответ получен |
+| MCP-I02 | `agent_prompt` через DSH | только при заданном `DSH_ENDPOINT`; иначе `skip` (endpoint из `a-ocode` не подтверждён: 3080/3081 — 000, nginx 8081 — 302) |
 
 **Мутанты (обязательны):**
 
@@ -277,6 +299,7 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 | M-1 | убрать проверку capability в MCP | **MCP-T05 падает** |
 | M-2 | добавить `session_id` в лейбл | **MET-T02 падает** |
 | M-3 | вызвать LLM напрямую из адаптера | **MCP-T08 падает** |
+| M-4 | убрать allowlist endpoint в `agent_register` | **MCP-T09 падает** |
 
 ---
 
@@ -350,4 +373,4 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 ---
 
-**Конец инкремента. Требования MCP-01…MCP-08, MET-01…MET-04. Unit-тесты 12, integration 2, мутанты 3.**
+**Конец инкремента. Требования MCP-01…MCP-09, MET-01…MET-04. Unit-тесты 15, integration 2 (MCP-I02 — skip без endpoint), мутанты 4.**
