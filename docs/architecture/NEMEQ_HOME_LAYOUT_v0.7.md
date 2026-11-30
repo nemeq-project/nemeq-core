@@ -2,7 +2,7 @@
 
 **Дата:** 2026-11-30 · **Статус:** черновик к ревью · **Автор:** Верста
 **Заменяет:** v0.6
-**Изменения v0.7:** добавлен `var/context/` (Context Store, см. `INCREMENT_context_store_v0.1.md`); `var/context/` исключён из `store_digest` как изменчивое рабочее состояние; исправлено исключение локов в digest (`var/locks/*.lock` вместо несуществующего `var/.nemeq-store.*.lock`); миграция копирует контекст отдельным правилом со своей сверкой.
+**Изменения v0.7:** добавлен `var/context/` (Context Store, см. `INCREMENT_context_store_v0.1.md`); `var/context/` исключён из `store_digest` как изменчивое рабочее состояние; исправлено исключение локов в digest (`var/locks/*.lock` вместо несуществующего `var/.nemeq-store.*.lock`); миграция копирует контекст отдельным правилом и сверяет его через `context_digest`.
 **Затрагивает:** SDD v0.5 §4, TEXTSTORE v0.3.x, ARCH_SERVICES v0.1, `massaru/layout.py`, `nqctl`, `apiserver`, `massaru/cli.py`
 
 **Проверено инструментами:** `crit_lint.py` (0 нарушений) и `metamutant.py` (selftest PASS, SKIP=отказ, есть `--coverage`).
@@ -611,7 +611,7 @@ metadata_digest = sha256 по (relpath, mode&0o7777, uid, gid)
 
 ### 7.8 Anchor и WAL
 
-Копируется явно: `store/`, `var/epishu/`, `var/state/`, `var/data/`, `var/context/`, `anchor*`. Контекст сверяется не через `store_digest`, а по своей цепочке: `meta.last_hash` и манифест сегментов (SHA256 каждого файла) до и после копирования. Расхождение → код 10 с указанием сессии и сегмента. `fsck` источника — strict. Непустой хвост WAL → код 6; `--recover` реплеит WAL в staging, digest сравнивается **после** реплея.
+Копируется явно: `store/`, `var/epishu/`, `var/state/`, `var/data/`, `var/context/`, `anchor*`. Контекст сверяется не через `store_digest`, а через отдельный `context_digest`: по каждой сессии манифест `{session_id, epoch, commit_seq, last_hash, bytes, segments[{name, sha256, bytes}]}` считается по источнику до копирования и по staging после. Расхождение → код 10 с пометкой `context` и указанием сессии и сегмента. Удаление `snapshot.json`/`*.idx.jsonl` в staging расхождением не является (производные). `fsck` источника — strict. Непустой хвост WAL → код 6; `--recover` реплеит WAL в staging, digest сравнивается **после** реплея.
 
 **Мутант [M-7.8-a]:** оставить оборванную транзакцию в источнике → `migrate` отказывает с кодом 6 и перечнем.
 
