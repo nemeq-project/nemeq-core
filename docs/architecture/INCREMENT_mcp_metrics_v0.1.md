@@ -5,7 +5,7 @@
 **Слой:** ядро (управление, без семантики агентов)
 **Относится к:** `README.md` (шесть примитивов, детерминизм); `docs/architecture/ARCH_SERVICES_v0.1.md:13` (exporter `:9101`); `agents/capd.py` (реестр qatum); `nemeq-harness` (llm-gateway, контракт `/v1/call`).
 
-**Изменения v0.2 → v0.3:** добавлены MCP-09 (аутентификация, секреты, endpoint-политика), интерфейс экспортера (scrape apiserver `/metrics`, mapping `nq_api_* → nq_core_*`), MCP-I02 помечен skip без `DSH_ENDPOINT`, тесты MCP-T09/T10, MET-T05, мутант M-4. **Изменения v0.1 → v0.2:** закрыты 12 блокеров ревью 30.11 — убраны несуществующие ссылки (AAL, `spec/00-glossary.md`), исправлена ложная ссылка на P-01, права переведены на `capd`, учтён существующий `Metrics` в apiserver, транспорты подтверждены замером, тесты разделены на unit/integration, метрики получили типы, `register` больше не принимает capabilities, `spawn` не возвращает pid, добавлены инварианты и решения по §7.
+**Изменения v0.3 → v0.4:** `http` только для loopback (`local=true`), `local` добавлен в схему `agent_register`, соединение по проверенному IP (anti-rebinding), экспортер читает loopback `http://127.0.0.1:8448/metrics` (mTLS — на nginx, apiserver не меняется). **Изменения v0.2 → v0.3:** добавлены MCP-09 (аутентификация, секреты, endpoint-политика), интерфейс экспортера (scrape apiserver `/metrics`, mapping `nq_api_* → nq_core_*`), MCP-I02 помечен skip без `DSH_ENDPOINT`, тесты MCP-T09/T10, MET-T05, мутант M-4. **Изменения v0.1 → v0.2:** закрыты 12 блокеров ревью 30.11 — убраны несуществующие ссылки (AAL, `spec/00-glossary.md`), исправлена ложная ссылка на P-01, права переведены на `capd`, учтён существующий `Metrics` в apiserver, транспорты подтверждены замером, тесты разделены на unit/integration, метрики получили типы, `register` больше не принимает capabilities, `spawn` не возвращает pid, добавлены инварианты и решения по §7.
 
 ---
 
@@ -77,7 +77,7 @@ nemeq-core/
 | DSH relay | TLS-плагин web-профиля | `:443` (домен), не `:3443` | — | `:3443` не отвечает; relay ≠ DSH API |
 | Hermes | HTTP API | `192.168.96.17:8443` | 400 на GET | API: ждёт POST на конкретный путь, 400 — норма |
 
-**Требование:** таблица транспортов в коде — данные, а не догадка. Каждая строка обязана иметь `probe` (команда) и `checked_at`.
+**Требование:** таблица транспортов в коде — данные, а не догадка. Каждая строка обязана иметь `probe` (команда) и `checked_at`. `local=true` обязателен для loopback-endpoint'ов и допустим только с `127.0.0.1`/`::1`.
 
 **Проверка:** `agent_prompt` через адаптер OpenCode даёт ответ; через адаптер DSH — ответ DSH.
 
@@ -90,7 +90,7 @@ nemeq-core/
 | Tool | Вход | Выход |
 |---|---|---|
 | `agent_list` | — | `[{id, type, transport, state}]` |
-| `agent_register` | `{id, type, transport, endpoint}` | `{id}` |
+| `agent_register` | `{id, type, transport, endpoint, local?}` | `{id}` |
 | `agent_spawn` | `{id, incarnation?}` | `{incarnation, generation, state}` |
 | `agent_prompt` | `{id, text, timeout_s?}` | `{text, tokens, duration_ms}` |
 | `agent_prompt_async` | `{id, text}` | `{job_id}` |
@@ -180,12 +180,12 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 | Что | Правило |
 |---|---|
 | Секрет агента | `/etc/nemeq/secrets/agents/<id>.token`, права `0600`, владелец `nemeq`; в конфиг и БД не попадает |
-| Передача | `Authorization: Bearer <token>`; TLS-сертификат проверяется по CA, `verify=on`; отключение проверки запрещено |
-| `agent_register.endpoint` | только схема `http`/`https`; хост резолвится и сверяется с allowlist CIDR; редиректы запрещены; DNS-pinning — проверка IP после резолва (защита от rebinding) |
+| Передача | `Authorization: Bearer <token>`; вне loopback — только `https`, TLS проверяется по CA (`verify=on`), отключение проверки запрещено; `http` разрешён исключительно для `127.0.0.1`/`::1` при `local=true` |
+| `agent_register.endpoint` | только `https` (или `http` для loopback при `local=true`); хост резолвится один раз, IP сверяется с allowlist CIDR; редиректы запрещены; соединение выполняется **на проверенный IP** (connect по IP, `Host`/SNI — имя), повторный резолв при соединении запрещён (anti-rebinding) |
 | Запрещённые адреса | `169.254.169.254`, link-local, multicast; loopback — только при явном флаге `local=true` |
 | Утечки | токен не пишется в audit, `agent_logs`, `agent_metrics`; при выдаче логов — маскирование `Bearer …` и `token=…` |
 
-**Проверка:** `agent_register` с `file://` или адресом вне allowlist → `400 EndpointRejected`; токен не встречается в audit и `/metrics`; TLS с неверным CA → отказ подключения.
+**Проверка:** `agent_register` с `file://`, `http` вне loopback или адресом вне allowlist → `400 EndpointRejected`; `local=true` с не-loopback → `400`; токен не встречается в audit и `/metrics`; TLS с неверным CA → отказ подключения.
 
 **Мутант:** убрать allowlist endpoint в `agent_register` → MCP-T09 падает.
 
@@ -204,7 +204,7 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 **Источник истины — один:** встроенный `Metrics` в `apiserver` (`apiserver/server.py:25`). Экспортер читает те же счётчики и отдаёт их на `:9101`; второго реестра нет.
 
-**Интерфейс чтения:** экспортер — отдельный процесс, который scrape'ит `https://127.0.0.1:8448/metrics` (mTLS-клиент, сертификат из `~/.nmeq/pki`), парсит Prometheus-текст и переименовывает по таблице `nq_api_* → nq_core_*`. Собственных счётчиков он не заводит; `agent_*` из MCP добавляются в тот же `Metrics` через API, а не в экспортере.
+**Интерфейс чтения:** экспортер — отдельный процесс, который scrape'ит `http://127.0.0.1:8448/metrics` (loopback; apiserver — plain HTTP на `127.0.0.1`, mTLS обеспечивает nginx-фронт по `ARCH_SERVICES_v0.1.md:10`), парсит Prometheus-текст и переименовывает по таблице `nq_api_* → nq_core_*`. Изменений в apiserver не требуется. Собственных счётчиков он не заводит; `agent_*` из MCP добавляются в тот же `Metrics` через API, а не в экспортере.
 
 **Миграция имён:** `nq_api_requests_total` и `nq_api_errors_total` не удаляются. На переходный период они отдаются рядом с `nq_core_*`; удаление — отдельным решением после подключения live. Демо на `192.168.96.30:9101` (`NEMEQ_MODE=demo`, префикс `nemeq_`) выключается в тот же момент.
 
@@ -257,7 +257,7 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 **Норма:** экспортер — часть `nemeq-core` (`metrics/`, отдельно от `mcp/`), читает `Metrics` apiserver; не внешний скрипт.
 
-**Проверка:** entrypoint `python -m nemeq_core.metrics --scrape-url https://127.0.0.1:8448/metrics --listen :9101`; тест поднимает фейковый apiserver с `nq_api_requests_total` и проверяет, что экспортер отдаёт `nq_core_*` с тем же значением; проверка по имени файла (`ls-files metrics`) недостаточна и не используется.
+**Проверка:** entrypoint `python -m nemeq_core.metrics --scrape-url http://127.0.0.1:8448/metrics --listen :9101`; тест поднимает фейковый apiserver с `nq_api_requests_total` и проверяет, что экспортер отдаёт `nq_core_*` с тем же значением; проверка по имени файла (`ls-files metrics`) недостаточна и не используется.
 
 **Мутант:** удалить entrypoint экспортера → тест запуска падает.
 
