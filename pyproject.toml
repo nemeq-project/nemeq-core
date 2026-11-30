@@ -3,7 +3,7 @@ name = "nemeq-core"
 version = "0.1.0"
 description = "Libbu — deterministic kernel of Nemeq OS. Six primitives, nothing else."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "AGPL-3.0-only" }
 authors = [{ name = "Nemeq Project" }]
 dependencies = ["cryptography>=42"]
