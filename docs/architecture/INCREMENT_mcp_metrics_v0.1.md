@@ -1,48 +1,50 @@
-# Инкремент: MCP-управление внешними агентами + NQ-CORE-METRICS v0.1
+# Инкремент: MCP-управление внешними агентами + NQ-CORE-METRICS v0.2
 
 **Статус:** проект · **Дата:** 2026-11-30 · **Автор:** Верста
-**Основание:** решение владельца 2026-11-30 — MCP нужен в `nemeq-core` рядом с `apiserver`, не в `kernel`; REST сохраняется. Метрики: вариант А (`nq-core-metrics`, префикс `nq_core_`), состав уточняется отдельно.
+**Основание:** решение владельца 2026-11-30 — MCP нужен в `nemeq-core` рядом с `apiserver`, не в `kernel`; REST сохраняется. Метрики: вариант А (`nq-core-metrics`, префикс `nq_core_`), состав уточняется.
 **Слой:** ядро (управление, без семантики агентов)
-**Относится к:** AAL (граница Nemeq ↔ платформа) в `spec/00-glossary.md`; `ARCH_SERVICES_v0.1.md` (exporter `:9101`)
+**Относится к:** `README.md` (шесть примитивов, детерминизм); `docs/architecture/ARCH_SERVICES_v0.1.md:13` (exporter `:9101`); `agents/capd.py` (реестр qatum); `nemeq-harness` (llm-gateway, контракт `/v1/call`).
+
+**Изменения v0.1 → v0.2:** закрыты 12 блокеров ревью 30.11 — убраны несуществующие ссылки (AAL, `spec/00-glossary.md`), исправлена ложная ссылка на P-01, права переведены на `capd`, учтён существующий `Metrics` в apiserver, транспорты подтверждены замером, тесты разделены на unit/integration, метрики получили типы, `register` больше не принимает capabilities, `spawn` не возвращает pid, добавлены инварианты и решения по §7.
 
 ---
 
 ## 1. Назначение
 
-### 1.1. Что не закрыто
+**1.1. Что не закрыто**
 
 | Пробел | Следствие |
 |---|---|
 | Нет MCP | каждый внешний агент (OpenCode, DSH, Hermes) управляется своим протоколом; единого интерфейса нет |
-| Нет метрик в коде | `exporter :9101` заявлен в `ARCH_SERVICES_v0.1.md:13` и `SDD_nemeq_v0.5.md:52`, но в репозитории 0 файлов |
+| Метрики неполны | exporter `:9101` заявлен в `ARCH_SERVICES_v0.1.md:13` и `SDD_nemeq_v0.5.md:52`, но отдельного экспортера нет; в `apiserver/server.py:25-40` есть только встроенный `Metrics` с двумя счётчиками |
 | Нет спецификации метрик | имена и лейблы не зафиксированы, кардинальность не ограничена |
 
-### 1.2. Границы: REST и MCP сосуществуют
+**Точность формулировки:** не «0 файлов с metric» — в `apiserver/server.py` уже есть `class Metrics`, endpoint `/metrics` (формат `text/plain; version=0.0.4`) и счётчики `nq_api_requests_total`, `nq_api_errors_total`. Нет **отдельного экспортера** и **спецификации имён**. Демо-заглушка на `192.168.96.30:9101` отдаёт префикс `nemeq_` и режим `mode="demo"`.
 
-Оба протокола остаются. Разделение по назначению:
+**1.2. Границы: REST и MCP сосуществуют**
 
 | Плоскость | Протокол | Потребитель | Что управляет |
 |---|---|---|---|
 | **Ядро Nemeq** | REST `apiserver` | `nqctl`, ocmanager UI | `epishus`, `sessions`, `grants`, `quotas`, `models` |
 | **Внешние агенты** | **MCP** | оркестратор, Повелитель | запуск, задача, состояние, остановка агента |
 
-**Правило:** REST не управляет внешними агентами, MCP не управляет объектами ядра. Дублирования логики нет — оба слоя читают один store, но пишут в разные домены.
+**Правило:** REST не управляет внешними агентами, MCP не управляет объектами ядра. Оба слоя читают один store, но пишут в разные домены.
 
-### 1.3. Где живёт
+**1.3. Где живёт**
 
 Новый пакет **`mcp/`** рядом с `apiserver/`, **не в `kernel/`**.
-
-**Обоснование:** `README.md` фиксирует границу — «шесть примитивов, ничего кроме». MCP — уровень управления, а не примитив ядра. `kernel` остаётся неизменным.
 
 ```
 nemeq-core/
 ├── kernel/       # шесть примитивов (не трогаем)
-├── apiserver/    # REST control-plane ядра
+├── apiserver/    # REST control-plane ядра, встроенный Metrics
 ├── mcp/          # НОВОЕ: MCP-управление внешними агентами
+├── agents/       # epishu, capd (реестр прав) — переименование отдельно
 ├── massaru/      # пакеты и инстансы
-├── epishu/       # (переименование agents/ — отдельный инкремент)
 └── nqctl/        # CLI
 ```
+
+**Обоснование:** `README.md:11` — «Six primitives. Nothing else in the kernel». MCP — уровень управления, а не примитив.
 
 ---
 
@@ -55,7 +57,9 @@ nemeq-core/
 | **Nemeq** | MCP-хост: подключается к агентам, вызывает их |
 | **Внешний агент** | управляемый: OpenCode, DSH, Hermes, будущие |
 
-**Проверка:** `agent.list` возвращает зарегистрированных агентов с типом и состоянием.
+**Проверка:** `agent_list` возвращает зарегистрированных агентов с типом и состоянием.
+
+**Мутант:** убрать регистрацию агента из реестра → `agent_list` не возвращает его.
 
 ### MCP-02. Два пути подключения
 
@@ -64,30 +68,46 @@ nemeq-core/
 | Агент выставляет MCP-сервер | прямое подключение как MCP-клиент |
 | Агент MCP не умеет | **адаптер** внутри `mcp/`, переводящий MCP-вызов в родной протокол |
 
-**Известные транспорты (замерены 2026-11-30):**
+**Транспорты — замер 2026-11-30 (команда: `curl -sk -m 4 -o /dev/null -w '%{http_code}'`):**
 
-| Агент | Родной протокол | Endpoint |
-|---|---|---|
-| OpenCode | HTTP REST `/api/session/*` | `:4096` |
-| DSH | relay RPC | `:3443` |
-| Hermes | HTTP | `:8443` |
+| Агент | Родной протокол | Endpoint | Код | Примечание |
+|---|---|---|---|---|
+| OpenCode | HTTP REST `/api/session/*` | `10.64.104.85:4096` | 200 | подтверждён |
+| DSH (Луч/Дедал) | HTTP API | `10.64.104.132:3080` / `:3081` | 000 с `a-ocode`; 302 через nginx `:8081` | прямой доступ из чужой зоны закрыт |
+| DSH relay | TLS-плагин web-профиля | `:443` (домен), не `:3443` | — | `:3443` не отвечает; relay ≠ DSH API |
+| Hermes | HTTP API | `192.168.96.17:8443` | 400 на GET | API: ждёт POST на конкретный путь, 400 — норма |
 
-**Проверка:** `agent.prompt` через адаптер OpenCode даёт ответ агента; через адаптер DSH — ответ DSH.
+**Требование:** таблица транспортов в коде — данные, а не догадка. Каждая строка обязана иметь `probe` (команда) и `checked_at`.
+
+**Проверка:** `agent_prompt` через адаптер OpenCode даёт ответ; через адаптер DSH — ответ DSH.
+
+**Мутант:** подменить endpoint адаптера OpenCode на несуществующий → `agent_prompt` падает.
 
 ### MCP-03. Инструменты (tools)
 
+Имена — **snake_case**: `[a-z][a-z0-9_]{0,63}`. Точка (`agent.list`) не используется: часть клиентов (OpenAI function calling) допускает только `[a-zA-Z0-9_-]`.
+
 | Tool | Вход | Выход |
 |---|---|---|
-| `agent.list` | — | `[{id, type, transport, state}]` |
-| `agent.register` | `{id, type, transport, endpoint, capabilities}` | `{id}` |
-| `agent.spawn` | `{id}` | `{pid, state}` |
-| `agent.prompt` | `{id, text, timeout}` | `{text, tokens, duration}` |
-| `agent.status` | `{id}` | `{state, model, tokens, uptime}` |
-| `agent.stop` | `{id}` | `{state}` |
-| `agent.logs` | `{id, lines}` | `{lines[]}` |
-| `agent.metrics` | `{id}` | `{counters, gauges}` |
+| `agent_list` | — | `[{id, type, transport, state}]` |
+| `agent_register` | `{id, type, transport, endpoint}` | `{id}` |
+| `agent_spawn` | `{id, incarnation?}` | `{incarnation, generation, state}` |
+| `agent_prompt` | `{id, text, timeout_s?}` | `{text, tokens, duration_ms}` |
+| `agent_prompt_async` | `{id, text}` | `{job_id}` |
+| `agent_status` | `{id}` | `{state, model, tokens, uptime_s}` |
+| `agent_stop` | `{id}` | `{state}` |
+| `agent_logs` | `{id, lines}` | `{lines[]}` (≤500 строк, фильтр zikru-su) |
+| `agent_metrics` | `{id}` | `{counters, gauges}` без ПД и промптов |
 
-**Проверка:** каждый tool возвращает результат или типизированную ошибку; ни один не бросает исключение наружу.
+**Принципы:**
+- `agent_register` **не принимает** `capabilities`: права назначает только admin через `capd`. Иначе агент выдаёт их себе сам.
+- `agent_spawn` возвращает не `pid` (у контейнерных и удалённых агентов его нет), а `(incarnation, generation, state)` — идентичность по инварианту 2 процессной модели.
+- `agent_spawn` работает только для зарегистрированного epishu с манифестом; произвольный `id` → `AgentUnknown`.
+- Каждый tool возвращает результат или типизированную ошибку; наружу исключение не выходит.
+
+**Проверка:** `agent_spawn` неизвестного id → `AgentUnknown`, процесс не создан; `agent_register` с полем `capabilities` → `400 InvalidArgument`.
+
+**Мутант:** добавить `capabilities` в `agent_register` → тест 400 падает.
 
 ### MCP-04. Ресурсы (resources)
 
@@ -95,38 +115,49 @@ nemeq-core/
 |---|---|
 | `agent://<id>/state` | состояние |
 | `agent://<id>/transcript` | переписка (только чтение) |
-| `agent://<id>/qatum` | права агента |
+| `agent://<id>/qatum` | права агента (из `capd`) |
 
-**Ограничение:** `transcript` не содержит ПД вне зоны агента; фильтрация — по правилам `zikru-su`.
+**Ограничение:** `transcript` не содержит ПД вне зоны агента; фильтрация — по правилам `zikru-su`. `agent_logs` подчиняется тем же правилам и ограничен 500 строками за вызов.
+
+**Мутант:** отключить фильтр `zikru-su` в `transcript` → тест ПД падает.
 
 ### MCP-05. Права
 
-**Норма:** каждый вызов MCP-инструмента проходит проверку capability через `Kernel.qatum_check`, как `dispatch`.
+**Норма:** каждый вызов MCP-инструмента проверяет capability в реестре **`capd`** (`agents/capd.py`, файл `run/capd_state.json`, операции `grant/revoke/check`).
 
-**Обоснование:** P-01 — ядро отвечает из своего реестра, не из данных вызывающего. MCP не обходит проверку.
+| Capability | Что разрешает |
+|---|---|
+| `agent.list` | читать список агентов |
+| `agent.prompt` | отправлять задачу агенту |
+| `agent.spawn` | запускать инкарнацию |
+| `agent.stop` | останавливать |
+| `llm.call` | обращаться к модели (через `llm-gateway`) |
 
-**Проверка:** агент без права `agent.prompt` получает `QatumDenied`.
+**Почему не `Kernel.qatum_check`:** он проверяет in-memory `_grants` и вызывается из `dispatch`, которому нужен `session_id`. У внешних агентов kernel-сессии нет. `Kernel.qatum_check` остаётся для инструментов внутри kernel-сессии; внешние агенты — через `capd`. Источник истины один: `capd`.
 
-### MCP-06. Nemeq как MCP-сервер (опционально)
+**Проверка:** агент без grant в `capd_state.json` → `QatumDenied`; в `mcp/` нет собственного реестра прав.
 
-**Норма:** Nemeq может выставлять собственный MCP-endpoint, чтобы внешний агент мог:
-- сообщить о завершении задачи;
-- запросить память (`zikru-zi`, `zikru-su`);
-- получить разрешение на внешний эффект.
+**Мутант:** подменить `capd` на allow-all → MCP-T05 падает.
 
-**Статус:** требует подтверждения владельца. Если не нужен — требование снимается, остаётся только MCP-хост.
+### MCP-06. Nemeq как MCP-сервер
 
-**Проверка:** агент вызывает `nemeq.report` → событие в `tuppu`.
+**Решение (30.11):** нужен, минимальный. Первый шаг — `nemeq_report`: агент сообщает о завершении задачи; событие пишется в audit apiserver (не в `tuppu` — event log ещё не реализован). `nemeq_memory_get` и `nemeq_effect_request` — следующим шагом, после появления event log.
+
+**Проверка:** агент вызывает `nemeq_report` → запись в audit; при отсутствии event log проверка не ссылается на `tuppu`.
+
+**Мутант:** отключить запись audit в `nemeq_report` → тест события падает.
 
 ### MCP-07. Совместимость версий
 
-**Норма:** версия MCP-протокола фиксируется в `pyproject.toml`; тест `test_mcp_version` проверяет, что заявленная версия поддерживается установленной библиотекой.
+**Норма:** зависимость `mcp>=2.3` в `pyproject.toml`; версия протокола фиксируется строкой `PROTOCOL_VERSION = "2025-06-18"`; тест `test_mcp_version` проверяет, что установленная библиотека поддерживает заявленную версию.
 
 **Проверка:** несовпадение версии → тест падает, а не тихий отказ.
 
+**Мутант:** понизить `PROTOCOL_VERSION` до неподдерживаемой → `test_mcp_version` падает.
+
 ### MCP-08. Вызов LLM — только через capd → llm-gateway
 
-**Норма:** любой инструмент, приводящий к обращению к модели (`agent.prompt`, `agent.spawn` с моделью), идёт цепочкой:
+**Норма:** любой инструмент, приводящий к обращению к модели (`agent_prompt`, `agent_spawn` с моделью), идёт цепочкой:
 
 ```
 MCP tool → capd (право llm.call) → llm-gateway → провайдер
@@ -134,9 +165,13 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 **Запрещено:** MCP-слой или адаптер вызывает LLM напрямую, держит ключи провайдера, знает адреса моделей.
 
-**Обоснование:** инвариант из `02a-process-model.md` (PR #1): «Агент не вызывает модель напрямую... Ключи и адреса моделей не попадают в процесс Awilu. Прямой HTTP-клиент в обход gateway — нарушение». MCP — новый интерфейс, и он не должен открывать обход.
+**Граница с harness:** `llm-gateway` живёт в `nemeq-harness` и слушает loopback `127.0.0.1:8711` (`POST /v1/call`). MCP вызывает его по этому контракту; ключи провайдеров остаются в процессе gateway.
 
-**Проверка:** в коде `mcp/` нет ключей провайдеров; `agent.prompt` без права `llm.call` → `QatumDenied`; в логах видна цепочка `capd → llm-gateway`.
+**Обоснование:** инвариант процессной модели (PR #1): «Агент не вызывает модель напрямую… Ключи и адреса моделей не попадают в процесс Awilu».
+
+**Проверка:** в коде `mcp/` нет ключей провайдеров; `agent_prompt` без права `llm.call` → `QatumDenied`; в логах видна цепочка `capd → llm-gateway`.
+
+**Мутант:** вписать вызов провайдера напрямую в `mcp/` → MCP-T08 падает.
 
 ---
 
@@ -150,62 +185,90 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 | Префикс метрик | **`nq_core_`** |
 | Порт | `9101` |
 
-**Обоснование:** по образцу DCGM (`dcgm-exporter`, префикс `DCGM_FI_DEV_`): имя экспортера = имя семейства, префикс — то же в snake_case.
+**Источник истины — один:** встроенный `Metrics` в `apiserver` (`apiserver/server.py:25`). Экспортер читает те же счётчики и отдаёт их на `:9101`; второго реестра нет.
+
+**Миграция имён:** `nq_api_requests_total` и `nq_api_errors_total` не удаляются. На переходный период они отдаются рядом с `nq_core_*`; удаление — отдельным решением после подключения live. Демо на `192.168.96.30:9101` (`NEMEQ_MODE=demo`, префикс `nemeq_`) выключается в тот же момент.
+
+**Мутант:** заменить префикс `nq_core_` на `nemeq_` → тест имени падает.
 
 ### MET-02. Правила
 
 | № | Правило |
 |---|---|
-| 1 | Без промптов и ПД — требование `SDD_nemeq_v0.5.md:121` |
-| 2 | Без `session_id` и `request_id` в лейблах — только `agent`, `type`, `tool`, `capability`, `status` |
+| 1 | Без промптов и ПД — `SDD_nemeq_v0.5.md:121` |
+| 2 | Без `session_id` и `request_id` в лейблах — только `provider`, `model`, `kind`, `status`, `reason`, `agent`, `capability` |
 | 3 | Единица в имени: `_seconds`, `_bytes`; `_total` только для счётчиков |
 | 4 | Лейбл `agent` — идентификатор агента, не пользователь |
+| 5 | Гистограмма — только через `_bucket/_sum/_count`; тип объявлен в `# TYPE` |
 
-**Проверка:** `crit_lint.py` проверяет отсутствие запрещённых лейблов.
+**Проверка:** тест-парсер читает `/metrics` и падает на запрещённом лейбле. `crit_lint` для этого не используется — он проверяет критерии приёмки документов.
 
-### MET-03. Состав — задел (уточняется)
+**Мутант:** добавить `session_id` в лейбл → MET-T02 падает.
 
-Ниже — предложение, **не финальный состав**. Владелец: «конкретный состав обсудим позже».
+### MET-03. Состав (задел; типы обязательны)
 
-| Подсистема | Метрики |
-|---|---|
-| Kernel | `nq_core_kernel_session_turns_total`, `nq_core_kernel_max_turns_exceeded_total` |
-| Context | `nq_core_context_tokens_used`, `_budget`, `_entries`, `nq_core_context_overflow_total` |
-| Dispatch | `nq_core_dispatch_calls_total{tool,status}` |
-| Capability | `nq_core_qatum_denied_total{agent,capability}` |
-| Processes | `nq_core_spawn_total`, `nq_core_reap_total{exit_code}`, `nq_core_supervise_restarts_total` |
-| Store | `nq_core_store_rev`, `nq_core_store_bytes`, `nq_core_store_fsync_seconds` |
-| Sessions | `nq_core_sessions_active`, `nq_core_session_duration_seconds` |
-| **Agents (MCP)** | `nq_core_agent_up{agent,type}`, `nq_core_agent_prompts_total{agent,status}`, `nq_core_agent_duration_seconds{agent}`, `nq_core_agent_errors_total{agent,reason}` |
+| Метрика | Тип | Лейблы | Единица |
+|---|---|---|---|
+| `nq_core_kernel_session_turns_total` | counter | `status` | — |
+| `nq_core_kernel_max_turns_exceeded_total` | counter | — | — |
+| `nq_core_context_tokens_used` | gauge | `session_class` | tokens |
+| `nq_core_context_tokens_budget` | gauge | `session_class` | tokens |
+| `nq_core_context_entries` | gauge | `session_class` | — |
+| `nq_core_context_overflow_total` | counter | `reason` | — |
+| `nq_core_dispatch_calls_total` | counter | `tool`, `status` | — |
+| `nq_core_qatum_denied_total` | counter | `agent`, `capability` | — |
+| `nq_core_spawn_total` | counter | `status` | — |
+| `nq_core_reap_total` | counter | `exit_code` | — |
+| `nq_core_supervise_restarts_total` | counter | — | — |
+| `nq_core_store_rev` | gauge | — | revision |
+| `nq_core_store_bytes` | gauge | `segment` | bytes |
+| `nq_core_store_fsync_seconds` | histogram | — | seconds |
+| `nq_core_sessions_active` | gauge | `state` | — |
+| `nq_core_session_duration_seconds` | histogram | `state` | seconds |
+| `nq_core_agent_up` | gauge | `agent`, `transport` | — |
+| `nq_core_agent_prompts_total` | counter | `agent`, `status` | — |
+| `nq_core_agent_duration_seconds` | histogram | `agent` | seconds |
+| `nq_core_agent_errors_total` | counter | `agent`, `reason` | — |
 
-**Проверка:** `/metrics` на `:9101` отдаёт валидный Prometheus-формат; `promtool check metrics` проходит.
+**Проверка:** каждое имя имеет тип; `_total` только у counter; `/metrics` проходит парсер Prometheus-формата.
+
+**Мутант:** заменить тип counter на gauge без `_total` → MET-T04 падает.
 
 ### MET-04. Где живёт код
 
-**Норма:** экспортер — часть `nemeq-core` (`mcp/` или отдельный `metrics/`), а не внешний скрипт.
+**Норма:** экспортер — часть `nemeq-core` (`metrics/`, отдельно от `mcp/`), читает `Metrics` apiserver; не внешний скрипт.
 
-**Обоснование:** сейчас работает `c-metrics:/opt/nemeq-exporter/exporter.py` в режиме `NEMEQ_MODE=demo`; реальных данных нет, потому что `c-nemeq` не имеет exporter и `usage.json`. Код вне репозитория — источник расхождений.
+**Проверка:** есть entrypoint `python -m nemeq_core.metrics` (или `metrics/exporter.py`) и тест, который поднимает его на порту 0 и читает `/metrics`; проверка по имени файла (`ls-files metrics`) недостаточна и не используется.
 
-**Проверка:** `git ls-files | grep -c metrics` > 0; демо-режим на `c-metrics` отключается после подключения live.
+**Мутант:** удалить entrypoint экспортера → тест запуска падает.
 
 ---
 
 ## 4. Тесты
 
+**Unit (CI, без сети):**
+
 | ID | Тест | Критерий |
 |---|---|---|
-| MCP-T01 | `agent.list` | возвращает зарегистрированных |
-| MCP-T02 | `agent.register` | агент появляется в списке |
-| MCP-T03 | `agent.prompt` через адаптер OpenCode | ответ получен |
-| MCP-T04 | `agent.prompt` через адаптер DSH | ответ получен |
-| MCP-T05 | Права | без capability → `QatumDenied` |
+| MCP-T01 | `agent_list` | возвращает зарегистрированных |
+| MCP-T02 | `agent_register` | агент появляется в списке; поле `capabilities` → 400 |
+| MCP-T03 | `agent_prompt` через fake-адаптер | ответ получен, формат контракта |
+| MCP-T04 | `agent_spawn` | неизвестный id → `AgentUnknown`, процесс не создан |
+| MCP-T05 | Права | без grant в `capd` → `QatumDenied` |
 | MCP-T06 | Неизвестный агент | `AgentUnknown`, не исключение |
 | MCP-T07 | Версия MCP | несовпадение → падение теста |
-| MCP-T08 | LLM через gateway | без права `llm.call` → `QatumDenied`; в `mcp/` нет ключей |
-| MET-T01 | `/metrics` | валидный формат, `promtool` проходит |
-| MET-T02 | Запрещённые лейблы | `crit_lint` не находит `session_id`/`request_id` |
-| MET-T03 | ПД в метриках | `nq_core_` не содержит имён/путей пользователя |
-| MET-T04 | Счётчики | `_total` только у счётчиков |
+| MCP-T08 | LLM через gateway | без `llm.call` → `QatumDenied`; в `mcp/` нет ключей |
+| MET-T01 | `/metrics` | валидный формат, парсер проходит (без `promtool`) |
+| MET-T02 | Запрещённые лейблы | парсер находит `session_id`/`request_id` → падение |
+| MET-T03 | ПД в метриках | нет имён/путей пользователя |
+| MET-T04 | Типы | `_total` только у counter; histogram имеет `_bucket/_sum/_count` |
+
+**Integration (`@pytest.mark.integration`, не в CI):**
+
+| ID | Тест | Критерий |
+|---|---|---|
+| MCP-I01 | `agent_prompt` через OpenCode `:4096` | ответ получен |
+| MCP-I02 | `agent_prompt` через DSH (endpoint из env) | ответ получен |
 
 **Мутанты (обязательны):**
 
@@ -221,32 +284,70 @@ MCP tool → capd (право llm.call) → llm-gateway → провайдер
 
 | Компонент | Что добавить |
 |---|---|
-| **`mcp/`** (новый) | MCP-хост, адаптеры OpenCode/DSH/Hermes, tools, resources |
-| `apiserver` | без изменений; REST остаётся |
+| **`mcp/`** (новый) | MCP-хост, адаптеры OpenCode/DSH/Hermes, tools, resources, circuit breaker |
+| `apiserver` | без изменений; REST остаётся; `Metrics` — источник истины |
 | `kernel` | **без изменений** — шесть примитивов |
-| `metrics/` или `mcp/metrics.py` | экспортер `nq-core-metrics` |
-| `pyproject.toml` | пакет `mcp`, зависимость MCP, версия протокола |
-| `nqctl` | команда `nqctl agent list|prompt|status` (через MCP) |
+| `metrics/` (новый) | экспортер `nq-core-metrics`, читает `Metrics`, порт `:9101` |
+| `pyproject.toml` | пакет `mcp`, зависимость `mcp>=2.3`, `PROTOCOL_VERSION` |
+| `nqctl` | `nqctl agent list|prompt|status` — отдельный MCP-транспорт, не REST |
 
 ---
 
-## 6. Что НЕ входит
+## 6. Инварианты
+
+| # | Инвариант | Как соблюдается |
+|---|---|---|
+| И-1 | Ядро детерминировано, без семантики | MCP и метрики — вне `kernel/`; MCP не оценивает качество ответов |
+| И-2 | Ядро отвечает из своего реестра | права — `capd`, а не данные вызывающего |
+| И-3 | Ключи и адреса моделей не попадают в процесс Awilu | MCP не держит ключи; вызов только через `llm-gateway` |
+| И-4 | Таймаут LLM = unknown | `agent_prompt` при таймауте возвращает `TimeoutUnknown`, не повторяет |
+| И-5 | Идемпотентность | `agent_spawn` идемпотентен по `(id, generation)`; повтор не создаёт вторую инкарнацию |
+| И-7 | Epoch bump до kill | `agent_stop` выполняет bump до остановки (через massaru) |
+
+---
+
+## 7. Владельцы и оценка
+
+| Пункт | Владелец | Оценка, строк |
+|---|---|---|
+| `mcp/` хост, tools, ресурсы | Libbu | 400 |
+| Адаптеры OpenCode/DSH/Hermes | Libbu | 250 |
+| Circuit breaker, async jobs | Libbu | 120 |
+| `metrics/` экспортер | Libbu | 150 |
+| Тесты unit + мутанты | Libbu | 200 |
+| Ревью контракта | Верста | — |
+
+---
+
+## 8. Что НЕ входит
 
 | Не входит | Почему |
 |---|---|
 | Переименование `agents/` → `epishu/` | отдельный инкремент |
 | Термин `Ugula` для `supervise` | ждёт подтверждения владельца |
 | Финальный состав метрик | «обсудим позже» — решение владельца |
-| MCP-сервер со стороны агентов | у агентов его нет; адаптер закрывает |
+| MCP-сервер со стороны агентов | адаптер закрывает; сервер Nemeq — MCP-06 |
+| Event log (`tuppu`) | отдельный инкремент; до него — audit apiserver |
 
 ---
 
-## 7. Открытые вопросы
+## 9. Решения (бывшие открытые вопросы §7 v0.1)
 
-1. **MCP-сервер на стороне Nemeq** (MCP-06): нужен, чтобы агенты докладывали о завершении и запрашивали память? Или достаточно, что Nemeq сам опрашивает агентов?
-2. **Лимит на `agent.prompt`:** таймаут по умолчанию? Сейчас у DSH `max_turn_seconds=300`.
-3. **Изоляция:** если один агент завис (случай Дедала 30.11 — 49 bash-вызовов `find /`, load 52), MCP-хост обязан таймаутить и не блокировать остальных. Нужен ли circuit breaker?
+Приняты Верстой 2026-11-30; возражение владельца отменяет.
+
+1. **MCP-сервер Nemeq — нужен, минимальный.** Первый шаг — `nemeq_report` → audit apiserver. `memory_get` и `effect_request` — после event log. Без report оркестратор вынужден опрашивать всех.
+2. **Таймаут `agent_prompt` — 300 с** (ориентир DSH `max_turn_seconds=300`), параметр явный. Дольше — `agent_prompt_async` + `agent_status`.
+3. **Circuit breaker — обязателен.** Один конкурентный prompt на агента; открытие после 3 таймаутов/ошибок подряд; half-open через 60 с; зависший агент убивается по таймауту. Урок Дедала 30.11 (49 вызовов `find /`, load 52).
 
 ---
 
-**Конец инкремента. Требования MCP-01…MCP-08, MET-01…MET-04. Тесты 12, мутанты 3.**
+## 10. Открытые зависимости (вне PR)
+
+1. `agents/` → `epishu/` — отдельный инкремент.
+2. Event log (`tuppu`) — до него `nemeq_report` пишет в audit.
+3. Удаление `nq_api_*` — после live-экспортера, отдельным решением.
+4. Термин `Ugula` — ждёт владельца.
+
+---
+
+**Конец инкремента. Требования MCP-01…MCP-08, MET-01…MET-04. Unit-тесты 12, integration 2, мутанты 3.**
