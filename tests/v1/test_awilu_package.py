@@ -94,5 +94,32 @@ def test_json_numbers_are_ieee754_safe() -> None:
         canonical_json(2**53)
     with pytest.raises(PackageError):
         canonical_json(-(2**53))
+    import math
     with pytest.raises(PackageError):
-        canonical_json(1.5)
+        canonical_json(math.nan)
+    with pytest.raises(PackageError):
+        canonical_json(math.inf)
+
+
+def test_jcs_number_golden_vectors() -> None:
+    cases = {
+        0.1: b"0.1",
+        -0.0: b"0",
+        1.0: b"1",
+        1e-7: b"1e-7",
+        1e-6: b"0.000001",
+        1.5e-7: b"1.5e-7",
+        1.2345e-5: b"0.000012345",
+        1e20: b"100000000000000000000",
+        1e21: b"1e+21",
+    }
+    for value, expected in cases.items():
+        assert canonical_json(value) == expected
+
+
+def test_manifest_with_float_schema_digest(tmp_path: Path) -> None:
+    m = manifest()
+    m["tools"][0]["args_schema"] = {"minimum": 0.1, "exclusiveMaximum": 1e-7}
+    root = source(tmp_path)
+    digest, _ = load_package(m, root)
+    assert digest.startswith("sha256:")

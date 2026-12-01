@@ -191,8 +191,8 @@
   {
     "name": "T2-M28_create_status_allowed",
     "file": "apiserver/handlers.py",
-    "old": "        if kind == \"Epishu\" and (validated.get(\"status\") or {}):",
-    "new": "        if False:",
+    "old": "            if validated.get(\"status\"):",
+    "new": "            if False:",
     "test": "tests/v1/test_package_ref_api.py"
   },
   {
@@ -208,5 +208,19 @@
     "old": "        if kind == \"Epishu\" and not rv:",
     "new": "        if False:",
     "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M31_create_revision9_allowed",
+    "file": "apiserver/handlers.py",
+    "old": "            if decision.spec.get(\"packageRevision\", 1) != 1:",
+    "new": "            if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M32_number_threshold_wrong",
+    "file": "massaru/awilu_package.py",
+    "old": "    if k <= n <= 21:",
+    "new": "    if False:",
+    "test": "tests/v1/test_awilu_package.py"
   }
 ]

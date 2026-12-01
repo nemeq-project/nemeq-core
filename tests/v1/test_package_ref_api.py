@@ -182,3 +182,36 @@ def test_update_uses_fresh_status_and_requires_cas(monkeypatch) -> None:
             "spec": {"ziRef": "z", "suRef": "s"},
         }, actor="admin")
     assert exc.value.reason == "ResourceVersionRequired"
+
+
+def test_create_package_revision_must_be_one(monkeypatch) -> None:
+    import pytest
+    from apiserver.admission import Decision
+    from apiserver.errors import Problem
+    from apiserver.handlers import Api
+
+    written = {}
+
+    class Store:
+        def put(self, key, value, **kwargs):
+            written.update(value)
+            return {"name": "golem", **value, "resourceVersion": "1"}
+
+    monkeypatch.setattr(
+        "apiserver.handlers.admit",
+        lambda *a, **k: Decision(
+            True, 200, "", "", {
+                "packageRef": "golem", "packageDigest": DIGEST,
+                "packageRevision": 9,
+            }, None,
+        ),
+    )
+    api = Api(Store(), lambda: [])
+    with pytest.raises(Problem) as exc:
+        api.create("epishus", {
+            "metadata": {"name": "golem"},
+            "spec": {"packageRef": "golem", "packageDigest": DIGEST,
+                     "packageRevision": 9},
+        }, actor="admin")
+    assert exc.value.status == 422
+    assert exc.value.reason == "PackageRevisionMustStartAtOne"

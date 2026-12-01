@@ -174,11 +174,17 @@ class Api:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
-        if kind == "Epishu" and (validated.get("status") or {}):
-            raise Problem(
-                422, "ProtectedStatusField",
-                "Epishu status is controller-owned and cannot be set on create",
-            )
+        if kind == "Epishu":
+            if decision.spec.get("packageRevision", 1) != 1:
+                raise Problem(
+                    422, "PackageRevisionMustStartAtOne",
+                    "packageRevision must be 1 on create",
+                )
+            if validated.get("status"):
+                raise Problem(
+                    422, "ProtectedStatusField",
+                    "Epishu status is controller-owned and cannot be set on create",
+                )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":

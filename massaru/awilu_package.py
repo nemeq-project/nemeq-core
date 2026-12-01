@@ -11,11 +11,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import stat
 import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Iterable
 
@@ -47,6 +49,36 @@ class FileEntry:
     size: int
 
 
+def _number(value: float) -> bytes:
+    """RFC 8785 / ECMAScript Number::toString for a finite double."""
+    if not math.isfinite(value):
+        raise PackageError("NaN/Infinity not allowed")
+    if value == 0:
+        return b"0"  # also normalizes -0
+    sign = "-" if value < 0 else ""
+    text = repr(abs(value))
+    dec = Decimal(text)
+    digits = list(dec.as_tuple().digits)
+    exp = dec.as_tuple().exponent
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    k = len(digits)
+    n = k + exp
+    ds = "".join(str(d) for d in digits)
+    if k <= n <= 21:
+        out = ds + "0" * (n - k)
+    elif 0 < n <= 21:
+        out = ds[:n] + "." + ds[n:]
+    elif -6 < n <= 0:
+        out = "0." + "0" * (-n) + ds
+    else:
+        mantissa = ds[0] + ("." + ds[1:] if k > 1 else "")
+        e = n - 1
+        out = mantissa + "e" + ("+" if e >= 0 else "-") + str(abs(e))
+    return (sign + out).encode("ascii")
+
+
 def canonical_json(value: object) -> bytes:
     if value is None:
         return b"null"
@@ -59,7 +91,7 @@ def canonical_json(value: object) -> bytes:
             raise PackageError("integer outside IEEE-754 safe range")
         return str(value).encode("ascii")
     if isinstance(value, float):
-        raise PackageError("float not allowed")
+        return _number(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
     if isinstance(value, list):
