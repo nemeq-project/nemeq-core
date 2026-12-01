@@ -23,7 +23,6 @@ STATUS_SUBRESOURCE: frozenset[str] = frozenset({"epishus", "sessions", "quotas"}
 REQUIRED_SPEC: dict[str, tuple[str, ...]] = {
     "Zi": ("image", "digest"),
     "Su": ("image", "digest"),
-    "Epishu": ("ziRef", "suRef"),
     "Session": ("epishuRef", "principal"),
     "Grant": ("subject", "role", "scope", "verbs"),
     "Quota": ("scope",),
@@ -58,6 +57,7 @@ def defaults(kind: str, spec: dict[str, Any]) -> dict[str, Any]:
         out.setdefault("readOnly", True)
         out.setdefault("kind", "awilu")
         out.setdefault("quotas", {})
+        out.setdefault("packageRevision", 1)
     elif kind == "Su":
         out.setdefault("endpointClass", "default")
         out.setdefault("capabilities", [])
@@ -91,6 +91,27 @@ def validate_spec(kind: str, spec: object) -> dict[str, Any]:
             continue
         if not isinstance(value, str) or not value:
             raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
+
+    if kind == "Epishu":
+        legacy = bool(spec.get("ziRef")) and bool(spec.get("suRef"))
+        package = bool(spec.get("packageRef")) and bool(spec.get("packageDigest"))
+        if legacy == package:
+            raise Reject(
+                422, "Invalid",
+                "Epishu requires exactly one of ziRef+suRef or "
+                "packageRef+packageDigest",
+            )
+        for field in ("packageRef", "packageDigest"):
+            if field in spec:
+                value = spec[field]
+                if not isinstance(value, str) or not value:
+                    raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
+        if package and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(spec["packageDigest"])):
+            raise Reject(422, "Invalid", "spec.packageDigest must be sha256:<64 hex>")
+        if "packageRevision" in spec:
+            value = spec["packageRevision"]
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise Reject(422, "Invalid", "spec.packageRevision must be int >= 1")
 
     for field, value in spec.items():
         if field in ("readOnly",):

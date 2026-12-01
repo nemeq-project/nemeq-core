@@ -1,0 +1,125 @@
+"""Transport-side awilu canon used by `nqctl apply --digest`."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from massaru.awilu_package import (
+    BadPackage,
+    FileEntry,
+    PackageError,
+    Tampered,
+    canonical_json,
+    load_package,
+    package_digest,
+    scan_package,
+)
+
+
+def manifest() -> dict:
+    return {
+        "schema_version": "1",
+        "id": "golem",
+        "prompt": "prompt.md",
+        "tools": [{"name": "memory.recall", "capability": "memory.recall",
+                   "args_schema": {"query": "string"}}],
+        "limits": {"context": 131072, "output": 8192},
+    }
+
+
+def source(tmp_path: Path) -> Path:
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "prompt.md").write_bytes(b"persona")
+    return root
+
+
+def test_digest_changes_with_files_and_is_stable(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    files = scan_package(root)
+    first = package_digest(manifest(), files)
+    assert first.startswith("sha256:")
+    assert package_digest(manifest(), list(reversed(files))) == first
+    (root / "prompt.md").write_bytes(b"tampered")
+    assert package_digest(manifest(), scan_package(root)) != first
+
+
+def test_load_expected_digest(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    digest, validated = load_package(manifest(), root)
+    assert validated["id"] == "golem"
+    assert load_package(manifest(), root, expected_digest=digest)[0] == digest
+    with pytest.raises(Tampered):
+        load_package(manifest(), root, expected_digest="sha256:" + "0" * 64)
+
+
+def test_unknown_field_and_bad_tool(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    bad = manifest()
+    bad["provider"] = "x"
+    with pytest.raises(PackageError):
+        load_package(bad, root)
+    bad = manifest()
+    bad["tools"] = [{"name": "x"}]
+    with pytest.raises(PackageError):
+        load_package(bad, root)
+
+
+def test_symlink_and_hardlink_rejected(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    (root / "link").symlink_to(root / "prompt.md")
+    with pytest.raises(BadPackage):
+        scan_package(root)
+
+
+def test_file_entry_hash_validation() -> None:
+    with pytest.raises(BadPackage):
+        package_digest(manifest(), [FileEntry("a", "bad", 1)])
+
+
+def test_jcs_utf16_key_order_golden() -> None:
+    # U+10000 (UTF-16 D800 DC00) sorts before U+E000 by UTF-16 code units;
+    # UTF-8 would order them the other way.
+    assert canonical_json({"\uE000": 1, "\U00010000": 2}) == (
+        '{"\U00010000":2,"\uE000":1}'.encode("utf-8")
+    )
+
+
+def test_json_numbers_are_ieee754_safe() -> None:
+    assert canonical_json(2**53 - 1) == str(2**53 - 1).encode()
+    with pytest.raises(PackageError):
+        canonical_json(2**53)
+    with pytest.raises(PackageError):
+        canonical_json(-(2**53))
+    import math
+    with pytest.raises(PackageError):
+        canonical_json(math.nan)
+    with pytest.raises(PackageError):
+        canonical_json(math.inf)
+
+
+def test_jcs_number_golden_vectors() -> None:
+    cases = {
+        0.1: b"0.1",
+        -0.0: b"0",
+        1.0: b"1",
+        1e-7: b"1e-7",
+        1e-6: b"0.000001",
+        1.5e-7: b"1.5e-7",
+        1.2345e-5: b"0.000012345",
+        1e20: b"100000000000000000000",
+        1e21: b"1e+21",
+    }
+    for value, expected in cases.items():
+        assert canonical_json(value) == expected
+
+
+def test_manifest_with_float_schema_digest(tmp_path: Path) -> None:
+    m = manifest()
+    m["tools"][0]["args_schema"] = {"minimum": 0.1, "exclusiveMaximum": 1e-7}
+    root = source(tmp_path)
+    digest, _ = load_package(m, root)
+    assert digest.startswith("sha256:")

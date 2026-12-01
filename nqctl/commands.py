@@ -1,7 +1,22 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Tuple
+
+from massaru.awilu_package import (
+    PackageError,
+    load_package,
+    package_digest,
+    scan_package,
+)
+from massaru.staging import (
+    ACTIVE_PHASES,
+    STOPPED_PHASES,
+    StagingError,
+    resolve_staging_root,
+    stage_package,
+)
 
 from .client import Client, ApiError
 from .manifest import ManifestError, load_manifest
@@ -88,11 +103,63 @@ def cmd_describe(client: Client, kind: str, name: str) -> Tuple[int, str]:
         return 400, json.dumps({"title": "Invalid", "detail": str(exc)}, sort_keys=True)
 
 
-def cmd_apply(client: Client, manifest: str) -> Tuple[int, str]:
+def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
+                  package_dir: str | None, staging_root: str | None) -> dict:
     try:
-        body = load_manifest(manifest)
+        manifest = load_manifest(manifest_text)
+    except ManifestError as exc:
+        raise ValueError(exc.detail) from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("package manifest must be an object")
+    source = Path(package_dir) if package_dir else Path(manifest_path).parent
+    root = resolve_staging_root(staging_root)
+
+    def digest_fn(path: Path) -> str:
+        return package_digest(manifest, scan_package(path))
+
+    loaded_digest, validated = load_package(manifest, source, expected_digest=digest)
+    stage_package(source, root, digest=loaded_digest, digest_fn=digest_fn)
+    return {
+        "apiVersion": "nemeq.io/v1alpha1",
+        "kind": "Epishu",
+        "metadata": {"name": validated["id"]},
+        "spec": {
+            "packageRef": validated["id"],
+            "packageDigest": loaded_digest,
+            "kind": "awilu",
+            "readOnly": True,
+        },
+    }
+
+
+def cmd_apply(
+    client: Client,
+    manifest: str,
+    *,
+    manifest_path: Path | None = None,
+    digest: str | None = None,
+    package_dir: str | None = None,
+    staging_root: str | None = None,
+) -> Tuple[int, str]:
+    try:
+        if digest is not None:
+            if manifest_path is None:
+                raise ValueError("package apply requires manifest path")
+            body = _package_body(
+                manifest,
+                manifest_path=manifest_path,
+                digest=digest,
+                package_dir=package_dir,
+                staging_root=staging_root,
+            )
+        else:
+            body = load_manifest(manifest)
     except ManifestError as exc:
         return 400, json.dumps({"title": "Invalid", "detail": exc.detail}, sort_keys=True)
+    except (ValueError, PackageError, StagingError) as exc:
+        return 400, json.dumps(
+            {"title": "Invalid", "detail": str(exc)}, sort_keys=True
+        )
     if not isinstance(body, dict):
         return 400, json.dumps({"title": "Invalid", "detail": "manifest must be object"}, sort_keys=True)
     kind = body.get("kind", "")
@@ -108,6 +175,32 @@ def cmd_apply(client: Client, manifest: str) -> Tuple[int, str]:
             try:
                 name = (body.get("metadata") or {}).get("name", "")
                 existing = client.get(plural, name)
+                if "packageDigest" in (body.get("spec") or {}):
+                    old_spec = existing.get("spec") or {}
+                    old_digest = old_spec.get("packageDigest")
+                    new_digest = body["spec"]["packageDigest"]
+                    if old_digest == new_digest:
+                        return 200, json.dumps(existing, sort_keys=True)
+                    if not old_digest:
+                        raise ApiError(409, {
+                            "title": "Conflict",
+                            "detail": "existing Epishu has no packageDigest",
+                        })
+                    phase = (existing.get("status") or {}).get("phase")
+                    if phase in ACTIVE_PHASES:
+                        raise ApiError(409, {
+                            "title": "ReinstallRequiresStop",
+                            "detail": f"cannot replace package on {phase} Epishu",
+                        })
+                    if phase not in STOPPED_PHASES:
+                        raise ApiError(409, {
+                            "title": "StateUnknown",
+                            "detail": f"cannot safely replace package in {phase!r}",
+                        })
+                    old_rev = old_spec.get("packageRevision", 1)
+                    if not isinstance(old_rev, int) or isinstance(old_rev, bool):
+                        old_rev = 1
+                    body["spec"]["packageRevision"] = old_rev + 1
                 rv = existing.get("metadata", {}).get("resourceVersion", "")
                 body["metadata"]["resourceVersion"] = rv
                 result = client.replace(plural, name, body)

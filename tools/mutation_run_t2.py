@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -89,6 +90,9 @@ def main() -> int:
             continue
         try:
             path.write_text(original.replace(m["old"], m["new"], 1), encoding="utf-8")
+            # A same-size mutation can otherwise be hidden by a stale .pyc.
+            for cache in ROOT.rglob("__pycache__"):
+                shutil.rmtree(cache, ignore_errors=True)
             proc = run_pytest(m["test"])
             verdict = classify_pytest_result(
                 proc.returncode, (proc.stdout or "") + (proc.stderr or "")

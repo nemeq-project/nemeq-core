@@ -91,3 +91,25 @@ def test_replace_status_rejects_package_digest(
             actor="admin",
         )
     assert exc.value.status == 422
+
+
+def test_replace_status_rejects_phase(monkeypatch, tmp_path: Path) -> None:
+    import pytest
+
+    from apiserver.errors import Problem
+
+    class Store:
+        def get(self, key):
+            return {"name": "e", "spec": {}, "status": {"phase": "Active"}}
+
+        def put(self, *args, **kwargs):
+            raise AssertionError("status.phase must not reach store")
+
+    api = Api(Store(), lambda: [], staging_root=tmp_path)
+    monkeypatch.setattr("apiserver.handlers.visible", lambda *a, **k: True)
+    with pytest.raises(Problem) as exc:
+        api.replace_status(
+            "epishus", "e", {"status": {"phase": "Done"}}, actor="admin"
+        )
+    assert exc.value.status == 422
+    assert exc.value.reason == "ProtectedStatusField"

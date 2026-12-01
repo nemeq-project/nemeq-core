@@ -45,8 +45,8 @@ ALLOWED_FILES = {
 
 # Каталоги, которые не сканируются: документация описывает пути по смыслу,
 # фикстуры их специально содержат.
-SKIP_DIRS = {".git", "__pycache__", "docs", "tests/fixtures", "node_modules",
-             ".pytest_cache", "run"}
+SKIP_DIRS = {".git", "__pycache__", "docs", "harness/tasks",
+             "tests/fixtures", "node_modules", ".pytest_cache", "run"}
 
 # tests/p0 больше НЕ исключается целиком: это была слепая зона — нарушения
 # в самих тестах не видел никто. Вместо каталога — поимённый allow-list

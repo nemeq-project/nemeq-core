@@ -57,6 +57,10 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
 
     apply_ = sub.add_parser("apply", help="apply JSON manifest")
     apply_.add_argument("-f", "--file", required=True)
+    apply_.add_argument("--digest", default=None,
+                        help="package digest; enables awilu package staging")
+    apply_.add_argument("--package-dir", default=None,
+                        help="package files root (default: manifest directory)")
     apply_.set_defaults(remote_api=True, action="apply")
 
     inst = sub.add_parser(
@@ -143,7 +147,18 @@ def _remote(args: argparse.Namespace) -> int:
         except OSError as exc:
             print(json.dumps({"title": "Invalid", "detail": str(exc)}))
             return 1
-        code, out = commands.cmd_apply(client, manifest)
+        digest = getattr(args, "digest", None)
+        package_dir = getattr(args, "package_dir", None)
+        if digest is not None:
+            code, out = commands.cmd_apply(
+                client,
+                manifest,
+                manifest_path=Path(args.file),
+                digest=digest,
+                package_dir=package_dir,
+            )
+        else:
+            code, out = commands.cmd_apply(client, manifest)
     elif action == "watch":
         code, out = commands.cmd_watch(client, args.kind, from_rev=args.from_rev, limit=args.limit)
     else:

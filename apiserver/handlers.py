@@ -19,7 +19,7 @@ from .authz import (
 )
 from .pagination import page_list
 from .watchpage import page_events
-from massaru.staging import staged_package_present, staging_lock
+from massaru.staging import ACTIVE_PHASES, STOPPED_PHASES, staged_package_present, staging_lock
 
 
 def _resource_version(body: dict) -> str | None:
@@ -50,6 +50,50 @@ class Api:
         if self.staging_root is None:
             return nullcontext()
         return staging_lock(self.staging_root)
+
+    @staticmethod
+    def _check_reinstall(old: dict[str, Any], new_spec: dict[str, Any]) -> tuple[int, str, str] | None:
+        """Server-side install policy for a digest change on an Epishu."""
+        old_spec = old.get("spec") or {}
+        old_pkg = bool(old_spec.get("packageRef")) and bool(old_spec.get("packageDigest"))
+        new_pkg = bool(new_spec.get("packageRef")) and bool(new_spec.get("packageDigest"))
+        old_rev = old_spec.get("packageRevision", 1)
+        new_rev = new_spec.get("packageRevision", 1)
+        if not isinstance(old_rev, int) or isinstance(old_rev, bool):
+            old_rev = 1
+        if not isinstance(new_rev, int) or isinstance(new_rev, bool):
+            return 422, "Invalid", "packageRevision must be int"
+        if old_pkg != new_pkg:
+            return 422, "SpecTypeChange", (
+                "legacy zi/su and package-backed Epishu are not interchangeable "
+                "via update; delete/recreate"
+            )
+        if not old_pkg and not new_pkg:
+            if new_rev != old_rev:
+                return 422, "RevisionChangeWithoutPackage", (
+                    "packageRevision cannot change without a package change"
+                )
+            return None
+        old_digest = old_spec.get("packageDigest")
+        new_digest = new_spec.get("packageDigest")
+        if old_digest == new_digest:
+            if new_rev != old_rev:
+                return 422, "RevisionChangeWithoutPackage", (
+                    "packageRevision cannot change without a package change"
+                )
+            return None
+        phase = (old.get("status") or {}).get("phase")
+        if phase in ACTIVE_PHASES:
+            return 409, "ReinstallRequiresStop", (
+                f"cannot change package on {phase} Epishu"
+            )
+        if phase not in STOPPED_PHASES:
+            return 409, "StateUnknown", f"cannot safely reinstall in phase {phase!r}"
+        if new_rev != old_rev + 1:
+            return 422, "PackageRevisionMustIncrease", (
+                f"packageRevision must be exactly {old_rev + 1}"
+            )
+        return None
 
     def _require_staged(self, spec: dict[str, Any]) -> None:
         """Inside the staging lock: the referenced digest must still exist.
@@ -130,13 +174,24 @@ class Api:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
+        if kind == "Epishu":
+            if decision.spec.get("packageRevision", 1) != 1:
+                raise Problem(
+                    422, "PackageRevisionMustStartAtOne",
+                    "packageRevision must be 1 on create",
+                )
+            if validated.get("status"):
+                raise Problem(
+                    422, "ProtectedStatusField",
+                    "Epishu status is controller-owned and cannot be set on create",
+                )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":
                 self._require_staged(decision.spec)
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,
-                                     "status": validated.get("status") or {}},
+                                     "status": {}},
                                     expected_rev=0)
         return to_envelope(kind, stored)
 
@@ -157,14 +212,30 @@ class Api:
             self.audit_deny(plural, name, "update", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
+        rv = _resource_version(body)
+        if kind == "Epishu" and not rv:
+            raise Problem(
+                422, "ResourceVersionRequired",
+                "Epishu update requires metadata.resourceVersion (CAS)",
+            )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":
+                current = self.store.get(key_for(plural, name))
+                if current is None:
+                    raise Problem(404, "NotFound", f"{kind}/{name} not found")
+                policy = self._check_reinstall(current, decision.spec)
+                if policy is not None:
+                    status, reason, detail = policy
+                    raise Problem(status, reason, detail)
                 self._require_staged(decision.spec)
+                old_status = current.get("status") or {}
+            else:
+                old_status = old.get("status") or {}
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,
-                                     "status": old.get("status") or {}},
-                                    expected_rev=_resource_version(body))
+                                     "status": old_status},
+                                    expected_rev=rv)
         return to_envelope(kind, stored)
 
     def replace_status(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -184,11 +255,11 @@ class Api:
         new_status = body.get("status", {})
         if not isinstance(new_status, dict):
             raise Problem(422, "Invalid", "status must be an object")
-        if kind == "Epishu" and "packageDigest" in new_status:
+        if kind == "Epishu" and ("packageDigest" in new_status or "phase" in new_status):
             raise Problem(
                 422, "ProtectedStatusField",
-                "status.packageDigest is controller-owned; "
-                "install references use spec.packageDigest",
+                "status.phase/packageDigest are controller-owned; "
+                "phase changes must go through the controller, not status API",
             )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
