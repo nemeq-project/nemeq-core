@@ -536,6 +536,56 @@ def apply_install(
     return InstallResult(package=package, plan=plan)
 
 
+def staging_stats(staging_root: Path) -> dict[str, int]:
+    """Read-only size/count report for staging GC and operator inspection."""
+    packages = Path(staging_root) / _PACKAGES_DIR
+    count = 0
+    total = 0
+    if packages.is_dir():
+        for child in packages.iterdir():
+            if not child.is_dir() or len(child.name) != _HEX_LEN:
+                continue
+            count += 1
+            for root, _dirs, files in os.walk(child):
+                for name in files:
+                    try:
+                        total += os.lstat(Path(root) / name).st_size
+                    except OSError:
+                        pass
+    return {"packages": count, "bytes": total}
+
+
+def gc_staged(
+    staging_root: Path,
+    keep: Iterable[str],
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """Remove staged packages whose digest is not in ``keep``.
+
+    ``keep`` must contain every digest referenced by an installed or active
+    Epishu.  The function is deliberately conservative: invalid digests in
+    ``keep`` are ignored (they cannot protect anything), and a package with
+    unreadable metadata is left in place rather than guessed away.
+    """
+    protected: set[str] = set()
+    for value in keep:
+        try:
+            protected.add(normalize_digest(value))
+        except InvalidDigest:
+            continue
+    removed: list[str] = []
+    for package in list_staged(staging_root):
+        if package.digest in protected:
+            continue
+        if not dry_run:
+            _rmtree(package_path(staging_root, package.digest))
+        removed.append(package.digest)
+    if removed and not dry_run:
+        _fsync_dir(Path(staging_root) / _PACKAGES_DIR)
+    return removed
+
+
 def package_revision_of(package: StagedPackage) -> int:
     """Small helper for callers that need a stable revision accessor."""
     return package.revision
@@ -555,11 +605,13 @@ __all__ = [
     "StagingError",
     "UnsafePackage",
     "apply_install",
+    "gc_staged",
     "list_staged",
     "load_staged",
     "normalize_digest",
     "package_path",
     "package_revision_of",
+    "staging_stats",
     "plan_install",
     "remove_staged",
     "stage_package",

@@ -18,6 +18,7 @@ from massaru.staging import (
     StagingError,
     UnsafePackage,
     apply_install,
+    gc_staged,
     list_staged,
     load_staged,
     normalize_digest,
@@ -25,6 +26,7 @@ from massaru.staging import (
     plan_install,
     remove_staged,
     stage_package,
+    staging_stats,
 )
 
 
@@ -286,3 +288,30 @@ def test_list_staged_is_read_only(staging_root: Path, tmp_path: Path) -> None:
 def test_missing_package_is_not_found(staging_root: Path) -> None:
     with pytest.raises(PackageNotFound):
         load_staged(staging_root, "sha256:" + "c" * 64, digest_fn=tree_digest)
+
+
+def test_staging_stats_and_gc(staging_root: Path, tmp_path: Path) -> None:
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    first_root.mkdir()
+    second_root.mkdir()
+    first = make_source(first_root, {"prompt.md": b"one"})
+    second = make_source(second_root, {"prompt.md": b"two"})
+    first_digest = tree_digest(first)
+    second_digest = tree_digest(second)
+    stage_package(first, staging_root, digest=first_digest, digest_fn=tree_digest)
+    stage_package(second, staging_root, digest=second_digest, digest_fn=tree_digest)
+
+    stats = staging_stats(staging_root)
+    assert stats["packages"] == 2
+    assert stats["bytes"] > 0
+
+    dry = gc_staged(staging_root, [first_digest], dry_run=True)
+    assert dry == [second_digest]
+    assert package_path(staging_root, second_digest).is_dir()
+
+    removed = gc_staged(staging_root, [first_digest])
+    assert removed == [second_digest]
+    assert package_path(staging_root, first_digest).is_dir()
+    assert not package_path(staging_root, second_digest).exists()
+    assert staging_stats(staging_root)["packages"] == 1
