@@ -1,0 +1,288 @@
+"""T2 staging/install tests (harness SDD 11.11, application 0.2)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from massaru.staging import (
+    ExistingInstall,
+    InvalidDigest,
+    PackageInUse,
+    PackageNotFound,
+    PackageTampered,
+    StagingError,
+    UnsafePackage,
+    apply_install,
+    list_staged,
+    load_staged,
+    normalize_digest,
+    package_path,
+    plan_install,
+    remove_staged,
+    stage_package,
+)
+
+
+def tree_digest(root: Path) -> str:
+    """Test-only canonical digest: relative path + sha256(content), sorted."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for directory, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(directory)
+        for name in filenames:
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            digest.update(b"\n")
+    return "sha256:" + digest.hexdigest()
+
+
+def make_source(root: Path, files: dict[str, bytes] | None = None) -> Path:
+    source = root / "source"
+    source.mkdir()
+    for name, data in (files or {"prompt.md": b"golem prompt", "body/a.txt": b"a"}).items():
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return source
+
+
+def chmod_tree(root: Path) -> None:
+    for directory, dirnames, filenames in os.walk(root):
+        for name in dirnames:
+            try:
+                os.chmod(Path(directory) / name, 0o700)
+            except OSError:
+                pass
+        for name in filenames:
+            try:
+                os.chmod(Path(directory) / name, 0o600)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+
+
+@pytest.fixture()
+def staging_root(tmp_path: Path) -> Path:
+    root = tmp_path / "staging"
+    yield root
+    chmod_tree(root)
+
+
+def test_normalize_digest_accepts_bare_and_prefixed() -> None:
+    bare = "a" * 64
+    assert normalize_digest(bare) == "sha256:" + bare
+    assert normalize_digest("sha256:" + bare.upper()) == "sha256:" + bare
+    for bad in ("", "sha256:", "a" * 63, "z" * 64, None):
+        with pytest.raises(InvalidDigest):
+            normalize_digest(bad)  # type: ignore[arg-type]
+
+
+def test_stage_package_publishes_verified_tree(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+
+    package = stage_package(
+        source, staging_root, digest=digest, digest_fn=tree_digest, revision=1
+    )
+
+    assert package.digest == digest
+    assert package.root.is_dir()
+    assert package.meta_path.is_file()
+    assert (package.root / "prompt.md").read_bytes() == b"golem prompt"
+    assert (package.root / "body" / "a.txt").read_bytes() == b"a"
+    assert package.root.stat().st_mode & 0o777 == 0o500
+    assert (package.root / "prompt.md").stat().st_mode & 0o777 == 0o400
+    meta = json.loads(package.meta_path.read_text(encoding="utf-8"))
+    assert meta["digest"] == digest
+    assert meta["revision"] == 1
+    assert str(source) not in package.meta_path.read_text(encoding="utf-8")
+
+    loaded = load_staged(staging_root, digest, digest_fn=tree_digest)
+    assert loaded.digest == digest
+    assert loaded.revision == 1
+
+
+def test_stage_is_idempotent_and_does_not_overwrite(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    first = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    before = (first.root / "prompt.md").read_bytes()
+
+    second = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    assert second.root == first.root
+    assert (second.root / "prompt.md").read_bytes() == before
+    assert len(list_staged(staging_root)) == 1
+
+
+def test_tampered_copy_is_rejected(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    package = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    target = package.root / "prompt.md"
+    os.chmod(target, 0o600)
+    target.write_bytes(b"tampered")
+
+    with pytest.raises(PackageTampered):
+        load_staged(staging_root, digest, digest_fn=tree_digest)
+
+
+def test_wrong_digest_never_publishes(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    wrong = "sha256:" + "0" * 64
+
+    with pytest.raises(PackageTampered):
+        stage_package(source, staging_root, digest=wrong, digest_fn=tree_digest)
+
+    assert not package_path(staging_root, wrong).exists()
+    assert not list_staged(staging_root)
+
+
+def test_symlink_is_rejected(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    (source / "link").symlink_to(source / "prompt.md")
+    digest = tree_digest(source)
+
+    with pytest.raises(UnsafePackage):
+        stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    assert not package_path(staging_root, digest).exists()
+
+
+def test_plan_install_policy() -> None:
+    digest_a = "sha256:" + "a" * 64
+    digest_b = "sha256:" + "b" * 64
+
+    created = plan_install(None, digest=digest_a)
+    assert (created.action, created.package_revision, created.status) == ("create", 1, 201)
+
+    same = plan_install(
+        ExistingInstall("golem", digest_a, 1, "Active"), digest=digest_a
+    )
+    assert (same.action, same.package_revision) == ("noop", 1)
+
+    for phase in ("Active", "Paused", "Fencing", "Unknown"):
+        rejected = plan_install(
+            ExistingInstall("golem", digest_a, 1, phase), digest=digest_b
+        )
+        assert rejected.action == "reject"
+        assert rejected.status == 409
+        assert rejected.reason == "ReinstallRequiresStop"
+
+    for phase in ("Created", "Queued", "Done", "Failed", "Dead"):
+        reinstalled = plan_install(
+            ExistingInstall("golem", digest_a, 2, phase), digest=digest_b
+        )
+        assert reinstalled.action == "reinstall"
+        assert reinstalled.package_revision == 3
+
+    invalid = plan_install(
+        ExistingInstall("golem", digest_a, 1, "Pending"), digest=digest_b
+    )
+    assert (invalid.action, invalid.status, invalid.reason) == (
+        "reject",
+        422,
+        "InvalidPhase",
+    )
+
+
+def test_apply_install_rejects_active_before_staging(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest_b = tree_digest(source)
+    digest_a = "sha256:" + "a" * 64
+
+    with pytest.raises(PackageInUse):
+        apply_install(
+            source,
+            staging_root,
+            digest=digest_b,
+            digest_fn=tree_digest,
+            existing=ExistingInstall("golem", digest_a, 1, "Active"),
+        )
+    assert not package_path(staging_root, digest_b).exists()
+
+
+def test_noop_restages_lost_staging(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    remove_staged(staging_root, digest)
+
+    result = apply_install(
+        source,
+        staging_root,
+        digest=digest,
+        digest_fn=tree_digest,
+        existing=ExistingInstall("golem", digest, 1, "Paused"),
+    )
+    assert result.plan.action == "noop"
+    assert result.package.digest == digest
+
+
+def test_remove_refuses_active_and_is_idempotent(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    with pytest.raises(PackageInUse):
+        remove_staged(staging_root, digest, active=True)
+    assert package_path(staging_root, digest).is_dir()
+
+    assert remove_staged(staging_root, digest) is True
+    assert not package_path(staging_root, digest).exists()
+    assert remove_staged(staging_root, digest) is False
+
+
+def test_atomic_failure_leaves_no_target(
+    staging_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+
+    def fail_replace(src: Path, dst: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError):
+        stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    assert not package_path(staging_root, digest).exists()
+    tmp_root = staging_root / "tmp"
+    assert not tmp_root.exists() or not any(tmp_root.iterdir())
+
+
+def test_list_staged_is_read_only(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    before = package_path(staging_root, digest).stat().st_mtime_ns
+    items = list_staged(staging_root)
+    after = package_path(staging_root, digest).stat().st_mtime_ns
+
+    assert [item.digest for item in items] == [digest]
+    assert before == after
+
+
+def test_missing_package_is_not_found(staging_root: Path) -> None:
+    with pytest.raises(PackageNotFound):
+        load_staged(staging_root, "sha256:" + "c" * 64, digest_fn=tree_digest)

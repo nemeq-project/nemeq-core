@@ -1,0 +1,566 @@
+"""Content-addressed package staging and install policy (harness T2).
+
+The harness separates three questions:
+
+* **canon / digest** — T1 loader (``load_package`` and ``digest_fn``);
+* **staging** — this module: an immutable copy of a verified package tree,
+  addressed by its digest, never the source path;
+* **install policy** — pure ``(epishu, digest)`` idempotency, reinstall
+  rejection while the incarnation is active, and ``package_revision`` growth.
+
+This module deliberately knows nothing about the apiserver store or systemd.
+It returns decisions and performs filesystem effects only on an explicitly
+passed staging root.  The caller (massaru reconcile / T2 executor) wires the
+apiserver object and audit.
+
+Layout (profile)::
+
+    <staging_root>/
+        packages/<digest-hex>/
+            meta.json          # digest, revision, created_at; no source path
+            package/           # immutable tree, dirs 0500, files 0400
+        tmp/<uuid>/            # private staging before atomic rename
+
+The package tree digest is supplied by T1 as ``digest_fn: Callable[[Path], str]``.
+T2 verifies the *copy* after copying, not the source before copying: that is
+the TOCTOU boundary from SDD 11.3.  A digest mismatch never publishes anything.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import stat
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+DIGEST_PREFIX = "sha256:"
+_HEX_LEN = 64
+_PACKAGE_DIR = "package"
+_META_FILE = "meta.json"
+_PACKAGES_DIR = "packages"
+_TMP_DIR = "tmp"
+
+# SDD 11.2: these phases mean the old worker may still hold/write state.
+ACTIVE_PHASES = frozenset({"Active", "Paused", "Fencing", "Unknown"})
+# Phases in which a different digest may be installed (massaru is stopped).
+STOPPED_PHASES = frozenset(
+    {"Created", "Queued", "Done", "Failed", "Dead", "Corrupted"}
+)
+
+
+class StagingError(Exception):
+    """Base staging failure with an HTTP-ish status and stable code."""
+
+    code = "StagingFailed"
+    status = 500
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class InvalidDigest(StagingError):
+    code = "InvalidDigest"
+    status = 422
+
+
+class PackageNotFound(StagingError):
+    code = "PackageNotFound"
+    status = 404
+
+
+class PackageTampered(StagingError):
+    code = "Tampered"
+    status = 409
+
+
+class UnsafePackage(StagingError):
+    code = "BadPackage"
+    status = 422
+
+
+class PackageInUse(StagingError):
+    code = "ReinstallRequiresStop"
+    status = 409
+
+
+@dataclass(frozen=True)
+class StagedPackage:
+    """A verified, immutable package copy."""
+
+    digest: str
+    root: Path
+    meta_path: Path
+    revision: int = 1
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ExistingInstall:
+    """The install state as observed from the Epishu object."""
+
+    epishu: str
+    digest: str
+    package_revision: int
+    phase: str
+
+
+@dataclass(frozen=True)
+class InstallPlan:
+    """Pure decision for an ``apply`` request.
+
+    ``action`` is one of ``create``, ``noop``, ``reinstall``, ``reject``.
+    ``status`` mirrors the HTTP status the controller should return.
+    """
+
+    action: str
+    package_revision: int
+    status: int = 200
+    reason: str = ""
+
+    @property
+    def allowed(self) -> bool:
+        return self.action != "reject"
+
+
+@dataclass(frozen=True)
+class InstallResult:
+    package: StagedPackage
+    plan: InstallPlan
+
+
+def normalize_digest(value: str) -> str:
+    """Return ``sha256:<64 lowercase hex>`` or raise ``InvalidDigest``.
+
+    Accepts the canonical ``sha256:...`` form and a bare 64-hex string; the
+    latter is normalized so CLI input from different tools cannot create two
+    staging keys for the same content.
+    """
+    if not isinstance(value, str):
+        raise InvalidDigest("digest must be a string")
+    text = value.strip().lower()
+    if text.startswith(DIGEST_PREFIX):
+        text = text[len(DIGEST_PREFIX) :]
+    if len(text) != _HEX_LEN or any(c not in "0123456789abcdef" for c in text):
+        raise InvalidDigest("digest must be sha256:<64 hex>")
+    return DIGEST_PREFIX + text
+
+
+def _digest_hex(digest: str) -> str:
+    return normalize_digest(digest)[len(DIGEST_PREFIX) :]
+
+
+def package_path(staging_root: Path, digest: str) -> Path:
+    return Path(staging_root) / _PACKAGES_DIR / _digest_hex(digest)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _safe_digest_call(digest_fn: Callable[[Path], str], root: Path) -> str:
+    try:
+        value = digest_fn(root)
+    except OSError as exc:
+        raise StagingError(f"digest computation failed: {exc}") from exc
+    return normalize_digest(value)
+
+
+def _copy_file(src: Path, dst: Path) -> None:
+    """Copy one regular file without following symlinks; fsync the result."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd_in = os.open(src, flags)
+    except OSError as exc:
+        raise UnsafePackage(f"cannot open package file {src.name!r}: {exc}") from exc
+    try:
+        st = os.fstat(fd_in)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafePackage(f"non-regular package entry: {src.name!r}")
+        if st.st_nlink > 1:
+            raise UnsafePackage(f"hard link in package: {src.name!r}")
+        fd_out = os.open(
+            dst,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o400,
+        )
+        try:
+            with os.fdopen(fd_in, "rb", closefd=False) as fin, os.fdopen(
+                fd_out, "wb", closefd=False
+            ) as fout:
+                shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                fout.flush()
+                os.fsync(fout.fileno())
+        finally:
+            os.close(fd_in)
+            os.close(fd_out)
+            fd_in = -1
+    finally:
+        if fd_in >= 0:
+            os.close(fd_in)
+    os.chmod(dst, 0o400)
+
+
+def _rmtree(path: Path) -> None:
+    """Remove a staged tree whose directories are intentionally read-only."""
+    path = Path(path)
+    if not path.exists():
+        return
+    for root, dirs, _files in os.walk(path):
+        for name in dirs:
+            try:
+                os.chmod(os.path.join(root, name), 0o700)
+            except OSError:
+                pass
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _revision(value: object, default: int = 1) -> int:
+    try:
+        result = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return result if result >= 1 else default
+
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Recursively copy a package tree; reject symlinks/specials/hard links.
+
+    Directories are created writable during the copy and narrowed to 0500 at
+    the end.  Every file and every directory is fsynced before the caller's
+    atomic rename, so a crash cannot publish a half-written package.
+    """
+    src = Path(src)
+    if src.is_symlink():
+        raise UnsafePackage("package root must not be a symlink")
+    if not src.is_dir():
+        raise UnsafePackage("package source is not a directory")
+    dst.mkdir(mode=0o700)
+    try:
+        entries = sorted(os.scandir(src), key=lambda entry: entry.name)
+    except OSError as exc:
+        raise UnsafePackage(f"cannot read package source: {exc}") from exc
+
+    try:
+        for entry in entries:
+            if entry.is_symlink():
+                raise UnsafePackage(f"symlink in package: {entry.name!r}")
+            source = Path(entry.path)
+            target = dst / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                _copy_tree(source, target)
+            elif entry.is_file(follow_symlinks=False):
+                _copy_file(source, target)
+            else:
+                raise UnsafePackage(f"unsupported package entry: {entry.name!r}")
+        _fsync_dir(dst)
+        os.chmod(dst, 0o500)
+    except Exception:
+        _rmtree(dst)
+        raise
+
+
+def _write_meta(path: Path, payload: dict) -> None:
+    data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_meta(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise StagingError(f"invalid staging metadata: {exc}") from exc
+    if not isinstance(data, dict):
+        raise StagingError("invalid staging metadata: not an object")
+    return data
+
+
+def load_staged(
+    staging_root: Path,
+    digest: str,
+    *,
+    digest_fn: Callable[[Path], str],
+) -> StagedPackage:
+    """Load and verify an existing staged package.
+
+    Verification is mandatory: a caller that trusts the directory name alone
+    would accept a tampered worker copy.  Missing metadata/tree is a staging
+    corruption, not a silent reinstall.
+    """
+    expected = normalize_digest(digest)
+    target = package_path(staging_root, expected)
+    tree = target / _PACKAGE_DIR
+    meta_path = target / _META_FILE
+    if not target.is_dir() or not tree.is_dir() or not meta_path.is_file():
+        raise PackageNotFound(f"staged package not found: {expected}")
+    meta = _read_meta(meta_path)
+    if meta.get("digest") != expected:
+        raise PackageTampered("staging metadata digest mismatch")
+    actual = _safe_digest_call(digest_fn, tree)
+    if not hmac.compare_digest(actual, expected):
+        raise PackageTampered("staged package digest mismatch")
+    revision = _revision(meta.get("revision"))
+    return StagedPackage(
+        digest=expected,
+        root=tree,
+        meta_path=meta_path,
+        revision=revision,
+        created_at=str(meta.get("created_at", "")),
+    )
+
+
+def stage_package(
+    source: Path,
+    staging_root: Path,
+    *,
+    digest: str,
+    digest_fn: Callable[[Path], str],
+    revision: int = 1,
+    now: str | None = None,
+) -> StagedPackage:
+    """Copy ``source`` into content-addressed storage and verify the copy.
+
+    The digest is verified **after** copying and **before** the atomic rename.
+    If the destination already exists, it is verified and returned unchanged;
+    this is the idempotent path for a repeated ``apply``.
+    """
+    expected = normalize_digest(digest)
+    if not isinstance(revision, int) or revision < 1:
+        raise StagingError("package_revision must be a positive integer")
+    staging_root = Path(staging_root)
+    target = package_path(staging_root, expected)
+
+    if target.exists():
+        return load_staged(staging_root, expected, digest_fn=digest_fn)
+
+    packages = staging_root / _PACKAGES_DIR
+    tmp_root = staging_root / _TMP_DIR
+    packages.mkdir(parents=True, exist_ok=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_root / uuid.uuid4().hex
+    try:
+        tmp.mkdir(mode=0o700)
+        _copy_tree(Path(source), tmp / _PACKAGE_DIR)
+        actual = _safe_digest_call(digest_fn, tmp / _PACKAGE_DIR)
+        if not hmac.compare_digest(actual, expected):
+            raise PackageTampered(
+                f"package digest mismatch: expected {expected}, got {actual}"
+            )
+        _write_meta(
+            tmp / _META_FILE,
+            {
+                "digest": expected,
+                "revision": revision,
+                "created_at": now or _utc_now(),
+            },
+        )
+        _fsync_dir(tmp)
+        try:
+            os.replace(tmp, target)
+        except OSError:
+            # Concurrent staging of the same digest won the rename.  Verify
+            # that copy and return it; never leave the temp tree behind.
+            if target.exists():
+                _rmtree(tmp)
+                return load_staged(staging_root, expected, digest_fn=digest_fn)
+            raise
+        _fsync_dir(packages)
+        return load_staged(staging_root, expected, digest_fn=digest_fn)
+    except Exception:
+        _rmtree(tmp)
+        raise
+
+
+def list_staged(staging_root: Path) -> list[StagedPackage]:
+    """Read-only inventory; metadata only, no tree verification."""
+    packages = Path(staging_root) / _PACKAGES_DIR
+    if not packages.is_dir():
+        return []
+    result: list[StagedPackage] = []
+    for child in sorted(packages.iterdir(), key=lambda path: path.name):
+        if not child.is_dir() or len(child.name) != _HEX_LEN:
+            continue
+        meta_path = child / _META_FILE
+        try:
+            meta = _read_meta(meta_path)
+        except StagingError:
+            continue
+        digest = meta.get("digest")
+        revision = meta.get("revision", 1)
+        if not isinstance(digest, str) or not isinstance(revision, int):
+            continue
+        result.append(
+            StagedPackage(
+                digest=digest,
+                root=child / _PACKAGE_DIR,
+                meta_path=meta_path,
+                revision=_revision(revision),
+                created_at=str(meta.get("created_at", "")),
+            )
+        )
+    return result
+
+
+def remove_staged(
+    staging_root: Path,
+    digest: str,
+    *,
+    active: bool = False,
+) -> bool:
+    """Remove a staged package; refuse while an incarnation may still use it."""
+    expected = normalize_digest(digest)
+    if active:
+        raise PackageInUse("cannot remove staging of an active incarnation")
+    target = package_path(staging_root, expected)
+    if not target.exists():
+        return False
+    _rmtree(target)
+    _fsync_dir(target.parent)
+    return True
+
+
+def plan_install(
+    existing: ExistingInstall | None,
+    *,
+    digest: str,
+) -> InstallPlan:
+    """Pure install policy from SDD 11.11.
+
+    * no Epishu -> create, ``package_revision=1``;
+    * same digest -> no-op, revision unchanged;
+    * different digest while Active/Paused/Fencing/Unknown -> reject 409
+      ``ReinstallRequiresStop``;
+    * different digest while stopped -> reinstall, revision + 1.
+    """
+    expected = normalize_digest(digest)
+    if existing is None:
+        return InstallPlan(action="create", package_revision=1, status=201)
+    try:
+        current = normalize_digest(existing.digest)
+    except InvalidDigest:
+        return InstallPlan(
+            action="reject",
+            package_revision=0,
+            status=422,
+            reason="InvalidDigest",
+        )
+    if current == expected:
+        return InstallPlan(
+            action="noop",
+            package_revision=_revision(existing.package_revision),
+            status=200,
+        )
+    if existing.phase in ACTIVE_PHASES:
+        return InstallPlan(
+            action="reject",
+            package_revision=_revision(existing.package_revision),
+            status=409,
+            reason="ReinstallRequiresStop",
+        )
+    if existing.phase not in STOPPED_PHASES:
+        return InstallPlan(
+            action="reject",
+            package_revision=_revision(existing.package_revision),
+            status=422,
+            reason="InvalidPhase",
+        )
+    return InstallPlan(
+        action="reinstall",
+        package_revision=_revision(existing.package_revision) + 1,
+        status=200,
+    )
+
+
+def apply_install(
+    source: Path,
+    staging_root: Path,
+    *,
+    digest: str,
+    digest_fn: Callable[[Path], str],
+    existing: ExistingInstall | None = None,
+) -> InstallResult:
+    """Stage (if needed) and return the install decision.
+
+    A no-op whose staging copy is missing is re-staged from ``source``; this is
+    recovery from a lost staging area, not a silent digest change.
+    """
+    plan = plan_install(existing, digest=digest)
+    if not plan.allowed:
+        raise PackageInUse(plan.reason or "install rejected")
+    if plan.action == "noop":
+        try:
+            package = load_staged(staging_root, digest, digest_fn=digest_fn)
+        except PackageNotFound:
+            package = stage_package(
+                source,
+                staging_root,
+                digest=digest,
+                digest_fn=digest_fn,
+                revision=plan.package_revision,
+            )
+    else:
+        package = stage_package(
+            source,
+            staging_root,
+            digest=digest,
+            digest_fn=digest_fn,
+            revision=plan.package_revision,
+        )
+    return InstallResult(package=package, plan=plan)
+
+
+def package_revision_of(package: StagedPackage) -> int:
+    """Small helper for callers that need a stable revision accessor."""
+    return package.revision
+
+
+__all__ = [
+    "ACTIVE_PHASES",
+    "STOPPED_PHASES",
+    "ExistingInstall",
+    "InstallPlan",
+    "InstallResult",
+    "InvalidDigest",
+    "PackageInUse",
+    "PackageNotFound",
+    "PackageTampered",
+    "StagedPackage",
+    "StagingError",
+    "UnsafePackage",
+    "apply_install",
+    "list_staged",
+    "load_staged",
+    "normalize_digest",
+    "package_path",
+    "package_revision_of",
+    "plan_install",
+    "remove_staged",
+    "stage_package",
+]
