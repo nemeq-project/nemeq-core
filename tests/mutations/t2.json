@@ -1,0 +1,86 @@
+[
+  {
+    "name": "T2-M1_load_digest_verify",
+    "file": "massaru/staging.py",
+    "old": "    actual = _safe_digest_call(digest_fn, tree)\n    if not hmac.compare_digest(actual, expected):",
+    "new": "    actual = _safe_digest_call(digest_fn, tree)\n    if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M2_tampered_publish_left",
+    "file": "massaru/staging.py",
+    "old": "        except PackageTampered:\n            # The digest was valid before rename but the published tree does\n            # not verify: do not leave a tampered object addressable.\n            _rmtree(target)\n            raise",
+    "new": "        except PackageTampered:\n            raise",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M3_reinstall_allowed_active",
+    "file": "massaru/staging.py",
+    "old": "    if existing.phase in ACTIVE_PHASES:",
+    "new": "    if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M4_no_revision_bump",
+    "file": "massaru/staging.py",
+    "old": "        package_revision=_revision(existing.package_revision) + 1,",
+    "new": "        package_revision=_revision(existing.package_revision),",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M5_remove_active_allowed",
+    "file": "massaru/staging.py",
+    "old": "            if phase in ACTIVE_PHASES:\n                raise PackageInUse(",
+    "new": "            if False:\n                raise PackageInUse(",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M6_gc_removes_kept",
+    "file": "massaru/staging.py",
+    "old": "        if package.digest in protected:",
+    "new": "        if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M7_gc_incomplete_allowed",
+    "file": "massaru/staging.py",
+    "old": "    if not used_set <= protected:",
+    "new": "    if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M8_gc_spoofed_meta_allowed",
+    "file": "massaru/staging.py",
+    "old": "        if digest != dir_digest:",
+    "new": "        if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M9_remove_incomplete_allowed",
+    "file": "massaru/staging.py",
+    "old": "        if references is None or not references_complete:",
+    "new": "        if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M10_unknown_phase_allowed",
+    "file": "massaru/staging.py",
+    "old": "            if phase not in STOPPED_PHASES:",
+    "new": "            if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M11_force_audit_skipped",
+    "file": "massaru/staging.py",
+    "old": "    if force:\n        _audit_remove(",
+    "new": "    if False:\n        _audit_remove(",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M12_audit_dir_not_fsynced",
+    "file": "massaru/staging.py",
+    "old": "    _fsync_dir(root)\n",
+    "new": "    pass\n",
+    "test": "tests/v1/test_staging.py"
+  }
+]
