@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import stat
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .errors import GatewayError
@@ -147,4 +149,69 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_ru
     if dry_run is not None:
         return server
     server.serve_forever()
+    return server
+
+
+class UnixHTTPServer(ThreadingHTTPServer):
+    """HTTP-сервер на AF_UNIX. proto-профиль: Idu на UDS (APP §4.2a)."""
+
+    address_family = socket.AF_UNIX
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        # Пропускаем TCP-специфичный bind из HTTPServer: он делает
+        # setsockopt(SO_REUSEADDR) и getfqdn(), что для AF_UNIX неприменимо.
+        self.socket.bind(self.server_address)
+        self.server_name = "nemeq-idu"
+        self.server_port = 0
+
+
+def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None:
+    """Удалить stale сокет и каталог, если нужно; каталог создаётся 0755."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        raise SystemExit(f"{path} exists and is not a socket")
+    os.unlink(path)
+
+
+def serve_uds(
+    gateway: Gateway,
+    path: str,
+    *,
+    gid: int | None = None,
+    mode: int = 0o660,
+    dry_run=None,
+):
+    """Блокирующий UDS-сервер. Возвращает объект для тестов (dry_run)."""
+    Handler.gateway = gateway
+    Handler.token_agents = None
+    prepare_uds(path, gid=gid, mode=mode)
+    server = UnixHTTPServer(path, Handler)
+    try:
+        os.chmod(path, mode)
+        if gid is not None:
+            os.chown(path, -1, gid)
+    except OSError as exc:
+        server.server_close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        raise SystemExit(f"cannot set UDS permissions on {path}: {exc}") from exc
+    if dry_run is not None:
+        return server
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
     return server
