@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import socket
@@ -154,24 +155,52 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_ru
 
 
 class UnixHTTPServer(ThreadingHTTPServer):
-    """HTTP-сервер на AF_UNIX. proto-профиль: Idu на UDS (APP §4.2a)."""
+    """HTTP-сервер на AF_UNIX. proto-профиль: Idu на UDS (APP §4.2a).
+
+    Права применяются в server_bind — то есть ДО listen (server_activate).
+    Сокет, который ещё не слушает, подключить нельзя, поэтому окно, где
+    путь существует с широкими правами, недоступно снаружи.
+    """
 
     address_family = socket.AF_UNIX
     allow_reuse_address = False
+    uds_mode: int = 0o660
+    uds_gid: int | None = None
+    uds_ino: int | None = None
+
+    def __init__(self, address, handler, *, mode: int = 0o660, gid: int | None = None,
+                 bind_and_activate: bool = True) -> None:
+        self.uds_mode = mode
+        self.uds_gid = gid
+        super().__init__(address, handler, bind_and_activate)
 
     def server_bind(self) -> None:
-        # Пропускаем TCP-специфичный bind из HTTPServer: он делает
-        # setsockopt(SO_REUSEADDR) и getfqdn(), что для AF_UNIX неприменимо.
-        self.socket.bind(self.server_address)
+        # TCP-специфичный bind из HTTPServer неприменим к AF_UNIX.
+        old_umask = os.umask(0o077)
+        try:
+            self.socket.bind(self.server_address)
+        finally:
+            os.umask(old_umask)
         self.server_name = "nemeq-idu"
         self.server_port = 0
+        self._apply_uds_perms()
+
+    def _apply_uds_perms(self) -> None:
+        path = self.server_address
+        # follow_symlinks=False: права не уходят на цель подменённой ссылки.
+        os.chmod(path, self.uds_mode, follow_symlinks=False)
+        if self.uds_gid is not None:
+            os.chown(path, -1, self.uds_gid, follow_symlinks=False)
+        self.uds_ino = os.lstat(path).st_ino
+
+    def server_activate(self) -> None:
+        super().server_activate()  # listen — только после прав
 
 
 def _probe_connect(path: str) -> int | None:
     """Проверить сокет пробным connect.
 
-    Возвращает None, если соединение установилось (слушатель жив), иначе
-    errno ошибки — решение принимает prepare_uds.
+    None — соединение установилось (слушатель жив), иначе errno ошибки.
     """
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     probe.settimeout(2)
@@ -179,18 +208,17 @@ def _probe_connect(path: str) -> int | None:
         probe.connect(path)
     except OSError as exc:
         return exc.errno or -1
-    else:
-        return None
     finally:
         probe.close()
+    return None
 
 
 def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None:
-    """Подготовить путь сокета: создать каталог, убрать stale, защитить живой.
+    """Подготовить путь сокета: каталог, stale, защита живого.
 
-    Живой сокет не удаляем. Stale — только однозначный отказ слушателя
-    (ECONNREFUSED/ENOENT). Любая другая ошибка пробы (EACCES, таймаут)
-    означает «неизвестно» → запуск прерывается, путь остаётся.
+    Живой сокет не удаляем. Stale — только ECONNREFUSED/ENOENT.
+    Прочие ошибки пробы (EACCES, таймаут) означают «неизвестно»: запуск
+    прерывается, путь остаётся.
     """
     directory = os.path.dirname(path)
     if directory:
@@ -211,6 +239,13 @@ def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None
             f"cannot probe {path} (errno {err}); refusing to remove a socket "
             "whose liveness is unknown"
         )
+    # Удаляем только тот inode, который проверили: путь мог быть подменён.
+    try:
+        now = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+        raise SystemExit(f"{path} changed during stale check; refusing to remove")
     os.unlink(path)
 
 
@@ -222,30 +257,40 @@ def serve_uds(
     mode: int = 0o660,
     dry_run=None,
 ):
-    """Блокирующий UDS-сервер. Возвращает объект для тестов (dry_run)."""
+    """Блокирующий UDS-сервер.
+
+    Единый lifecycle: подготовка → bind с правами → listen → обслуживание →
+    снятие своего сокета. Всё под flock на `<path>.lock`, поэтому два
+    процесса не готовят путь одновременно. В finally удаляется только
+    сокет, созданный этим процессом (сверка inode).
+    """
     Handler.gateway = gateway
     Handler.token_agents = None
-    prepare_uds(path, gid=gid, mode=mode)
-    server = UnixHTTPServer(path, Handler)
+
+    lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    server: UnixHTTPServer | None = None
+    keep = dry_run is not None
     try:
-        os.chmod(path, mode)
-        if gid is not None:
-            os.chown(path, -1, gid)
-    except OSError as exc:
-        server.server_close()
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        raise SystemExit(f"cannot set UDS permissions on {path}: {exc}") from exc
-    if dry_run is not None:
-        return server
-    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        prepare_uds(path, gid=gid, mode=mode)
+        # Права и inode пишутся в server_bind (до listen), listen — в
+        # server_activate внутри конструктора.
+        server = UnixHTTPServer(path, Handler, mode=mode, gid=gid)
+        if keep:
+            return server
         server.serve_forever()
+        return server
     finally:
-        server.server_close()
+        if server is not None and not keep:
+            server.server_close()
+            if server.uds_ino is not None:
+                try:
+                    cur = os.lstat(path)
+                except FileNotFoundError:
+                    cur = None
+                if cur is not None and cur.st_ino == server.uds_ino:
+                    os.unlink(path)
         try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-    return server
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)

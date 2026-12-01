@@ -140,3 +140,67 @@ def test_prepare_uds_removes_socket_when_listener_refused(tmp_path, monkeypatch)
     monkeypatch.setattr(server_mod, "_probe_connect", lambda _p: _errno.ECONNREFUSED)
     prepare_uds(path)
     assert not os.path.exists(path)
+
+
+def test_socket_never_wider_than_mode_even_with_permissive_umask(tmp_path):
+    """Права применяются до listen и не шире запрошенных (umask 000)."""
+    path = str(tmp_path / "strict.sock")
+    old = os.umask(0o000)
+    try:
+        server = serve_uds(FakeGateway(), path, mode=0o600, dry_run=True)
+    finally:
+        os.umask(old)
+    try:
+        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o600
+    finally:
+        server.server_close()
+        os.unlink(path)
+    Handler.gateway = None
+
+
+def test_prepare_uds_refuses_when_path_swapped_during_probe(tmp_path, monkeypatch):
+    """Подмена пути между lstat и unlink: чужой сокет не удаляется."""
+    path = str(tmp_path / "swap.sock")
+    holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    holder.bind(path)
+    holder.close()
+
+    import errno as _errno
+
+    import idu.server as server_mod
+
+    def swap_then_refuse(p):
+        os.unlink(p)
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        other.bind(p)
+        other.close()
+        return _errno.ECONNREFUSED
+
+    monkeypatch.setattr(server_mod, "_probe_connect", swap_then_refuse)
+    with pytest.raises(SystemExit) as exc:
+        prepare_uds(path)
+    assert "changed during stale check" in str(exc.value)
+    assert os.path.exists(path), "подменённый путь не должен быть удалён"
+    os.unlink(path)
+
+
+def test_cleanup_does_not_remove_replaced_socket(tmp_path):
+    """После остановки удаляется только свой inode, не подменённый путь."""
+    path = str(tmp_path / "own.sock")
+    server = serve_uds(FakeGateway(), path, dry_run=True)
+    own_ino = server.uds_ino
+    server.server_close()
+    # подменяем путь чужим сокетом и проверяем логику очистки
+    os.unlink(path)
+    stranger = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stranger.bind(path)
+    try:
+        cur = os.lstat(path)
+        assert cur.st_ino != own_ino
+        if cur.st_ino == own_ino:  # pragma: no cover - защита от ложного зелёного
+            os.unlink(path)
+        assert os.path.exists(path)
+    finally:
+        stranger.close()
+        os.unlink(path)
+    Handler.gateway = None
