@@ -66,3 +66,28 @@ def test_api_requires_staged_digest_inside_lock(
     monkeypatch.setenv("NEMEQ_STAGING_REQUIRE_DIGEST", "1")
     with pytest.raises(Problem):
         api._require_staged({})
+
+
+def test_replace_status_rejects_package_digest(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import pytest
+
+    from apiserver.errors import Problem
+
+    class Store:
+        def get(self, key):
+            return {"name": "e", "spec": {}, "status": {}}
+
+        def put(self, *args, **kwargs):
+            raise AssertionError("status.packageDigest must not reach store")
+
+    api = Api(Store(), lambda: [], staging_root=tmp_path)
+    monkeypatch.setattr("apiserver.handlers.visible", lambda *a, **k: True)
+    with pytest.raises(Problem) as exc:
+        api.replace_status(
+            "epishus", "e",
+            {"status": {"packageDigest": "sha256:" + "a" * 64}},
+            actor="admin",
+        )
+    assert exc.value.status == 422

@@ -583,11 +583,13 @@ def test_install_references_from_api_snapshot() -> None:
     digest = "sha256:" + "a" * 64
     items = [
         {"metadata": {"name": "golem"},
-         "spec": {}, "status": {"packageDigest": digest, "packageRevision": 2,
-                                 "phase": "Done"}},
+         "spec": {"packageDigest": digest},
+         "status": {"packageDigest": digest, "packageRevision": 2,
+                    "phase": "Done"}},
         {"metadata": {"name": "golem-2"},
-         "spec": {}, "status": {"packageDigest": digest, "packageRevision": 1,
-                                 "phase": "Active"}},
+         "spec": {"packageDigest": digest},
+         "status": {"packageDigest": digest, "packageRevision": 1,
+                    "phase": "Active"}},
     ]
     refs = install_references_from_epishus(items)
     assert [r.epishu for r in refs] == ["golem", "golem-2"]
@@ -599,6 +601,17 @@ def test_install_references_missing_digest_fail_closed() -> None:
         install_references_from_epishus([
             {"metadata": {"name": "golem"}, "spec": {},
              "status": {"phase": "Done"}},
+        ])
+
+
+def test_install_references_reject_status_spec_mismatch() -> None:
+    digest_a = "sha256:" + "a" * 64
+    digest_b = "sha256:" + "b" * 64
+    with pytest.raises(StateUnknown):
+        install_references_from_epishus([
+            {"metadata": {"name": "golem"},
+             "spec": {"packageDigest": digest_a},
+             "status": {"packageDigest": digest_b, "phase": "Done"}},
         ])
 
 

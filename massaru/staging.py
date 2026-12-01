@@ -862,11 +862,17 @@ def install_references_from_epishus(
         spec = item.get("spec") or {}
         status = item.get("status") or {}
         name = str(meta.get("name") or item.get("name") or "")
-        digest = status.get("packageDigest") or spec.get("packageDigest")
+        spec_digest = spec.get("packageDigest")
+        status_digest = status.get("packageDigest")
+        if status_digest is not None and status_digest != spec_digest:
+            raise StateUnknown(
+                f"Epishu {name!r}: status.packageDigest != spec.packageDigest"
+            )
+        digest = spec_digest
         phase = status.get("phase")
         if not name or not isinstance(digest, str) or not isinstance(phase, str):
             raise StateUnknown(
-                f"Epishu {name!r} has no packageDigest/phase; refusal"
+                f"Epishu {name!r} has no spec.packageDigest/phase; refusal"
             )
         refs.append(
             ExistingInstall(

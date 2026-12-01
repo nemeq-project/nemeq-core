@@ -182,6 +182,14 @@ class Api:
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", "status not visible")
         new_status = body.get("status", {})
+        if not isinstance(new_status, dict):
+            raise Problem(422, "Invalid", "status must be an object")
+        if kind == "Epishu" and "packageDigest" in new_status:
+            raise Problem(
+                422, "ProtectedStatusField",
+                "status.packageDigest is controller-owned; "
+                "install references use spec.packageDigest",
+            )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             stored = self.store.put(key, {"name": name, "spec": old.get("spec") or {},
