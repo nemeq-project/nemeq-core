@@ -32,14 +32,19 @@ def classify_pytest_result(returncode: int, output: str) -> Verdict:
         return Verdict("error", f"pytest exit {returncode}")
     lowered = output.lower()
     for marker in (
+        "error at setup",
+        "error at teardown",
         "errors during collection",
         "error collecting",
         "importerror",
         "modulenotfounderror",
+        "fixture",
         "no tests ran",
     ):
         if marker in lowered:
-            return Verdict("error", f"collection/import problem: {marker}")
+            return Verdict("error", f"execution/setup problem: {marker}")
+    if "failed" not in lowered:
+        return Verdict("error", "pytest exit 1 without a test failure marker")
     return Verdict("killed")
 
 

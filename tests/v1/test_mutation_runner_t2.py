@@ -27,7 +27,9 @@ runner = load_runner()
     [
         (0, "1 passed", "survived"),
         (1, "FAILED tests/v1/test_staging.py::test_x", "killed"),
+        (1, "ERROR at setup of test_x\nE   RuntimeError", "error"),
         (1, "ERROR collecting tests/x.py", "error"),
+        (1, "fixture 'db' not found", "error"),
         (1, "ImportError: no module named x", "error"),
         (1, "no tests ran", "error"),
         (2, "Interrupted", "error"),

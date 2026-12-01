@@ -101,6 +101,13 @@ class StateUnknown(StagingError):
     status = 409
 
 
+class GCRequiresKeep(StagingError):
+    """GC without an explicit keep-set is fail-closed."""
+
+    code = "GCRequiresKeep"
+    status = 409
+
+
 @dataclass(frozen=True)
 class StagedPackage:
     """A verified, immutable package copy."""
@@ -585,9 +592,10 @@ def gc_staged(
     """Remove staged packages whose digest is not in ``keep``.
 
     ``keep`` must contain every digest referenced by an installed or active
-    Epishu.  The function is deliberately conservative: invalid digests in
-    ``keep`` are ignored (they cannot protect anything), and a package with
-    unreadable metadata is left in place rather than guessed away.
+    Epishu.  An empty keep-set is **fail-closed**: GC deletes nothing rather
+    than guessing that everything is unreferenced.  Invalid digests are
+    ignored (they cannot protect anything), and a package with unreadable
+    metadata is left in place.
     """
     protected: set[str] = set()
     for value in keep:
@@ -595,6 +603,8 @@ def gc_staged(
             protected.add(normalize_digest(value))
         except InvalidDigest:
             continue
+    if not protected:
+        raise GCRequiresKeep("gc requires at least one valid --keep digest")
     removed: list[str] = []
     for package in list_staged(staging_root):
         if package.digest in protected:
@@ -621,9 +631,10 @@ def run_cli_staging(
 
     Inventory and GC are metadata-only; they do not verify package trees
     (verification needs the T1 digest function and is done by the worker /
-    ``load_staged`` before use).  ``remove`` requires the real Epishu phase;
-    without it the operation is fail-closed.  ``force`` is an explicit,
-    audit-worthy operator override.
+    ``load_staged`` before use).  GC without a non-empty ``keep`` is
+    fail-closed.  ``remove`` requires the real Epishu phase; without it the
+    operation is fail-closed.  ``force`` is an explicit, audit-worthy
+    operator override and is never presented as a state check.
     """
     staging_root = Path(root)
     try:
@@ -685,6 +696,7 @@ __all__ = [
     "ExistingInstall",
     "InstallPlan",
     "InstallResult",
+    "GCRequiresKeep",
     "InvalidDigest",
     "PackageInUse",
     "PackageNotFound",

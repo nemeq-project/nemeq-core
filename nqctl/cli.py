@@ -109,8 +109,6 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     stg.add_argument("--digest", default=None, help="with remove")
     stg.add_argument("--keep", action="append", default=[], help="digest to keep (gc)")
     stg.add_argument("--dry-run", action="store_true", help="with gc")
-    stg.add_argument("--phase", default=None,
-                     help="with remove: real Epishu phase")
     stg.add_argument("--epishu", default=None,
                      help="with remove: read phase from Epishu via REST")
     stg.add_argument("--force", action="store_true",
@@ -157,21 +155,33 @@ def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
     if getattr(args, "local_staging", False):
-        phase = args.phase
-        if args.action == "remove" and args.epishu and not phase:
-            config = load_config()
-            client = Client(
-                resolve_url(args.api_url, config), resolve_actor(args.actor, config)
-            )
-            try:
-                obj = client.get("epishus", args.epishu)
-                phase = (obj.get("status") or {}).get("phase")
-            except ApiError as exc:
+        phase = None
+        if args.action == "remove":
+            if not args.epishu and not args.force:
                 print(json.dumps(
-                    {"title": "StateUnknown", "detail": str(exc)},
+                    {
+                        "title": "StateUnknown",
+                        "detail": "--epishu is required to read the real phase; "
+                                  "--force is the explicit override",
+                    },
                     ensure_ascii=False, sort_keys=True,
                 ))
-                return 1
+                return 409
+            if args.epishu:
+                config = load_config()
+                client = Client(
+                    resolve_url(args.api_url, config),
+                    resolve_actor(args.actor, config),
+                )
+                try:
+                    obj = client.get("epishus", args.epishu)
+                    phase = (obj.get("status") or {}).get("phase")
+                except ApiError as exc:
+                    print(json.dumps(
+                        {"title": "StateUnknown", "detail": str(exc)},
+                        ensure_ascii=False, sort_keys=True,
+                    ))
+                    return 409
         code, payload = staging_mod.run_cli_staging(
             args.action,
             args.root,

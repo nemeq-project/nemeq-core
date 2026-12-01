@@ -11,6 +11,7 @@ import pytest
 
 from massaru.staging import (
     ExistingInstall,
+    GCRequiresKeep,
     InvalidDigest,
     PackageInUse,
     PackageNotFound,
@@ -293,6 +294,11 @@ def test_missing_package_is_not_found(staging_root: Path) -> None:
         load_staged(staging_root, "sha256:" + "c" * 64, digest_fn=tree_digest)
 
 
+def test_gc_without_keep_is_fail_closed(staging_root: Path) -> None:
+    with pytest.raises(GCRequiresKeep):
+        gc_staged(staging_root, [])
+
+
 def test_staging_stats_and_gc(staging_root: Path, tmp_path: Path) -> None:
     first_root = tmp_path / "first"
     second_root = tmp_path / "second"
@@ -334,8 +340,14 @@ def test_staging_cli_adapter(staging_root: Path, tmp_path: Path) -> None:
     assert payload["packages"] == 1
 
     code, payload = run_cli_staging("gc", staging_root, keep=[], dry_run=True)
+    assert code == 409
+    assert payload["title"] == "GCRequiresKeep"
+
+    code, payload = run_cli_staging(
+        "gc", staging_root, keep=[digest], dry_run=True
+    )
     assert code == 0
-    assert payload["removed"] == [digest]
+    assert payload["removed"] == []
     assert package_path(staging_root, digest).is_dir()
 
     code, payload = run_cli_staging(
@@ -454,4 +466,18 @@ def test_cli_remove_unknown_phase_is_fail_closed(
     code, payload = run_cli_staging("remove", staging_root, digest=digest)
     assert code == 409
     assert payload["title"] == "StateUnknown"
+    assert package_path(staging_root, digest).is_dir()
+
+
+def test_nqctl_remove_requires_epishu(staging_root: Path, tmp_path: Path) -> None:
+    from nqctl.cli import main
+
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    code = main([
+        "staging", "remove", "--root", str(staging_root), "--digest", digest,
+    ])
+    assert code == 409
     assert package_path(staging_root, digest).is_dir()
