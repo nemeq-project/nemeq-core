@@ -197,3 +197,40 @@ def test_marker_name_reserved_in_source(tmp_path: Path) -> None:
     (root / ".package-digest").write_text("sha256:" + "0" * 64)
     with pytest.raises(BadPackage):
         load_package(manifest(), root)
+
+
+def test_materialize_rebuilds_unmarked_destination(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    dest = tmp_path / "materialized"
+    digest = materialize_package(manifest(), root, dest)
+    marker = tmp_path / f".{dest.name}.package-digest"
+    marker.unlink()
+    assert materialize_package(manifest(), root, dest) == digest
+    assert (dest / "prompt.md").read_bytes() == b"persona"
+    assert marker.is_file()
+
+
+def test_materialize_crash_before_dest_rename_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import massaru.awilu_package as pkg
+
+    root = source(tmp_path)
+    dest = tmp_path / "materialized"
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def fail_dest_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:  # marker rename succeeded; kill before dest
+            raise OSError("injected kill")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(pkg.os, "replace", fail_dest_replace)
+    with pytest.raises(OSError):
+        pkg.materialize_package(manifest(), root, dest)
+    assert not dest.exists()
+    assert not (tmp_path / f".{dest.name}.package-digest").exists()
+
+    monkeypatch.setattr(pkg.os, "replace", real_replace)
+    assert pkg.materialize_package(manifest(), root, dest).startswith("sha256:")

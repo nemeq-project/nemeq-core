@@ -250,5 +250,12 @@
     "old": "        actual = materialize_package(manifest, source, materialized)",
     "new": "        actual = loaded_digest",
     "test": "tests/v1/test_apply_package.py"
+  },
+  {
+    "name": "T2-M37_unmarked_dest_rejected",
+    "file": "massaru/awilu_package.py",
+    "old": "        if not marker.is_file():",
+    "new": "        if False:",
+    "test": "tests/v1/test_awilu_package.py"
   }
 ]

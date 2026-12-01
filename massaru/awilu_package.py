@@ -321,17 +321,25 @@ def materialize_package(
     dest = Path(dest)
     marker = dest.parent / f".{dest.name}.package-digest"
     if dest.exists():
-        try:
-            recorded = marker.read_text(encoding="utf-8").strip()
-        except OSError:
-            recorded = ""
-        if recorded == digest and _materialized_digest(dest, validated) == digest:
-            return digest
-        raise BadPackage(f"destination exists but does not verify: {dest}")
+        if not marker.is_file():
+            # Crash between marker and directory rename, or an older layout:
+            # rebuild instead of rejecting the unmarked directory.
+            _remove_materialized(dest)
+            if dest.exists():
+                raise BadPackage(f"cannot rebuild unmarked destination: {dest}")
+        else:
+            try:
+                recorded = marker.read_text(encoding="utf-8").strip()
+            except OSError:
+                recorded = ""
+            if recorded == digest and _materialized_digest(dest, validated) == digest:
+                return digest
+            raise BadPackage(f"destination exists but does not verify: {dest}")
     parent = dest.parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{dest.name}.tmp-{uuid.uuid4().hex}"
     published = False
+    marker_published = False
     try:
         tmp.mkdir(mode=0o700)
         for entry in files:
@@ -354,13 +362,16 @@ def materialize_package(
                 os.chmod(os.path.join(root, name), 0o500)
         marker_tmp = dest.parent / f".{dest.name}.marker-{uuid.uuid4().hex}"
         marker_tmp.write_text(digest + "\n", encoding="utf-8")
-        os.replace(tmp, dest)
-        published = True
         try:
+            # Marker first: a crash before the directory rename leaves no
+            # destination; a crash after it always sees the marker.
             os.replace(marker_tmp, marker)
+            marker_published = True
         except Exception:
             marker_tmp.unlink(missing_ok=True)
             raise
+        os.replace(tmp, dest)
+        published = True
         if _materialized_digest(dest, validated) != digest:
             raise Tampered("published materialization digest mismatch")
         return digest
@@ -369,6 +380,12 @@ def materialize_package(
             # The rename already happened: never leave an unverified
             # publication for the next caller to trust.
             _remove_materialized(dest)
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+        elif marker_published:
+            # Stale marker without a destination; the next call will rebuild.
             try:
                 marker.unlink()
             except OSError:
