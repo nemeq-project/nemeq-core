@@ -241,3 +241,76 @@ def test_cached_error_keeps_error_code_in_audit(cfg):
     entries = read_jsonl(cfg.audit_path)
     assert entries[-1]["status"] == "cached"
     assert entries[-1]["error_code"] == "TimeoutUnknown"
+
+
+def _make_grant(private_key, public_key, *, agent="vera", model="m", exp=None, epoch=0, gen=0, service_id="idu", fencing=1):
+    import base64, json, time
+    payload = {
+        "subject": agent, "scope": "llm.call", "model": model,
+        "exp": exp or (time.time() + 300), "epoch": epoch,
+        "runtime_generation": gen, "service_id": service_id, "fencing_token": fencing,
+    }
+    raw = json.dumps(payload, sort_keys=True).encode()
+    b64 = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    sig = private_key.sign(b64.encode("ascii"))
+    return b64 + "." + base64.urlsafe_b64encode(sig).decode().rstrip("=")
+
+
+def test_grant_required(cfg):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from conftest import FakeTransport
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+
+    private = Ed25519PrivateKey.generate()
+    public = private.public_key()
+    gw = Gateway(
+        cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(),
+        grant_public_key=public, require_grant=True, service_id="idu", fencing_token=1,
+        clock=lambda: 1_800_000_000.0,
+    )
+    denied = gw.call(make_request())
+    assert denied.error.code == "QatumDenied"
+
+    token = _make_grant(private, public, model="deepseek/deepseek-v4.1-flash")
+    ok = gw.call(make_request(grant_token=token))
+    assert ok.ok
+
+
+def test_grant_rejects_forged_and_expired(cfg):
+    import time
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from conftest import FakeTransport
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+
+    private = Ed25519PrivateKey.generate()
+    other = Ed25519PrivateKey.generate()
+    public = private.public_key()
+    gw = Gateway(
+        cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(),
+        grant_public_key=public, require_grant=True, service_id="idu", fencing_token=1,
+        clock=lambda: 1_800_000_000.0,
+    )
+    forged = _make_grant(other, other.public_key(), model="deepseek/deepseek-v4.1-flash")
+    assert gw.call(make_request(grant_token=forged)).error.code == "QatumDenied"
+
+    expired = _make_grant(private, public, model="deepseek/deepseek-v4.1-flash", exp=time.time() - 10)
+    assert gw.call(make_request(grant_token=expired)).error.code == "QatumDenied"
+
+
+def test_file_cache_survives_restart(cfg, tmp_path):
+    from conftest import FakeTransport
+    from idu.authz import StaticAuthorizer
+    from idu.cache import FileCache
+    from idu.gateway import Gateway
+
+    transport = FakeTransport()
+    cache_path = tmp_path / "cache.jsonl"
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, cache=FileCache(cache_path), clock=lambda: 1_800_000_000.0)
+    gw.call(make_request(idempotency_key="r1"))
+    assert len(transport.calls) == 1
+
+    gw2 = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, cache=FileCache(cache_path), clock=lambda: 1_800_000_000.0)
+    gw2.call(make_request(idempotency_key="r1"))
+    assert len(transport.calls) == 1

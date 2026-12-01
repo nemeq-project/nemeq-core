@@ -94,3 +94,13 @@ class IdempotencyConflict(GatewayError):
             retryable=False,
         )
         self.key = key
+
+
+class StaleEpoch(GatewayError):
+    def __init__(self, epoch: int) -> None:
+        super().__init__(
+            code="StaleEpoch",
+            message=f"stale epoch {epoch}",
+            retryable=False,
+        )
+        self.epoch = epoch

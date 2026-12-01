@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 from .audit import AuditLog, prompt_digest
 from .authz import CAPABILITY, Authorizer
+from .cache import MemoryCache, ResultCache
 from .config import GatewayConfig, ProviderConfig
 from .errors import (
     GatewayError,
@@ -29,6 +30,7 @@ from .errors import (
     QuotaExceeded,
     TimeoutUnknown,
 )
+from .grant import verify_grant
 from .metrics import Metrics
 from .providers import OpenAICompatibleProvider, ProviderReply, estimate_tokens
 from .quota import QuotaStore, Usage
@@ -46,6 +48,10 @@ class CallRequest:
     timeout_s: float | None = None
     request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:16]}")
     idempotency_key: str | None = None
+    grant_token: str | None = None
+    epoch: int = 0
+    runtime_generation: int = 0
+    package_revision: int = 0
 
 
 @dataclass
@@ -95,6 +101,11 @@ class Gateway:
         quota: QuotaStore | None = None,
         audit: AuditLog | None = None,
         metrics: Metrics | None = None,
+        cache: ResultCache | None = None,
+        grant_public_key=None,
+        require_grant: bool = False,
+        service_id: str = "",
+        fencing_token: int = 0,
         clock=time.time,
     ) -> None:
         self.config = config
@@ -104,7 +115,11 @@ class Gateway:
         self.audit = audit or AuditLog(config.audit_path, clock=clock)
         self.metrics = metrics or Metrics()
         self.clock = clock
-        self._cache: dict[tuple[str, str], tuple[str, CallResult]] = {}
+        self.cache = cache or MemoryCache()
+        self.grant_public_key = grant_public_key
+        self.require_grant = require_grant
+        self.service_id = service_id
+        self.fencing_token = fencing_token
         self._key_locks: dict[tuple[str, str], threading.Lock] = {}
         self._agent_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
@@ -128,6 +143,62 @@ class Gateway:
             yield
 
     @staticmethod
+    def _result_to_dict(result: CallResult) -> dict:
+        payload = result.to_dict()
+        if result.error is not None:
+            payload["error"] = result.error.to_dict()
+        return payload
+
+    @staticmethod
+    def _result_from_dict(payload: dict) -> CallResult:
+        usage_raw = payload.get("usage") or {}
+        result = CallResult(
+            request_id=payload.get("request_id", ""),
+            agent=payload.get("agent", ""),
+            provider=payload.get("provider", ""),
+            model=payload.get("model", ""),
+            text=payload.get("text", ""),
+            tool_calls=payload.get("tool_calls") or [],
+            finish_reason=payload.get("finish_reason", "stop"),
+            usage=Usage(
+                prompt_tokens=int(usage_raw.get("prompt_tokens", 0)),
+                completion_tokens=int(usage_raw.get("completion_tokens", 0)),
+                reasoning_tokens=int(usage_raw.get("reasoning_tokens", 0)),
+                cached_tokens=int(usage_raw.get("cached_tokens", 0)),
+            ),
+            duration_ms=int(payload.get("duration_ms", 0)),
+            cost_rub=payload.get("cost_rub"),
+        )
+        error = payload.get("error")
+        if isinstance(error, dict):
+            result.error = GatewayError(
+                code=str(error.get("code", "LLMError")),
+                message=str(error.get("message", "")),
+                retryable=bool(error.get("retryable", False)),
+            )
+        return result
+
+    def _check_grant(self, request: CallRequest) -> GatewayError | None:
+        if not self.require_grant and not request.grant_token:
+            return None
+        if not request.grant_token or self.grant_public_key is None:
+            return QatumDenied(request.agent)
+        try:
+            verify_grant(
+                request.grant_token,
+                self.grant_public_key,
+                agent=request.agent,
+                model=request.model,
+                epoch=request.epoch,
+                runtime_generation=request.runtime_generation,
+                service_id=self.service_id,
+                fencing_token=self.fencing_token,
+            )
+        except GatewayError as exc:
+            return exc
+        return None
+
+    @staticmethod
     def _fingerprint(request: CallRequest) -> str:
         import hashlib, json
         body = {
@@ -143,6 +214,9 @@ class Gateway:
         """Авторизация → singleflight по (agent, key) → сериализация квоты агента."""
         if not self._authorized(request.agent, request.provider):
             return self._denied(request)
+        grant_error = self._check_grant(request)
+        if grant_error is not None:
+            return self._error_result(request, grant_error, "denied")
         key = (request.agent, request.idempotency_key) if request.idempotency_key else None
         if key is None:
             with self._agent_lock(request.agent):
@@ -151,13 +225,12 @@ class Gateway:
         with self._lock:
             key_lock = self._key_locks.setdefault(key, threading.Lock())
         with key_lock:
-            with self._lock:
-                cached = self._cache.get(key)
+            cached = self.cache.get(key)
             if cached is not None:
-                cached_fp, cached_result = cached
+                cached_fp, cached_payload = cached
                 if cached_fp == fingerprint:
                     from dataclasses import replace
-                    hit = replace(cached_result, request_id=request.request_id)
+                    hit = replace(self._result_from_dict(cached_payload), request_id=request.request_id)
                     self.metrics.inc(
                         "nq_idu_llm_requests_total",
                         {"provider": request.provider, "model": request.model, "status": "cached"},
@@ -176,8 +249,7 @@ class Gateway:
                 return self._conflict(request)
             with self._agent_lock(request.agent):
                 result = self._call_unlocked(request)
-            with self._lock:
-                self._cache[key] = (fingerprint, result)
+            self.cache.put(key, fingerprint, self._result_to_dict(result))
             return result
 
     def _conflict(self, request: CallRequest) -> CallResult:
@@ -200,6 +272,32 @@ class Gateway:
             "request_id": request.request_id, "idempotency_key": request.idempotency_key,
             "agent": request.agent, "provider": request.provider, "model": request.model,
             "status": "conflict", "error_code": "IdempotencyConflict", "usage": result.usage.to_dict(),
+            "duration_ms": result.duration_ms, "cost_rub": None,
+            "prompt_sha256": prompt_digest(request.messages), "tools": len(request.tools or []),
+            "message_count": len(request.messages),
+        })
+        return result
+
+    def _error_result(self, request: CallRequest, error: GatewayError, status: str) -> CallResult:
+        started = self.clock()
+        result = CallResult(
+            request_id=request.request_id, agent=request.agent,
+            provider=request.provider, model=request.model,
+        )
+        result.error = error
+        result.duration_ms = int((self.clock() - started) * 1000)
+        self.metrics.inc(
+            "nq_idu_llm_requests_total",
+            {"provider": request.provider, "model": request.model, "status": status},
+        )
+        self.metrics.inc(
+            "nq_idu_llm_errors_total",
+            {"provider": request.provider, "reason": error.code},
+        )
+        self.audit.write({
+            "request_id": request.request_id, "idempotency_key": request.idempotency_key,
+            "agent": request.agent, "provider": request.provider, "model": request.model,
+            "status": status, "error_code": error.code, "usage": result.usage.to_dict(),
             "duration_ms": result.duration_ms, "cost_rub": None,
             "prompt_sha256": prompt_digest(request.messages), "tools": len(request.tools or []),
             "message_count": len(request.messages),

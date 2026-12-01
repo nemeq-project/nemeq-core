@@ -82,6 +82,10 @@ class Handler(BaseHTTPRequestHandler):
                 max_tokens=payload.get("max_tokens"),
                 timeout_s=payload.get("timeout_s"),
                 idempotency_key=payload.get("idempotency_key"),
+                grant_token=self.headers.get("X-Nemeq-Grant"),
+                epoch=int(payload.get("epoch", 0) or 0),
+                runtime_generation=int(payload.get("runtime_generation", 0) or 0),
+                package_revision=int(payload.get("package_revision", 0) or 0),
             )
         except (KeyError, TypeError) as exc:
             return self._json(400, {"code": "BadRequest", "message": f"missing field: {exc}"})
