@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -166,12 +167,30 @@ class UnixHTTPServer(ThreadingHTTPServer):
         self.server_port = 0
 
 
+def _probe_connect(path: str) -> int | None:
+    """Проверить сокет пробным connect.
+
+    Возвращает None, если соединение установилось (слушатель жив), иначе
+    errno ошибки — решение принимает prepare_uds.
+    """
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe.connect(path)
+    except OSError as exc:
+        return exc.errno or -1
+    else:
+        return None
+    finally:
+        probe.close()
+
+
 def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None:
     """Подготовить путь сокета: создать каталог, убрать stale, защитить живой.
 
-    Живой сокет (на него успешно устанавливается соединение) не удаляем:
-    иначе повторный запуск отцепляет работающий сервер от пути, а его
-    последующая очистка снимает файл уже нового сервера.
+    Живой сокет не удаляем. Stale — только однозначный отказ слушателя
+    (ECONNREFUSED/ENOENT). Любая другая ошибка пробы (EACCES, таймаут)
+    означает «неизвестно» → запуск прерывается, путь остаётся.
     """
     directory = os.path.dirname(path)
     if directory:
@@ -182,21 +201,15 @@ def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None
         return
     if not stat.S_ISSOCK(st.st_mode):
         raise SystemExit(f"{path} exists and is not a socket")
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    probe.settimeout(2)
-    try:
-        probe.connect(path)
-    except (ConnectionRefusedError, FileNotFoundError):
-        alive = False
-    except OSError:
-        alive = False
-    else:
-        alive = True
-    finally:
-        probe.close()
-    if alive:
+    err = _probe_connect(path)
+    if err is None:
         raise SystemExit(
             f"{path} is served by a live process; stop it before starting a new one"
+        )
+    if err not in (errno.ECONNREFUSED, errno.ENOENT):
+        raise SystemExit(
+            f"cannot probe {path} (errno {err}); refusing to remove a socket "
+            "whose liveness is unknown"
         )
     os.unlink(path)
 

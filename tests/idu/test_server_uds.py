@@ -104,3 +104,39 @@ def test_prepare_uds_refuses_live_socket(tmp_path):
         assert os.path.exists(path), "живой сокет не должен быть удалён"
     finally:
         live.close()
+
+
+def test_prepare_uds_refuses_when_probe_is_inconclusive(tmp_path, monkeypatch):
+    """EACCES/таймаут не доказывают stale: сокет не трогаем, запуск прерываем."""
+    path = str(tmp_path / "unknown.sock")
+    holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    holder.bind(path)
+    holder.close()
+    assert os.path.exists(path)
+
+    import errno as _errno
+
+    import idu.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_probe_connect", lambda _p: _errno.EACCES)
+    with pytest.raises(SystemExit) as exc:
+        prepare_uds(path)
+    assert "liveness is unknown" in str(exc.value)
+    assert os.path.exists(path), "при неоднозначной пробе сокет не удаляется"
+    os.unlink(path)
+
+
+def test_prepare_uds_removes_socket_when_listener_refused(tmp_path, monkeypatch):
+    """ECONNREFUSED — однозначный stale: путь снимается."""
+    path = str(tmp_path / "stale.sock")
+    holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    holder.bind(path)
+    holder.close()
+
+    import errno as _errno
+
+    import idu.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_probe_connect", lambda _p: _errno.ECONNREFUSED)
+    prepare_uds(path)
+    assert not os.path.exists(path)
