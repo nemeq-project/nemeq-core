@@ -8,11 +8,14 @@ helpers are intentionally limited to what the transport needs.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import math
 import os
+import shutil
+import uuid
 import re
 import stat
 import unicodedata
@@ -190,6 +193,7 @@ def scan_package(
     *,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_package_bytes: int = MAX_PACKAGE_BYTES,
+    exclude: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[FileEntry, ...]:
     root = Path(source)
     if root.is_symlink() or not root.is_dir():
@@ -217,6 +221,10 @@ def scan_package(
                 raise BadPackage("package too large")
             rel = unicodedata.normalize("NFC", path.relative_to(root).as_posix())
             _check_path(rel)
+            if rel in _RESERVED_NAMES:
+                raise BadPackage(f"reserved package name: {rel!r}")
+            if rel in exclude:
+                continue
             digest = hashlib.sha256()
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
@@ -246,3 +254,149 @@ def load_package(
         if not hmac.compare_digest(digest, expected):
             raise Tampered(f"digest mismatch: expected {expected}, got {digest}")
     return digest, validated
+
+
+_DIGEST_FILE = ".package-digest"
+_RESERVED_NAMES = frozenset({_DIGEST_FILE})
+
+
+def _open_beneath(root: Path, rel: str) -> int:
+    """Open a package file without following any path component symlink."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fds: list[int] = []
+    try:
+        root_fd = os.open(Path(root), flags | getattr(os, "O_DIRECTORY", 0))
+        fds.append(root_fd)
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            fds.append(
+                os.open(
+                    part,
+                    flags | getattr(os, "O_DIRECTORY", 0),
+                    dir_fd=fds[-1],
+                )
+            )
+        return os.open(parts[-1], flags, dir_fd=fds[-1])
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _materialized_digest(root: Path, manifest: dict) -> str:
+    return package_digest(manifest, scan_package(root))
+
+
+def _remove_materialized(path: Path) -> None:
+    """Remove a materialized tree with plain rmtree.
+
+    Directories are owner-writable (0755); only files are 0400.  Unlinking a
+    file needs write permission on its parent directory, not on the file, so
+    cleanup needs no chmod at all.  rmtree does not follow symlinks, including
+    symlinked intermediate components.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def remove_materialized(path: Path) -> None:
+    """Public wrapper for safe removal of a materialized tree."""
+    _remove_materialized(Path(path))
+
+
+def materialize_package(
+    manifest: dict,
+    source: Path,
+    dest: Path,
+    *,
+    expected_digest: str | None = None,
+) -> str:
+    """Copy verified package files to ``dest`` atomically; return digest."""
+    digest, validated = load_package(manifest, source, expected_digest=expected_digest)
+    files = scan_package(source)
+    dest = Path(dest)
+    marker = dest.parent / f".{dest.name}.package-digest"
+    if dest.exists():
+        if not marker.is_file():
+            # Crash between marker and directory rename, or an older layout:
+            # rebuild instead of rejecting the unmarked directory.
+            _remove_materialized(dest)
+            if dest.exists():
+                raise BadPackage(f"cannot rebuild unmarked destination: {dest}")
+        else:
+            try:
+                recorded = marker.read_text(encoding="utf-8").strip()
+            except OSError:
+                recorded = ""
+            if recorded == digest and _materialized_digest(dest, validated) == digest:
+                return digest
+            raise BadPackage(f"destination exists but does not verify: {dest}")
+    parent = dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / f".{dest.name}.tmp-{uuid.uuid4().hex}"
+    published = False
+    marker_published = False
+    try:
+        tmp.mkdir(mode=0o700)
+        for entry in files:
+            target = tmp / entry.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = _open_beneath(Path(source), entry.path)
+            try:
+                with os.fdopen(fd, "rb") as fin, open(target, "wb") as fout:
+                    shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                    fout.flush()
+                    os.fsync(fout.fileno())
+            finally:
+                pass
+            os.chmod(target, 0o400)
+        # Verify the *copy*, not only the source, before publishing it.
+        if _materialized_digest(tmp, validated) != digest:
+            raise Tampered("materialized copy digest mismatch")
+        for root, dirs, _files in os.walk(tmp):
+            for name in dirs:
+                os.chmod(os.path.join(root, name), 0o755)
+        os.chmod(tmp, 0o755)
+        marker_tmp = dest.parent / f".{dest.name}.marker-{uuid.uuid4().hex}"
+        marker_tmp.write_text(digest + "\n", encoding="utf-8")
+        try:
+            # Marker first: a crash before the directory rename leaves no
+            # destination; a crash after it always sees the marker.
+            os.replace(marker_tmp, marker)
+            marker_published = True
+        except Exception:
+            marker_tmp.unlink(missing_ok=True)
+            raise
+        os.replace(tmp, dest)
+        published = True
+        if _materialized_digest(dest, validated) != digest:
+            raise Tampered("published materialization digest mismatch")
+        return digest
+    except Exception:
+        if published:
+            # The rename already happened: never leave an unverified
+            # publication for the next caller to trust.
+            _remove_materialized(dest)
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+        elif marker_published:
+            # Stale marker without a destination; the next call will rebuild.
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+        for root, dirs, _files in os.walk(tmp):
+            for name in dirs:
+                try:
+                    os.chmod(os.path.join(root, name), 0o700)
+                except OSError:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
