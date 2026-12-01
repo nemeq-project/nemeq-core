@@ -214,11 +214,16 @@ def _probe_connect(path: str) -> int | None:
 
 
 def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None:
-    """Подготовить путь сокета: каталог, stale, защита живого.
+    """Проверить путь сокета перед bind. НИЧЕГО не удаляет.
 
-    Живой сокет не удаляем. Stale — только ECONNREFUSED/ENOENT.
-    Прочие ошибки пробы (EACCES, таймаут) означают «неизвестно»: запуск
-    прерывается, путь остаётся.
+    Удаление stale-сокета по пути — принципиально гонка (lstat → unlink
+    между проверкой и удалением путь может быть подменён, а inode
+    переиспользован). Поэтому очистку выполняет тот, кто владеет запуском:
+    в proto-профиле это systemd (`ExecStartPre=-rm -f <sock>`), а не код.
+
+    Живой сокет → отказ (не отцепляем работающий сервер от пути).
+    Мёртвый stale → отказ с подсказкой удалить явно.
+    Не-сокет на месте пути → отказ.
     """
     directory = os.path.dirname(path)
     if directory:
@@ -236,17 +241,13 @@ def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None
         )
     if err not in (errno.ECONNREFUSED, errno.ENOENT):
         raise SystemExit(
-            f"cannot probe {path} (errno {err}); refusing to remove a socket "
-            "whose liveness is unknown"
+            f"cannot probe {path} (errno {err}); refusing to start while "
+            "the socket liveness is unknown"
         )
-    # Удаляем только тот inode, который проверили: путь мог быть подменён.
-    try:
-        now = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-        raise SystemExit(f"{path} changed during stale check; refusing to remove")
-    os.unlink(path)
+    raise SystemExit(
+        f"stale socket at {path}; remove it explicitly "
+        "(proto profile: ExecStartPre=-/usr/bin/rm -f) — auto-removal is unsafe"
+    )
 
 
 def serve_uds(
