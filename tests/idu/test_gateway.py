@@ -151,3 +151,23 @@ def test_llm_fn_adapter(gateway):
     reply = fn([{"role": "user", "content": "hi"}], tools=None)
     assert reply["ok"] is True
     assert reply["text"] == "привет"
+
+def test_idempotent_repeat_does_not_call_provider(gateway):
+    req = make_request(idempotency_key="op-1")
+    first = gateway.call(req)
+    second = gateway.call(req)
+    assert first.ok and second.ok
+    assert len(gateway.transport.calls) == 1
+    assert second.text == first.text
+
+
+def test_max_tokens_per_call_enforced(gateway):
+    result = gateway.call(make_request(max_tokens=999_999))
+    assert not result.ok
+    assert result.error.code == "QuotaExceeded"
+    assert gateway.transport.calls == []
+
+
+def test_in_flight_returns_to_zero(gateway):
+    gateway.call(make_request())
+    assert "nq_harness_llm_in_flight 0" in gateway.metrics.render()

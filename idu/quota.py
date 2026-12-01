@@ -11,8 +11,10 @@ Ledger append-only JSONL: строка на вызов, fsync после зап�
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -67,6 +69,7 @@ class QuotaStore:
         self.quotas = dict(quotas or {})
         self.default = default
         self.clock = clock
+        self._lock = threading.Lock()
 
     def _quota(self, agent: str) -> Quota | None:
         return self.quotas.get(agent, self.default)
@@ -102,6 +105,10 @@ class QuotaStore:
 
     def reserve(self, agent: str, estimated_tokens: int) -> None:
         """Проверка до вызова. Бросает QuotaExceeded, не меняя ledger."""
+        with self._lock:
+            self._reserve_locked(agent, estimated_tokens)
+
+    def _reserve_locked(self, agent: str, estimated_tokens: int) -> None:
         quota = self._quota(agent)
         if quota is None:
             return
@@ -117,6 +124,10 @@ class QuotaStore:
 
     def commit(self, record: dict) -> None:
         """Фактический расход. Append + fsync; каталог создаётся заранее."""
+        with self._lock:
+            self._commit_locked(record)
+
+    def _commit_locked(self, record: dict) -> None:
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
         fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)

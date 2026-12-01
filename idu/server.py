@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .errors import GatewayError
@@ -18,6 +19,7 @@ MAX_BODY = 8 * 1024 * 1024  # 8 МиБ: контекст сессии может
 
 class Handler(BaseHTTPRequestHandler):
     gateway: Gateway | None = None
+    require_token: str | None = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         pass  # журнал — audit.jsonl, не stderr
@@ -49,6 +51,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"code": "NotFound", "message": "unknown path"})
         if self.gateway is None:
             return self._json(503, {"code": "Unavailable", "message": "gateway not bound"})
+        if self.require_token is not None:
+            if self.headers.get("X-Nemeq-Token") != self.require_token:
+                return self._json(401, {"code": "Unauthorized", "message": "token required"})
 
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length <= 0 or length > MAX_BODY:
@@ -101,6 +106,13 @@ def _http_status(error: GatewayError | None) -> int:
 def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_run=None):
     """Блокирующий сервер. Возвращает объект, чтобы тесты могли shutdown()."""
     Handler.gateway = gateway
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        token = os.environ.get("NEMEQ_IDU_TOKEN")
+        if not token:
+            raise SystemExit("non-loopback bind requires NEMEQ_IDU_TOKEN")
+        Handler.require_token = token
+    else:
+        Handler.require_token = None
     server = ThreadingHTTPServer((host, port), Handler)
     if dry_run is not None:
         return server

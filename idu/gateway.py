@@ -10,6 +10,7 @@ audit → metrics. Никаких решений о сессии: gateway не �
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -99,6 +100,9 @@ class Gateway:
         self.audit = audit or AuditLog(config.audit_path, clock=clock)
         self.metrics = metrics or Metrics()
         self.clock = clock
+        self._cache: dict[str, CallResult] = {}
+        self._lock = threading.Lock()
+        self._inflight = 0
 
     def _provider(self, name: str) -> tuple[ProviderConfig, OpenAICompatibleProvider]:
         cfg = self.config.provider(name)  # ConfigError здесь = ошибка конфигурации
@@ -111,6 +115,15 @@ class Gateway:
         return self.authorizer.check(agent, f"{CAPABILITY}:{provider}")
 
     def call(self, request: CallRequest) -> CallResult:
+        # Idempotency: повтор с тем же ключом возвращает сохранённый результат,
+        # провайдер не вызывается и квота не списывается повторно.
+        if request.idempotency_key:
+            with self._lock:
+                cached = self._cache.get(request.idempotency_key)
+            if cached is not None:
+                from dataclasses import replace
+                return replace(cached, request_id=request.request_id)
+
         started = self.clock()
         provider_cfg, provider = self._provider(request.provider)
         timeout_s = request.timeout_s or provider_cfg.timeout_s or self.config.default_timeout_s
@@ -171,15 +184,22 @@ class Gateway:
         if not self._authorized(request.agent, request.provider):
             return finish(QatumDenied(request.agent), status="denied")
 
-        # 2. Квота (оценка)
-        estimate = estimate_tokens(request.messages, request.tools)
+        # 2. Лимит на вызов и квота (оценка)
+        if request.max_tokens is not None and request.max_tokens > self.config.max_tokens_per_call:
+            return finish(
+                QuotaExceeded(request.agent, "max_tokens_per_call", 0, request.max_tokens),
+                status="quota",
+            )
+        estimate = estimate_tokens(request.messages, request.tools) + (request.max_tokens or 0)
         if self.quota is not None:
             try:
                 self.quota.reserve(request.agent, estimate)
             except QuotaExceeded as exc:
                 return finish(exc, status="quota")
 
-        self.metrics.gauge("nq_harness_llm_in_flight", 1.0)
+        with self._lock:
+            self._inflight += 1
+            self.metrics.gauge("nq_harness_llm_in_flight", float(self._inflight))
         try:
             reply: ProviderReply = provider.complete(
                 model=request.model,
@@ -198,10 +218,15 @@ class Gateway:
             self._ledger(request, Usage(), "error")
             return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
         finally:
-            self.metrics.gauge("nq_harness_llm_in_flight", 0.0)
+            with self._lock:
+                self._inflight -= 1
+                self.metrics.gauge("nq_harness_llm_in_flight", float(self._inflight))
 
         # 3. Факт
         self._ledger(request, reply.usage, "ok")
+        if request.idempotency_key:
+            with self._lock:
+                self._cache[request.idempotency_key] = result
         result.text = reply.text
         result.tool_calls = reply.tool_calls
         result.finish_reason = reply.finish_reason
