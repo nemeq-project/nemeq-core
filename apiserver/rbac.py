@@ -19,6 +19,9 @@ ROLE_POWER: dict[str, int] = {
 STATUS_VERB: str = "status"
 STATUS_ROLES: frozenset[str] = frozenset({"ops", "admin_epishu", "admin"})
 
+# T4.1: kinds которые нельзя grant'ать через Grant
+FORBIDDEN_GRANT_KINDS: frozenset[str] = frozenset({"Model"})
+
 
 def _effective_verbs(spec: dict[str, Any]) -> frozenset[str] | None:
     role = spec.get("role")
@@ -106,3 +109,42 @@ def denies_leader_change(old: dict[str, Any], new: dict[str, Any]) -> bool:
                 old_spec.get("role") != new_spec.get("role"))
     except (KeyError, TypeError):
         return False
+
+
+# ── T4.1: self-grant ban ─────────────────────────────────────────────────────
+
+def check_self_grant(grant: dict[str, Any], target_kind: str,
+                     target_subject: str | None) -> str | None:
+    """Package не может self-grant себе роль.
+
+    T4.1: grant на tools выдаёт controller (не admission);
+    package-объект (Zi/Su/Epishu/Session) не может grant'ить себе.
+    """
+    if target_kind not in ("Zi", "Su", "Epishu", "Session"):
+        return None
+    if target_subject is None:
+        return None
+    grant_subject = grant.get("spec", {}).get("subject")
+    if grant_subject == target_subject:
+        return f"self-grant denied: {grant_subject!r} cannot grant {target_kind!r}"
+    return None
+
+
+# ── T4.1: model grant ban ────────────────────────────────────────────────────
+
+def is_model_kind(kind: str) -> bool:
+    """Model kind нельзя grant'ить."""
+    return kind in FORBIDDEN_GRANT_KINDS
+
+
+# ── T4.1: subject role lookup ────────────────────────────────────────────────
+
+def subject_role(grants: list[dict[str, Any]], subject: str) -> str | None:
+    """Найти роль субъекта по его grant'ам."""
+    for grant in grants:
+        try:
+            if grant["spec"].get("subject") == subject:
+                return grant["spec"].get("role")
+        except (KeyError, TypeError):
+            continue
+    return None
