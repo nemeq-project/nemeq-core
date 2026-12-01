@@ -103,7 +103,7 @@ def test_metrics_endpoint(running):
     )
     status, text = _get(running, "/metrics")
     assert status == 200
-    assert "nq_harness_llm_requests_total" in text
+    assert "nq_idu_llm_requests_total" in text
 
 
 def test_bad_json_is_400(running):

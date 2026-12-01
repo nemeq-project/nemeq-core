@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 
-PREFIX = "nq_harness_"
+PREFIX = "nq_idu_"
 BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 
 

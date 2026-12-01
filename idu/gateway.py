@@ -10,6 +10,7 @@ audit → metrics. Никаких решений о сессии: gateway не �
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 import uuid
@@ -100,7 +101,9 @@ class Gateway:
         self.audit = audit or AuditLog(config.audit_path, clock=clock)
         self.metrics = metrics or Metrics()
         self.clock = clock
-        self._cache: dict[str, CallResult] = {}
+        self._cache: dict[tuple[str, str], CallResult] = {}
+        self._key_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._agent_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
         self._inflight = 0
 
@@ -114,16 +117,63 @@ class Gateway:
         # Тонкая грануляция: llm.call:<provider> разрешает только один провайдер.
         return self.authorizer.check(agent, f"{CAPABILITY}:{provider}")
 
+    @contextlib.contextmanager
+    def _agent_lock(self, agent: str):
+        with self._lock:
+            lock = self._agent_locks.setdefault(agent, threading.Lock())
+        with lock:
+            yield
+
     def call(self, request: CallRequest) -> CallResult:
-        # Idempotency: повтор с тем же ключом возвращает сохранённый результат,
-        # провайдер не вызывается и квота не списывается повторно.
-        if request.idempotency_key:
+        """Авторизация → singleflight по (agent, key) → сериализация квоты агента."""
+        if not self._authorized(request.agent, request.provider):
+            return self._denied(request)
+        key = (request.agent, request.idempotency_key) if request.idempotency_key else None
+        if key is None:
+            with self._agent_lock(request.agent):
+                return self._call_unlocked(request)
+        with self._lock:
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
             with self._lock:
-                cached = self._cache.get(request.idempotency_key)
+                cached = self._cache.get(key)
             if cached is not None:
                 from dataclasses import replace
                 return replace(cached, request_id=request.request_id)
+            with self._agent_lock(request.agent):
+                result = self._call_unlocked(request)
+            with self._lock:
+                self._cache[key] = result
+            return result
 
+    def _denied(self, request: CallRequest) -> CallResult:
+        started = self.clock()
+        provider_cfg, _ = self._provider(request.provider)
+        result = CallResult(
+            request_id=request.request_id, agent=request.agent,
+            provider=request.provider, model=request.model,
+        )
+        result.error = QatumDenied(request.agent)
+        result.duration_ms = int((self.clock() - started) * 1000)
+        self.metrics.inc(
+            "nq_idu_llm_requests_total",
+            {"provider": request.provider, "model": request.model, "status": "denied"},
+        )
+        self.metrics.inc(
+            "nq_idu_llm_errors_total",
+            {"provider": request.provider, "reason": "QatumDenied"},
+        )
+        self.audit.write({
+            "request_id": request.request_id, "idempotency_key": request.idempotency_key,
+            "agent": request.agent, "provider": request.provider, "model": request.model,
+            "status": "denied", "error_code": "QatumDenied", "usage": result.usage.to_dict(),
+            "duration_ms": result.duration_ms, "cost_rub": None,
+            "prompt_sha256": prompt_digest(request.messages), "tools": len(request.tools or []),
+            "message_count": len(request.messages),
+        })
+        return result
+
+    def _call_unlocked(self, request: CallRequest) -> CallResult:
         started = self.clock()
         provider_cfg, provider = self._provider(request.provider)
         timeout_s = request.timeout_s or provider_cfg.timeout_s or self.config.default_timeout_s
@@ -140,7 +190,7 @@ class Gateway:
             result.duration_ms = int((self.clock() - started) * 1000)
             result.cost_rub = self._cost(provider_cfg, result.usage) if usage else None
             self.metrics.inc(
-                "nq_harness_llm_requests_total",
+                "nq_idu_llm_requests_total",
                 {"provider": request.provider, "model": request.model, "status": status},
             )
             if usage is not None:
@@ -152,13 +202,13 @@ class Gateway:
                 ):
                     if value:
                         self.metrics.inc(
-                            "nq_harness_llm_tokens_total",
+                            "nq_idu_llm_tokens_total",
                             {"provider": request.provider, "model": request.model, "kind": kind},
                             value,
                         )
             if error is not None:
                 self.metrics.inc(
-                    "nq_harness_llm_errors_total",
+                    "nq_idu_llm_errors_total",
                     {"provider": request.provider, "reason": error.code},
                 )
             self.audit.write(
@@ -180,10 +230,6 @@ class Gateway:
             )
             return result
 
-        # 1. Право
-        if not self._authorized(request.agent, request.provider):
-            return finish(QatumDenied(request.agent), status="denied")
-
         # 2. Лимит на вызов и квота (оценка)
         if request.max_tokens is not None and request.max_tokens > self.config.max_tokens_per_call:
             return finish(
@@ -199,7 +245,7 @@ class Gateway:
 
         with self._lock:
             self._inflight += 1
-            self.metrics.gauge("nq_harness_llm_in_flight", float(self._inflight))
+            self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
         try:
             reply: ProviderReply = provider.complete(
                 model=request.model,
@@ -220,18 +266,15 @@ class Gateway:
         finally:
             with self._lock:
                 self._inflight -= 1
-                self.metrics.gauge("nq_harness_llm_in_flight", float(self._inflight))
+                self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
 
         # 3. Факт
         self._ledger(request, reply.usage, "ok")
-        if request.idempotency_key:
-            with self._lock:
-                self._cache[request.idempotency_key] = result
         result.text = reply.text
         result.tool_calls = reply.tool_calls
         result.finish_reason = reply.finish_reason
         self.metrics.observe(
-            "nq_harness_llm_duration_seconds",
+            "nq_idu_llm_duration_seconds",
             max(0.0, self.clock() - started),
             {"provider": request.provider, "model": request.model},
         )

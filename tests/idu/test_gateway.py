@@ -170,4 +170,31 @@ def test_max_tokens_per_call_enforced(gateway):
 
 def test_in_flight_returns_to_zero(gateway):
     gateway.call(make_request())
-    assert "nq_harness_llm_in_flight 0" in gateway.metrics.render()
+    assert "nq_idu_llm_in_flight 0" in gateway.metrics.render()
+
+
+def test_cache_not_shared_between_agents(gateway):
+    denied = gateway.call(make_request(agent="stranger", idempotency_key="k1"))
+    assert denied.error.code == "QatumDenied"
+    ok = gateway.call(make_request(agent="vera", idempotency_key="k1"))
+    assert ok.ok
+    assert len(gateway.transport.calls) == 1
+
+
+def test_timeout_cached_per_key(cfg):
+    from conftest import FakeTransport
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+
+    transport = FakeTransport(exc=TimeoutError())
+    gw = Gateway(
+        cfg,
+        authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
+        transport=transport,
+        clock=lambda: 1_800_000_000.0,
+    )
+    first = gw.call(make_request(idempotency_key="t1"))
+    second = gw.call(make_request(idempotency_key="t1"))
+    assert first.error.code == "TimeoutUnknown"
+    assert second.error.code == "TimeoutUnknown"
+    assert len(transport.calls) == 1
