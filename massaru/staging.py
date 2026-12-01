@@ -646,7 +646,7 @@ def materialization_payload(
         "epishu": epishu,
         "digest": package.digest,
         "packageRevision": package_revision,
-        "path": str(package.root),
+        "materialized": True,
     }
 
 

@@ -367,6 +367,6 @@ def test_materialization_payload_has_no_source(staging_root: Path, tmp_path: Pat
         "epishu": "golem",
         "digest": digest,
         "packageRevision": 1,
-        "path": str(package.root),
+        "materialized": True,
     }
-    assert str(source) not in payload["path"]
+    assert "path" not in payload
