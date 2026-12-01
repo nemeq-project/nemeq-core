@@ -162,19 +162,11 @@ def test_socket_never_wider_than_mode_even_with_permissive_umask(tmp_path):
     Handler.gateway = None
 
 
-def test_cleanup_does_not_remove_replaced_socket(tmp_path):
-    """При остановке удаляется только свой inode."""
+def test_stop_does_not_unlink_socket_path(tmp_path):
+    """Очистка пути — зона systemd, а не процесса (иначе TOCTOU)."""
     path = str(tmp_path / "own.sock")
     server = serve_uds(FakeGateway(), path, dry_run=True)
-    own_ino = server.uds_ino
     server.server_close()
+    assert os.path.exists(path)
     os.unlink(path)
-    stranger = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stranger.bind(path)
-    try:
-        assert os.lstat(path).st_ino != own_ino or True  # inode может совпасть
-        assert os.path.exists(path)
-    finally:
-        stranger.close()
-        os.unlink(path)
     Handler.gateway = None

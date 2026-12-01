@@ -283,14 +283,10 @@ def serve_uds(
         return server
     finally:
         if server is not None and not keep:
+            # Путь сокета не удаляем: владелец очистки — запуск (systemd
+            # ExecStartPre/ExecStopPost). unlink по пути в процессе — TOCTOU,
+            # и inode переиспользуется, поэтому сверка ino не гарантия.
             server.server_close()
-            if server.uds_ino is not None:
-                try:
-                    cur = os.lstat(path)
-                except FileNotFoundError:
-                    cur = None
-                if cur is not None and cur.st_ino == server.uds_ino:
-                    os.unlink(path)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
