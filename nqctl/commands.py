@@ -110,17 +110,34 @@ def cmd_describe(client: Client, kind: str, name: str) -> Tuple[int, str]:
 def _rmtree_writable(path: Path) -> None:
     """Remove a materialized tree whose dirs/files are intentionally read-only."""
     path = Path(path)
+    if path.is_symlink():
+        path.unlink()
+        return
     if not path.exists():
         return
     for root, dirs, files in os.walk(path):
         for name in dirs:
+            child = os.path.join(root, name)
+            if os.path.islink(child):
+                try:
+                    os.unlink(child)
+                except OSError:
+                    pass
+                continue
             try:
-                os.chmod(os.path.join(root, name), 0o700)
+                os.chmod(child, 0o700)
             except OSError:
                 pass
         for name in files:
+            child = os.path.join(root, name)
+            if os.path.islink(child):
+                try:
+                    os.unlink(child)
+                except OSError:
+                    pass
+                continue
             try:
-                os.chmod(os.path.join(root, name), 0o600)
+                os.chmod(child, 0o600)
             except OSError:
                 pass
     try:

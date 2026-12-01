@@ -234,3 +234,25 @@ def test_materialize_crash_before_dest_rename_recovers(
 
     monkeypatch.setattr(pkg.os, "replace", real_replace)
     assert pkg.materialize_package(manifest(), root, dest).startswith("sha256:")
+
+
+def test_remove_materialized_does_not_chmod_symlink_target(
+    tmp_path: Path,
+) -> None:
+    import massaru.awilu_package as pkg
+
+    root = source(tmp_path)
+    dest = tmp_path / "materialized"
+    materialize_package(manifest(), root, dest)
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "keep.txt").write_bytes(b"keep")
+    os.chmod(external, 0o755)
+    os.chmod(dest, 0o700)
+    (dest / "link").symlink_to(external, target_is_directory=True)
+
+    pkg._remove_materialized(dest)
+    assert not dest.exists()
+    assert external.is_dir()
+    assert (external / "keep.txt").read_bytes() == b"keep"
+    assert external.stat().st_mode & 0o777 == 0o755
