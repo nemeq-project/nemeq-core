@@ -226,3 +226,18 @@ def test_cache_hit_writes_audit(gateway, cfg):
     gateway.call(make_request(idempotency_key="k3"))
     entries = read_jsonl(cfg.audit_path)
     assert [e["status"] for e in entries] == ["ok", "cached"]
+
+
+def test_cached_error_keeps_error_code_in_audit(cfg):
+    import urllib.error
+    from conftest import FakeTransport, read_jsonl
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+
+    transport = FakeTransport(exc=urllib.error.URLError(TimeoutError("t")))
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, clock=lambda: 1_800_000_000.0)
+    gw.call(make_request(idempotency_key="e1"))
+    gw.call(make_request(idempotency_key="e1"))
+    entries = read_jsonl(cfg.audit_path)
+    assert entries[-1]["status"] == "cached"
+    assert entries[-1]["error_code"] == "TimeoutUnknown"
