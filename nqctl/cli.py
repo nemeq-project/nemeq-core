@@ -17,7 +17,7 @@ from massaru import doctor as doctor_mod
 from massaru import staging as staging_mod
 
 from . import commands
-from .client import Client, load_config, resolve_actor, resolve_url
+from .client import ApiError, Client, load_config, resolve_actor, resolve_url
 
 
 def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
@@ -109,8 +109,12 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     stg.add_argument("--digest", default=None, help="with remove")
     stg.add_argument("--keep", action="append", default=[], help="digest to keep (gc)")
     stg.add_argument("--dry-run", action="store_true", help="with gc")
-    stg.add_argument("--active", action="store_true",
-                     help="with remove: refuse if the incarnation is active")
+    stg.add_argument("--phase", default=None,
+                     help="with remove: real Epishu phase")
+    stg.add_argument("--epishu", default=None,
+                     help="with remove: read phase from Epishu via REST")
+    stg.add_argument("--force", action="store_true",
+                     help="with remove: explicit operator override (audited)")
     stg.set_defaults(local_staging=True, action_name="staging")
 
     watch = sub.add_parser("watch", help="watch objects")
@@ -153,13 +157,29 @@ def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
     if getattr(args, "local_staging", False):
+        phase = args.phase
+        if args.action == "remove" and args.epishu and not phase:
+            config = load_config()
+            client = Client(
+                resolve_url(args.api_url, config), resolve_actor(args.actor, config)
+            )
+            try:
+                obj = client.get("epishus", args.epishu)
+                phase = (obj.get("status") or {}).get("phase")
+            except ApiError as exc:
+                print(json.dumps(
+                    {"title": "StateUnknown", "detail": str(exc)},
+                    ensure_ascii=False, sort_keys=True,
+                ))
+                return 1
         code, payload = staging_mod.run_cli_staging(
             args.action,
             args.root,
             digest=args.digest,
             keep=args.keep,
             dry_run=args.dry_run,
-            active=args.active,
+            phase=phase,
+            force=args.force,
         )
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return code

@@ -17,13 +17,16 @@ Layout (profile)::
 
     <staging_root>/
         packages/<digest-hex>/
-            meta.json          # digest, revision, created_at; no source path
-            package/           # immutable tree, dirs 0500, files 0400
+            meta.json          # digest, created_at; no source path, no install revision
+            package/           # read-only tree, dirs 0500, files 0400
         tmp/<uuid>/            # private staging before atomic rename
 
 The package tree digest is supplied by T1 as ``digest_fn: Callable[[Path], str]``.
 T2 verifies the *copy* after copying, not the source before copying: that is
 the TOCTOU boundary from SDD 11.3.  A digest mismatch never publishes anything.
+The 0500/0400 modes are a read-only convention, **not** a security boundary
+against the same owner; the post-publish verification is what closes the
+verify→use window.
 """
 
 from __future__ import annotations
@@ -91,6 +94,13 @@ class PackageInUse(StagingError):
     status = 409
 
 
+class StateUnknown(StagingError):
+    """Incarnation phase is not known; destructive remove is fail-closed."""
+
+    code = "StateUnknown"
+    status = 409
+
+
 @dataclass(frozen=True)
 class StagedPackage:
     """A verified, immutable package copy."""
@@ -98,7 +108,6 @@ class StagedPackage:
     digest: str
     root: Path
     meta_path: Path
-    revision: int = 1
     created_at: str = ""
 
 
@@ -326,12 +335,10 @@ def load_staged(
     actual = _safe_digest_call(digest_fn, tree)
     if not hmac.compare_digest(actual, expected):
         raise PackageTampered("staged package digest mismatch")
-    revision = _revision(meta.get("revision"))
     return StagedPackage(
         digest=expected,
         root=tree,
         meta_path=meta_path,
-        revision=revision,
         created_at=str(meta.get("created_at", "")),
     )
 
@@ -342,18 +349,18 @@ def stage_package(
     *,
     digest: str,
     digest_fn: Callable[[Path], str],
-    revision: int = 1,
     now: str | None = None,
 ) -> StagedPackage:
     """Copy ``source`` into content-addressed storage and verify the copy.
 
-    The digest is verified **after** copying and **before** the atomic rename.
-    If the destination already exists, it is verified and returned unchanged;
-    this is the idempotent path for a repeated ``apply``.
+    The digest is verified after copying and before the atomic rename, then
+    verified again on the published path.  A tamper in the verify→publish
+    window removes the published tree and raises ``PackageTampered``.  If the
+    destination already exists, it is verified and returned unchanged; staging
+    is content-addressed and does **not** own ``package_revision`` (that is
+    install state, see ``plan_install``).
     """
     expected = normalize_digest(digest)
-    if not isinstance(revision, int) or revision < 1:
-        raise StagingError("package_revision must be a positive integer")
     staging_root = Path(staging_root)
     target = package_path(staging_root, expected)
 
@@ -377,7 +384,6 @@ def stage_package(
             tmp / _META_FILE,
             {
                 "digest": expected,
-                "revision": revision,
                 "created_at": now or _utc_now(),
             },
         )
@@ -392,7 +398,13 @@ def stage_package(
                 return load_staged(staging_root, expected, digest_fn=digest_fn)
             raise
         _fsync_dir(packages)
-        return load_staged(staging_root, expected, digest_fn=digest_fn)
+        try:
+            return load_staged(staging_root, expected, digest_fn=digest_fn)
+        except PackageTampered:
+            # The digest was valid before rename but the published tree does
+            # not verify: do not leave a tampered object addressable.
+            _rmtree(target)
+            raise
     except Exception:
         _rmtree(tmp)
         raise
@@ -413,15 +425,13 @@ def list_staged(staging_root: Path) -> list[StagedPackage]:
         except StagingError:
             continue
         digest = meta.get("digest")
-        revision = meta.get("revision", 1)
-        if not isinstance(digest, str) or not isinstance(revision, int):
+        if not isinstance(digest, str):
             continue
         result.append(
             StagedPackage(
                 digest=digest,
                 root=child / _PACKAGE_DIR,
                 meta_path=meta_path,
-                revision=_revision(revision),
                 created_at=str(meta.get("created_at", "")),
             )
         )
@@ -432,12 +442,25 @@ def remove_staged(
     staging_root: Path,
     digest: str,
     *,
-    active: bool = False,
+    phase: str | None = None,
+    force: bool = False,
 ) -> bool:
-    """Remove a staged package; refuse while an incarnation may still use it."""
+    """Remove a staged package after checking the real incarnation phase.
+
+    ``phase`` must come from the Epishu object (or the MCP observation), not
+    from an operator-supplied boolean.  Unknown phase is fail-closed; ``force``
+    is the explicit operator override and should be audited by the caller.
+    """
     expected = normalize_digest(digest)
-    if active:
-        raise PackageInUse("cannot remove staging of an active incarnation")
+    if not force:
+        if phase is None:
+            raise StateUnknown(
+                "incarnation phase unknown; pass phase from Epishu or force"
+            )
+        if phase in ACTIVE_PHASES:
+            raise PackageInUse("cannot remove staging of an active incarnation")
+        if phase not in STOPPED_PHASES:
+            raise StateUnknown(f"cannot safely remove staging in phase {phase!r}")
     target = package_path(staging_root, expected)
     if not target.exists():
         return False
@@ -523,7 +546,6 @@ def apply_install(
                 staging_root,
                 digest=digest,
                 digest_fn=digest_fn,
-                revision=plan.package_revision,
             )
     else:
         package = stage_package(
@@ -531,7 +553,6 @@ def apply_install(
             staging_root,
             digest=digest,
             digest_fn=digest_fn,
-            revision=plan.package_revision,
         )
     return InstallResult(package=package, plan=plan)
 
@@ -593,14 +614,16 @@ def run_cli_staging(
     digest: str | None = None,
     keep: Iterable[str] = (),
     dry_run: bool = False,
-    active: bool = False,
+    phase: str | None = None,
+    force: bool = False,
 ) -> tuple[int, dict]:
     """Small JSON-friendly adapter for ``nqctl staging``.
 
     Inventory and GC are metadata-only; they do not verify package trees
     (verification needs the T1 digest function and is done by the worker /
-    ``load_staged`` before use).  ``remove`` is explicit and refuses an
-    active incarnation.
+    ``load_staged`` before use).  ``remove`` requires the real Epishu phase;
+    without it the operation is fail-closed.  ``force`` is an explicit,
+    audit-worthy operator override.
     """
     staging_root = Path(root)
     try:
@@ -609,7 +632,6 @@ def run_cli_staging(
                 "packages": [
                     {
                         "digest": package.digest,
-                        "revision": package.revision,
                         "createdAt": package.created_at,
                         "path": str(package.root),
                     }
@@ -624,8 +646,15 @@ def run_cli_staging(
         if action == "remove":
             if not digest:
                 return 2, {"title": "Invalid", "detail": "--digest is required"}
-            removed = remove_staged(staging_root, digest, active=active)
-            return 0, {"removed": removed, "digest": normalize_digest(digest)}
+            removed = remove_staged(
+                staging_root, digest, phase=phase, force=force
+            )
+            return 0, {
+                "removed": removed,
+                "digest": normalize_digest(digest),
+                "phase": phase,
+                "forced": bool(force),
+            }
         return 2, {"title": "Invalid", "detail": f"unknown action: {action!r}"}
     except StagingError as exc:
         return exc.status, {"title": exc.code, "detail": exc.message}
@@ -650,11 +679,6 @@ def materialization_payload(
     }
 
 
-def package_revision_of(package: StagedPackage) -> int:
-    """Small helper for callers that need a stable revision accessor."""
-    return package.revision
-
-
 __all__ = [
     "ACTIVE_PHASES",
     "STOPPED_PHASES",
@@ -665,6 +689,7 @@ __all__ = [
     "PackageInUse",
     "PackageNotFound",
     "PackageTampered",
+    "StateUnknown",
     "StagedPackage",
     "StagingError",
     "UnsafePackage",
@@ -675,7 +700,6 @@ __all__ = [
     "materialization_payload",
     "normalize_digest",
     "package_path",
-    "package_revision_of",
     "staging_stats",
     "plan_install",
     "remove_staged",

@@ -15,6 +15,7 @@ from massaru.staging import (
     PackageInUse,
     PackageNotFound,
     PackageTampered,
+    StateUnknown,
     StagingError,
     UnsafePackage,
     apply_install,
@@ -98,9 +99,7 @@ def test_stage_package_publishes_verified_tree(staging_root: Path, tmp_path: Pat
     source = make_source(tmp_path)
     digest = tree_digest(source)
 
-    package = stage_package(
-        source, staging_root, digest=digest, digest_fn=tree_digest, revision=1
-    )
+    package = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
 
     assert package.digest == digest
     assert package.root.is_dir()
@@ -111,12 +110,12 @@ def test_stage_package_publishes_verified_tree(staging_root: Path, tmp_path: Pat
     assert (package.root / "prompt.md").stat().st_mode & 0o777 == 0o400
     meta = json.loads(package.meta_path.read_text(encoding="utf-8"))
     assert meta["digest"] == digest
-    assert meta["revision"] == 1
+    assert "revision" not in meta
     assert str(source) not in package.meta_path.read_text(encoding="utf-8")
 
     loaded = load_staged(staging_root, digest, digest_fn=tree_digest)
     assert loaded.digest == digest
-    assert loaded.revision == 1
+    assert not hasattr(loaded, "revision")
 
 
 def test_stage_is_idempotent_and_does_not_overwrite(
@@ -227,7 +226,7 @@ def test_noop_restages_lost_staging(staging_root: Path, tmp_path: Path) -> None:
     source = make_source(tmp_path)
     digest = tree_digest(source)
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
-    remove_staged(staging_root, digest)
+    remove_staged(staging_root, digest, phase="Done")
 
     result = apply_install(
         source,
@@ -248,12 +247,14 @@ def test_remove_refuses_active_and_is_idempotent(
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
 
     with pytest.raises(PackageInUse):
-        remove_staged(staging_root, digest, active=True)
+        remove_staged(staging_root, digest, phase="Active")
+    with pytest.raises(StateUnknown):
+        remove_staged(staging_root, digest)
     assert package_path(staging_root, digest).is_dir()
 
-    assert remove_staged(staging_root, digest) is True
+    assert remove_staged(staging_root, digest, phase="Done") is True
     assert not package_path(staging_root, digest).exists()
-    assert remove_staged(staging_root, digest) is False
+    assert remove_staged(staging_root, digest, phase="Done") is False
 
 
 def test_atomic_failure_leaves_no_target(
@@ -337,11 +338,13 @@ def test_staging_cli_adapter(staging_root: Path, tmp_path: Path) -> None:
     assert payload["removed"] == [digest]
     assert package_path(staging_root, digest).is_dir()
 
-    code, payload = run_cli_staging("remove", staging_root, digest=digest, active=True)
+    code, payload = run_cli_staging(
+        "remove", staging_root, digest=digest, phase="Active"
+    )
     assert code == 409
     assert payload["title"] == "ReinstallRequiresStop"
 
-    code, payload = run_cli_staging("remove", staging_root, digest=digest)
+    code, payload = run_cli_staging("remove", staging_root, digest=digest, phase="Done")
     assert code == 0
     assert payload["removed"] is True
 
@@ -370,3 +373,85 @@ def test_materialization_payload_has_no_source(staging_root: Path, tmp_path: Pat
         "materialized": True,
     }
     assert "path" not in payload
+
+
+def test_staging_does_not_own_install_revision(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    package = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    assert not hasattr(package, "revision")
+    meta = json.loads(package.meta_path.read_text(encoding="utf-8"))
+    assert "revision" not in meta
+
+    # The install revision is computed from the Epishu state, not staging.
+    plan = plan_install(
+        ExistingInstall("golem", "sha256:" + "a" * 64, 2, "Done"), digest=digest
+    )
+    assert plan.action == "reinstall"
+    assert plan.package_revision == 3
+
+
+def test_source_change_after_copy_does_not_change_published(
+    staging_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import massaru.staging as staging
+
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    original_copy = staging._copy_tree
+
+    def copy_then_mutate(src: Path, dst: Path) -> None:
+        original_copy(src, dst)
+        (src / "prompt.md").write_bytes(b"changed after copy")
+
+    monkeypatch.setattr(staging, "_copy_tree", copy_then_mutate)
+    package = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    assert (package.root / "prompt.md").read_bytes() == b"golem prompt"
+
+
+def test_tamper_between_verify_and_publish_is_removed(
+    staging_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import massaru.staging as staging
+
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    real_replace = staging.os.replace
+
+    def tamper_then_replace(src: Path, dst: Path) -> None:
+        pkg = Path(src) / "package"
+        os.chmod(pkg, 0o700)
+        target = pkg / "prompt.md"
+        os.chmod(target, 0o600)
+        target.write_bytes(b"tampered in window")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(staging.os, "replace", tamper_then_replace)
+    with pytest.raises(PackageTampered):
+        stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    assert not package_path(staging_root, digest).exists()
+
+
+def test_remove_force_is_explicit_override(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    assert remove_staged(staging_root, digest, force=True) is True
+    assert not package_path(staging_root, digest).exists()
+
+
+def test_cli_remove_unknown_phase_is_fail_closed(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    code, payload = run_cli_staging("remove", staging_root, digest=digest)
+    assert code == 409
+    assert payload["title"] == "StateUnknown"
+    assert package_path(staging_root, digest).is_dir()
