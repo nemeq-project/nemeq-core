@@ -25,6 +25,7 @@ from massaru.staging import (
     package_path,
     plan_install,
     remove_staged,
+    run_cli_staging,
     stage_package,
     staging_stats,
 )
@@ -315,3 +316,40 @@ def test_staging_stats_and_gc(staging_root: Path, tmp_path: Path) -> None:
     assert package_path(staging_root, first_digest).is_dir()
     assert not package_path(staging_root, second_digest).exists()
     assert staging_stats(staging_root)["packages"] == 1
+
+
+def test_staging_cli_adapter(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    code, payload = run_cli_staging("list", staging_root)
+    assert code == 0
+    assert payload["packages"][0]["digest"] == digest
+
+    code, payload = run_cli_staging("stats", staging_root)
+    assert code == 0
+    assert payload["packages"] == 1
+
+    code, payload = run_cli_staging("gc", staging_root, keep=[], dry_run=True)
+    assert code == 0
+    assert payload["removed"] == [digest]
+    assert package_path(staging_root, digest).is_dir()
+
+    code, payload = run_cli_staging("remove", staging_root, digest=digest, active=True)
+    assert code == 409
+    assert payload["title"] == "ReinstallRequiresStop"
+
+    code, payload = run_cli_staging("remove", staging_root, digest=digest)
+    assert code == 0
+    assert payload["removed"] is True
+
+
+def test_nqctl_staging_stats(staging_root: Path, tmp_path: Path) -> None:
+    from nqctl.cli import main
+
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    assert main(["staging", "stats", "--root", str(staging_root)]) == 0

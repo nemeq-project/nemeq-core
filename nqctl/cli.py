@@ -14,6 +14,7 @@ from massaru import install as install_mod
 from massaru import deps as deps_mod
 from massaru import unit as unit_mod
 from massaru import doctor as doctor_mod
+from massaru import staging as staging_mod
 
 from . import commands
 from .client import Client, load_config, resolve_actor, resolve_url
@@ -102,6 +103,16 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
                     help="require sandbox to be enforced")
     dr.set_defaults(local_doctor=True, action_name="doctor")
 
+    stg = sub.add_parser("staging", help="package staging inventory / GC")
+    stg.add_argument("action", choices=["list", "stats", "gc", "remove"])
+    stg.add_argument("--root", required=True, help="staging root")
+    stg.add_argument("--digest", default=None, help="with remove")
+    stg.add_argument("--keep", action="append", default=[], help="digest to keep (gc)")
+    stg.add_argument("--dry-run", action="store_true", help="with gc")
+    stg.add_argument("--active", action="store_true",
+                     help="with remove: refuse if the incarnation is active")
+    stg.set_defaults(local_staging=True, action_name="staging")
+
     watch = sub.add_parser("watch", help="watch objects")
     watch.add_argument("kind")
     watch.add_argument("--from-rev", type=int, default=0)
@@ -141,6 +152,17 @@ def _remote(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
+    if getattr(args, "local_staging", False):
+        code, payload = staging_mod.run_cli_staging(
+            args.action,
+            args.root,
+            digest=args.digest,
+            keep=args.keep,
+            dry_run=args.dry_run,
+            active=args.active,
+        )
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return code
     if getattr(args, "local_doctor", False):
         kw = {}
         if args.max_state_bytes is not None:

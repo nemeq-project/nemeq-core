@@ -586,6 +586,51 @@ def gc_staged(
     return removed
 
 
+def run_cli_staging(
+    action: str,
+    root: str | Path,
+    *,
+    digest: str | None = None,
+    keep: Iterable[str] = (),
+    dry_run: bool = False,
+    active: bool = False,
+) -> tuple[int, dict]:
+    """Small JSON-friendly adapter for ``nqctl staging``.
+
+    Inventory and GC are metadata-only; they do not verify package trees
+    (verification needs the T1 digest function and is done by the worker /
+    ``load_staged`` before use).  ``remove`` is explicit and refuses an
+    active incarnation.
+    """
+    staging_root = Path(root)
+    try:
+        if action == "list":
+            return 0, {
+                "packages": [
+                    {
+                        "digest": package.digest,
+                        "revision": package.revision,
+                        "createdAt": package.created_at,
+                        "path": str(package.root),
+                    }
+                    for package in list_staged(staging_root)
+                ]
+            }
+        if action == "stats":
+            return 0, staging_stats(staging_root)
+        if action == "gc":
+            removed = gc_staged(staging_root, keep, dry_run=dry_run)
+            return 0, {"removed": removed, "dryRun": bool(dry_run)}
+        if action == "remove":
+            if not digest:
+                return 2, {"title": "Invalid", "detail": "--digest is required"}
+            removed = remove_staged(staging_root, digest, active=active)
+            return 0, {"removed": removed, "digest": normalize_digest(digest)}
+        return 2, {"title": "Invalid", "detail": f"unknown action: {action!r}"}
+    except StagingError as exc:
+        return exc.status, {"title": exc.code, "detail": exc.message}
+
+
 def package_revision_of(package: StagedPackage) -> int:
     """Small helper for callers that need a stable revision accessor."""
     return package.revision
@@ -614,5 +659,6 @@ __all__ = [
     "staging_stats",
     "plan_install",
     "remove_staged",
+    "run_cli_staging",
     "stage_package",
 ]
