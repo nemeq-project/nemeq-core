@@ -243,12 +243,13 @@ def test_cached_error_keeps_error_code_in_audit(cfg):
     assert entries[-1]["error_code"] == "TimeoutUnknown"
 
 
-def _make_grant(private_key, public_key, *, agent="vera", model="m", exp=None, epoch=0, gen=0, service_id="idu", fencing=1):
+def _make_grant(private_key, public_key, *, agent="vera", model="m", exp=None, epoch=0, gen=0, service_id="idu", fencing=1, provider="routerai"):
     import base64, json, time
     payload = {
         "subject": agent, "scope": "llm.call", "model": model,
         "exp": exp or (time.time() + 300), "epoch": epoch,
         "runtime_generation": gen, "service_id": service_id, "fencing_token": fencing,
+        "provider": provider,
     }
     raw = json.dumps(payload, sort_keys=True).encode()
     b64 = base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -368,3 +369,18 @@ def test_timeout_reserves_quota(gateway, cfg):
     gw.call(make_request())
     entries = read_jsonl(ledger)
     assert entries[-1]["total_tokens"] > 0
+
+
+def test_production_check_fails_without_grant_env(tmp_path, monkeypatch):
+    import pytest
+    from idu.__main__ import main
+
+    config = tmp_path / "idu.toml"
+    config.write_text('[gateway]\naudit_path = "/tmp/a.jsonl"\nledger_path = "/tmp/l.jsonl"\ncapd_state_path = "/tmp/c.json"\n[providers.xray]\nbase_url = "http://127.0.0.1:1"\napi_key_env = "X"\n', encoding="utf-8")
+    monkeypatch.setenv("X", "1")
+    monkeypatch.delenv("NEMEQ_IDU_DEV", raising=False)
+    monkeypatch.delenv("NEMEQ_IDU_REQUIRE_GRANT", raising=False)
+    monkeypatch.delenv("NEMEQ_IDU_PUBKEY", raising=False)
+    monkeypatch.delenv("NEMEQ_IDU_CACHE_PATH", raising=False)
+    with pytest.raises(SystemExit):
+        main(["--config", str(config), "--check"])

@@ -131,6 +131,7 @@ def test_token_bound_to_agent(cfg):
 
     gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(), audit=AuditLog(cfg.audit_path), metrics=Metrics())
     os.environ["NEMEQ_IDU_TOKENS"] = "t1:vera"
+    os.environ["NEMEQ_IDU_TLS_TERMINATED"] = "1"
     server = None
     try:
         server = serve(gw, host="0.0.0.0", port=0, dry_run=True)
@@ -145,6 +146,7 @@ def test_token_bound_to_agent(cfg):
         if server is not None:
             server.shutdown(); server.server_close()
         os.environ.pop("NEMEQ_IDU_TOKENS", None)
+        os.environ.pop("NEMEQ_IDU_TLS_TERMINATED", None)
 
 
 def test_empty_token_rejected(cfg):
@@ -164,6 +166,7 @@ def test_empty_token_rejected(cfg):
             serve(gw, host="0.0.0.0", port=0, dry_run=True)
     finally:
         os.environ.pop("NEMEQ_IDU_TOKENS", None)
+        os.environ.pop("NEMEQ_IDU_TLS_TERMINATED", None)
 
 
 def test_get_requires_token_on_non_loopback(cfg):
@@ -177,6 +180,7 @@ def test_get_requires_token_on_non_loopback(cfg):
 
     gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(), audit=AuditLog(cfg.audit_path), metrics=Metrics())
     os.environ["NEMEQ_IDU_TOKENS"] = "t1:vera"
+    os.environ["NEMEQ_IDU_TLS_TERMINATED"] = "1"
     server = serve(gw, host="0.0.0.0", port=0, dry_run=True)
     try:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -190,3 +194,4 @@ def test_get_requires_token_on_non_loopback(cfg):
     finally:
         server.shutdown(); server.server_close()
         os.environ.pop("NEMEQ_IDU_TOKENS", None)
+        os.environ.pop("NEMEQ_IDU_TLS_TERMINATED", None)

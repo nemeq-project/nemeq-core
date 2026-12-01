@@ -138,6 +138,8 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_ru
             tokens[token] = agent
         if not tokens:
             raise SystemExit("non-loopback bind requires NEMEQ_IDU_TOKENS=token:agent,...")
+        if os.environ.get("NEMEQ_IDU_TLS_TERMINATED") != "1":
+            raise SystemExit("non-loopback bind requires NEMEQ_IDU_TLS_TERMINATED=1 (TLS proxy)")
         Handler.token_agents = tokens
     else:
         Handler.token_agents = None

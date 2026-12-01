@@ -81,7 +81,7 @@ def verify_grant(
         raise QatumDenied(agent, capability)
     if claims.scope != capability or claims.subject != agent or claims.model != model:
         raise QatumDenied(agent, capability)
-    if claims.provider and claims.provider != provider:
+    if not claims.provider or claims.provider != provider:
         raise QatumDenied(agent, capability)
     if claims.epoch != epoch or claims.runtime_generation != runtime_generation:
         raise StaleEpoch(epoch)

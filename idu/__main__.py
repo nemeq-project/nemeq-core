@@ -22,12 +22,27 @@ def build(config: GatewayConfig, capd_path: str | None = None) -> Gateway:
         raise SystemExit("capd state path is required (--capd or gateway.capd_state_path)")
     authorizer = CapdFileAuthorizer(capd_path or config.capd_state_path)
     quota = QuotaStore(config.ledger_path) if config.ledger_path else None
+    dev = os.environ.get("NEMEQ_IDU_DEV") == "1"
     cache_path = os.environ.get("NEMEQ_IDU_CACHE_PATH")
-    cache = FileCache(cache_path) if cache_path else None
     pubkey_path = os.environ.get("NEMEQ_IDU_PUBKEY")
     require_grant = os.environ.get("NEMEQ_IDU_REQUIRE_GRANT") == "1"
+    service_id = os.environ.get("NEMEQ_IDU_SERVICE_ID", "")
+    fencing_raw = os.environ.get("NEMEQ_IDU_FENCING_TOKEN", "")
+    if not dev:
+        missing = [
+            name for name, value in (
+                ("NEMEQ_IDU_REQUIRE_GRANT=1", "1" if require_grant else ""),
+                ("NEMEQ_IDU_PUBKEY", pubkey_path or ""),
+                ("NEMEQ_IDU_CACHE_PATH", cache_path or ""),
+                ("NEMEQ_IDU_SERVICE_ID", service_id),
+                ("NEMEQ_IDU_FENCING_TOKEN", fencing_raw),
+            ) if not value
+        ]
+        if missing:
+            raise SystemExit("production requires: " + ", ".join(missing))
     if require_grant and not pubkey_path:
         raise SystemExit("NEMEQ_IDU_REQUIRE_GRANT=1 requires NEMEQ_IDU_PUBKEY")
+    cache = FileCache(cache_path) if cache_path else None
     public_key = load_public_key(pubkey_path) if pubkey_path else None
     return Gateway(
         config,
