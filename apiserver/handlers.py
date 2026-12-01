@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 from .errors import Problem
@@ -16,6 +18,7 @@ from .authz import (
 )
 from .pagination import page_list
 from .watchpage import page_events
+from massaru.staging import staging_lock
 
 
 def _resource_version(body: dict) -> str | None:
@@ -25,10 +28,27 @@ def _resource_version(body: dict) -> str | None:
 
 
 class Api:
-    def __init__(self, store: Any, grants_provider: Any) -> None:
+    def __init__(
+        self,
+        store: Any,
+        grants_provider: Any,
+        staging_root: str | Path | None = None,
+    ) -> None:
         self.store = store
         self.grants_provider = grants_provider
+        self.staging_root = Path(staging_root) if staging_root else None
         self._deny_seq: int = 0
+
+    def _staging_guard(self):
+        """Server-side lock shared with ``nqctl staging remove/gc``.
+
+        Epishu link creation/update/delete is the operation that makes a
+        package referenced.  It must hold the same filesystem lock as the
+        staging snapshot + deletion; a CLI-only lock cannot close that race.
+        """
+        if self.staging_root is None:
+            return nullcontext()
+        return staging_lock(self.staging_root)
 
     def _get_kind(self, plural: str) -> str:
         if plural not in RESOURCES:
@@ -87,10 +107,12 @@ class Api:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
-        stored = self.store.put(key_for(plural, name),
-                                {"name": name, "spec": decision.spec,
-                                 "status": validated.get("status") or {}},
-                                expected_rev=0)
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            stored = self.store.put(key_for(plural, name),
+                                    {"name": name, "spec": decision.spec,
+                                     "status": validated.get("status") or {}},
+                                    expected_rev=0)
         return to_envelope(kind, stored)
 
     def update(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -110,10 +132,12 @@ class Api:
             self.audit_deny(plural, name, "update", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
-        stored = self.store.put(key_for(plural, name),
-                                {"name": name, "spec": decision.spec,
-                                 "status": old.get("status") or {}},
-                                expected_rev=_resource_version(body))
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            stored = self.store.put(key_for(plural, name),
+                                    {"name": name, "spec": decision.spec,
+                                     "status": old.get("status") or {}},
+                                    expected_rev=_resource_version(body))
         return to_envelope(kind, stored)
 
     def replace_status(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -131,9 +155,11 @@ class Api:
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", "status not visible")
         new_status = body.get("status", {})
-        stored = self.store.put(key, {"name": name, "spec": old.get("spec") or {},
-                                       "status": new_status},
-                                expected_rev=_resource_version(body))
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            stored = self.store.put(key, {"name": name, "spec": old.get("spec") or {},
+                                           "status": new_status},
+                                    expected_rev=_resource_version(body))
         return status_envelope(kind, stored)
 
     def delete(self, plural: str, name: str, expected_rv: str | None = None, actor: str = "") -> dict:
@@ -146,7 +172,9 @@ class Api:
             self.audit_deny(plural, name, "delete", actor, 403, "Forbidden",
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
-        self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
         return {"status": "deleted"}
 
     def watch(self, plural: str, from_rev: int, limit: int = 100,
