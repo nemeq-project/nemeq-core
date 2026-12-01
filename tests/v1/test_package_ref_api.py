@@ -119,3 +119,66 @@ def test_api_reinstall_policy_handles_type_transition_and_revision() -> None:
                                               "packageRevision": 2})[1] == (
         "RevisionChangeWithoutPackage"
     )
+
+
+def test_create_rejects_user_status(monkeypatch) -> None:
+    import pytest
+    from apiserver.admission import Decision
+    from apiserver.errors import Problem
+    from apiserver.handlers import Api
+
+    monkeypatch.setattr(
+        "apiserver.handlers.admit",
+        lambda *a, **k: Decision(True, 200, "", "", {"ziRef": "z", "suRef": "s"}, None),
+    )
+    api = Api(object(), lambda: [])
+    with pytest.raises(Problem) as exc:
+        api.create("epishus", {
+            "metadata": {"name": "e"},
+            "spec": {"ziRef": "z", "suRef": "s"},
+            "status": {"phase": "Done"},
+        }, actor="admin")
+    assert exc.value.status == 422
+    assert exc.value.reason == "ProtectedStatusField"
+
+
+def test_update_uses_fresh_status_and_requires_cas(monkeypatch) -> None:
+    import pytest
+    from apiserver.admission import Decision
+    from apiserver.errors import Problem
+    from apiserver.handlers import Api
+
+    old = {"name": "e", "spec": {"ziRef": "z", "suRef": "s"},
+           "status": {"phase": "Done"}}
+    current = {"name": "e", "spec": {"ziRef": "z", "suRef": "s"},
+               "status": {"phase": "Active"}}
+    reads = [old, current]
+    written = {}
+
+    class Store:
+        def get(self, key):
+            return reads.pop(0) if reads else current
+
+        def put(self, key, value, **kwargs):
+            written.update(value)
+            return {"name": "e", **value, "resourceVersion": "2"}
+
+    monkeypatch.setattr("apiserver.handlers.visible", lambda *a, **k: True)
+    monkeypatch.setattr(
+        "apiserver.handlers.admit",
+        lambda *a, **k: Decision(True, 200, "", "", {"ziRef": "z", "suRef": "s"}, None),
+    )
+    api = Api(Store(), lambda: [])
+    api.update("epishus", "e", {
+        "metadata": {"name": "e", "resourceVersion": "1"},
+        "spec": {"ziRef": "z", "suRef": "s"},
+    }, actor="admin")
+    assert written["status"]["phase"] == "Active"
+
+    reads[:] = [old, current]
+    with pytest.raises(Problem) as exc:
+        api.update("epishus", "e", {
+            "metadata": {"name": "e"},
+            "spec": {"ziRef": "z", "suRef": "s"},
+        }, actor="admin")
+    assert exc.value.reason == "ResourceVersionRequired"

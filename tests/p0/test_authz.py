@@ -82,10 +82,12 @@ def test_ops_cannot_set_status_without_status_verb(server):
     grant(server[1], "o", "o", "ops", "epishu/one",
           verbs=["get", "list", "watch", "create", "update", "delete"])
     s = server[0]
-    call(s, "POST", f"{API}/epishus",
-         body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
+    _, created = call(s, "POST", f"{API}/epishus",
+                      body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
+    rv = created["metadata"]["resourceVersion"]
     status, _ = call(s, "PUT", f"{API}/epishus/one",
-                     body={"name": "one", "spec": {"ziRef": "z2", "suRef": "s"}}, actor="o")
+                     body={"name": "one", "metadata": {"resourceVersion": rv},
+                           "spec": {"ziRef": "z2", "suRef": "s"}}, actor="o")
     assert status == 200
     status, _ = call(s, "PUT", f"{API}/epishus/one/status",
                      body={"status": {"observedGeneration": 1}}, actor="o")

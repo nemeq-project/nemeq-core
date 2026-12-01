@@ -174,13 +174,18 @@ class Api:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
+        if kind == "Epishu" and (validated.get("status") or {}):
+            raise Problem(
+                422, "ProtectedStatusField",
+                "Epishu status is controller-owned and cannot be set on create",
+            )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":
                 self._require_staged(decision.spec)
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,
-                                     "status": validated.get("status") or {}},
+                                     "status": {}},
                                     expected_rev=0)
         return to_envelope(kind, stored)
 
@@ -201,19 +206,30 @@ class Api:
             self.audit_deny(plural, name, "update", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
+        rv = _resource_version(body)
+        if kind == "Epishu" and not rv:
+            raise Problem(
+                422, "ResourceVersionRequired",
+                "Epishu update requires metadata.resourceVersion (CAS)",
+            )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":
-                current = self.store.get(key_for(plural, name)) or old
+                current = self.store.get(key_for(plural, name))
+                if current is None:
+                    raise Problem(404, "NotFound", f"{kind}/{name} not found")
                 policy = self._check_reinstall(current, decision.spec)
                 if policy is not None:
                     status, reason, detail = policy
                     raise Problem(status, reason, detail)
                 self._require_staged(decision.spec)
+                old_status = current.get("status") or {}
+            else:
+                old_status = old.get("status") or {}
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,
-                                     "status": old.get("status") or {}},
-                                    expected_rev=_resource_version(body))
+                                     "status": old_status},
+                                    expected_rev=rv)
         return to_envelope(kind, stored)
 
     def replace_status(self, plural: str, name: str, body: dict, actor: str = "") -> dict:

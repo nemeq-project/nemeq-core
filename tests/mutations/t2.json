@@ -187,5 +187,26 @@
     "old": "        if abs(value) > 2**53 - 1:",
     "new": "        if False:",
     "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M28_create_status_allowed",
+    "file": "apiserver/handlers.py",
+    "old": "        if kind == \"Epishu\" and (validated.get(\"status\") or {}):",
+    "new": "        if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M29_update_uses_stale_status",
+    "file": "apiserver/handlers.py",
+    "old": "                old_status = current.get(\"status\") or {}",
+    "new": "                old_status = old.get(\"status\") or {}",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M30_update_cas_optional",
+    "file": "apiserver/handlers.py",
+    "old": "        if kind == \"Epishu\" and not rv:",
+    "new": "        if False:",
+    "test": "tests/v1/test_package_ref_api.py"
   }
 ]
