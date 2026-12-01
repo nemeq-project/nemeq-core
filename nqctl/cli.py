@@ -105,7 +105,10 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
 
     stg = sub.add_parser("staging", help="package staging inventory / GC")
     stg.add_argument("action", choices=["list", "stats", "gc", "remove"])
-    stg.add_argument("--root", required=True, help="staging root")
+    stg.add_argument(
+        "--root", default=None,
+        help="staging root; must match NEMEQ_STAGING_ROOT",
+    )
     stg.add_argument("--digest", default=None, help="with remove")
     stg.add_argument("--keep", action="append", default=[], help="digest to keep (gc)")
     stg.add_argument("--dry-run", action="store_true", help="with gc")
@@ -172,6 +175,14 @@ def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
     if getattr(args, "local_staging", False):
+        try:
+            root = staging_mod.resolve_staging_root(args.root)
+        except staging_mod.StagingRootMismatch as exc:
+            print(json.dumps(
+                {"title": exc.code, "detail": exc.message},
+                ensure_ascii=False, sort_keys=True,
+            ))
+            return 409
         if args.action in ("remove", "gc") and not args.force:
             config = load_config()
             client = Client(
@@ -180,13 +191,13 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 # Hold the staging lock across API snapshot + deletion; an
                 # install committing a new reference must take the same lock.
-                with staging_mod.staging_lock(args.root):
+                with staging_mod.staging_lock(root):
                     items = _all_epishus(client)
                     references = staging_mod.install_references_from_epishus(items)
                     used = staging_mod.used_digests(references)
                     code, payload = staging_mod.run_cli_staging(
                         args.action,
-                        args.root,
+                        root,
                         digest=args.digest,
                         keep=args.keep,
                         used=used,
@@ -207,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             return code
         code, payload = staging_mod.run_cli_staging(
             args.action,
-            args.root,
+            root,
             digest=args.digest,
             keep=args.keep,
             dry_run=args.dry_run,

@@ -388,12 +388,15 @@ def test_staging_cli_adapter(staging_root: Path, tmp_path: Path) -> None:
     assert payload["removed"] is True
 
 
-def test_nqctl_staging_stats(staging_root: Path, tmp_path: Path) -> None:
+def test_nqctl_staging_stats(
+    staging_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from nqctl.cli import main
 
     source = make_source(tmp_path)
     digest = tree_digest(source)
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    monkeypatch.setenv("NEMEQ_STAGING_ROOT", str(staging_root))
 
     assert main(["staging", "stats", "--root", str(staging_root)]) == 0
 
@@ -497,13 +500,14 @@ def test_cli_remove_unknown_phase_is_fail_closed(
 
 
 def test_remove_without_complete_references_is_fail_closed(
-    staging_root: Path, tmp_path: Path
+    staging_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nqctl.cli import main
 
     source = make_source(tmp_path)
     digest = tree_digest(source)
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    monkeypatch.setenv("NEMEQ_STAGING_ROOT", str(staging_root))
 
     code = main([
         "staging", "remove", "--root", str(staging_root), "--digest", digest,

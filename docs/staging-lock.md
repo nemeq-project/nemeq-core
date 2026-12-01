@@ -13,8 +13,10 @@ lock, and **both sides** take it:
 
 Without the API side, an `nqctl apply` could create a new reference after the
 GC/remove snapshot and before `_rmtree`.  The lock file is
-`<NEMEQ_STAGING_ROOT>/.staging.lock`; API and CLI must run on the same host
-and share a UID/group that can open it (prototype: proto host, root).
+`<NEMEQ_STAGING_ROOT>/.staging.lock`; API and CLI must use the same
+`NEMEQ_STAGING_ROOT`, run on the same host, and share a UID/group that can open
+the lock.  There is no built-in default: both processes must be configured
+with the same env value, otherwise the CLI refuses (`StagingRootMismatch`).
 
 Completeness rules:
 - Epishu list is read page-by-page; only an empty `metadata.continue` is

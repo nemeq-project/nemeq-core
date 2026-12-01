@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from .authz import (
 )
 from .pagination import page_list
 from .watchpage import page_events
-from massaru.staging import staging_lock
+from massaru.staging import staged_package_present, staging_lock
 
 
 def _resource_version(body: dict) -> str | None:
@@ -49,6 +50,28 @@ class Api:
         if self.staging_root is None:
             return nullcontext()
         return staging_lock(self.staging_root)
+
+    def _require_staged(self, spec: dict[str, Any]) -> None:
+        """Inside the staging lock: the referenced digest must still exist.
+
+        GC/remove cannot delete it until we release the lock; after our
+        store.put() the reference protects it from the next GC snapshot.
+        """
+        if self.staging_root is None:
+            return
+        digest = spec.get("packageDigest") or spec.get("package_digest")
+        if not digest:
+            if os.environ.get("NEMEQ_STAGING_REQUIRE_DIGEST") == "1":
+                raise Problem(
+                    409, "PackageNotStaged",
+                    "Epishu has no packageDigest; staging cannot be verified",
+                )
+            return
+        if not staged_package_present(self.staging_root, str(digest)):
+            raise Problem(
+                409, "PackageNotStaged",
+                f"package digest {digest!r} is not staged",
+            )
 
     def _get_kind(self, plural: str) -> str:
         if plural not in RESOURCES:
@@ -109,6 +132,8 @@ class Api:
             raise Problem(decision.status, decision.reason, decision.detail)
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
+            if kind == "Epishu":
+                self._require_staged(decision.spec)
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,
                                      "status": validated.get("status") or {}},
@@ -134,6 +159,8 @@ class Api:
             raise Problem(decision.status, decision.reason, decision.detail)
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
+            if kind == "Epishu":
+                self._require_staged(decision.spec)
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,
                                      "status": old.get("status") or {}},

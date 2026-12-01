@@ -128,9 +128,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     store_path = resolve_store(args)
     store = Store(store_path)
-    staging_root = os.environ.get(
-        "NEMEQ_STAGING_ROOT", "/var/lib/nemeq-proto/staging"
-    )
+    from massaru.staging import resolve_staging_root
+
+    staging_root = resolve_staging_root()
     api = Api(
         store,
         lambda: store.list("grants/")[0],

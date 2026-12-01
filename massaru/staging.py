@@ -76,6 +76,13 @@ class InvalidDigest(StagingError):
     status = 422
 
 
+class StagingRootMismatch(StagingError):
+    """CLI and API resolved different staging roots; refuse to operate."""
+
+    code = "StagingRootMismatch"
+    status = 409
+
+
 class PackageNotFound(StagingError):
     code = "PackageNotFound"
     status = 404
@@ -177,6 +184,49 @@ def normalize_digest(value: str) -> str:
         raise InvalidDigest("digest must be sha256:<64 hex>")
     return DIGEST_PREFIX + text
 
+
+def resolve_staging_root(
+    explicit: str | Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Single source of truth for API and CLI.
+
+    ``NEMEQ_STAGING_ROOT`` must be used by both processes.  An explicit
+    ``--root`` is accepted only when it resolves to the same path; otherwise
+    the CLI must not pretend that its flock protects the server's directory.
+    """
+    environ = os.environ if env is None else env
+    raw = environ.get("NEMEQ_STAGING_ROOT")
+    if not raw:
+        raise StagingRootMismatch("NEMEQ_STAGING_ROOT is required")
+    configured = Path(raw)
+    if explicit is None:
+        return configured
+    candidate = Path(explicit)
+    if candidate.resolve() != configured.resolve():
+        raise StagingRootMismatch(
+            f"--root {candidate} != NEMEQ_STAGING_ROOT {configured}"
+        )
+    return configured
+
+
+def staged_package_present(staging_root: Path, digest: str) -> bool:
+    """Presence check for the API critical section (no tree copy)."""
+    expected = normalize_digest(digest)
+    target = package_path(staging_root, expected)
+    meta = target / _META_FILE
+    tree = target / _PACKAGE_DIR
+    try:
+        payload = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        target.is_dir()
+        and tree.is_dir()
+        and isinstance(payload, dict)
+        and payload.get("digest") == expected
+    )
 
 def _digest_hex(digest: str) -> str:
     return normalize_digest(digest)[len(DIGEST_PREFIX) :]
@@ -873,6 +923,7 @@ __all__ = [
     "StateUnknown",
     "StagedPackage",
     "StagingError",
+    "StagingRootMismatch",
     "UnsafePackage",
     "apply_install",
     "install_references_from_epishus",
@@ -881,7 +932,9 @@ __all__ = [
     "load_staged",
     "materialization_payload",
     "normalize_digest",
+    "resolve_staging_root",
     "package_path",
+    "staged_package_present",
     "staging_stats",
     "used_digests",
     "plan_install",
