@@ -229,5 +229,12 @@
     "old": "        if recorded == digest and _materialized_digest(dest, validated) == digest:",
     "new": "        if recorded == digest:",
     "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M34_failed_publication_left",
+    "file": "massaru/awilu_package.py",
+    "old": "        if published:\n            # The rename already happened: never leave an unverified\n            # publication for the next caller to trust.\n            _remove_materialized(dest)",
+    "new": "        if False:\n            _remove_materialized(dest)",
+    "test": "tests/v1/test_awilu_package.py"
   }
 ]

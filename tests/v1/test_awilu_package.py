@@ -168,3 +168,25 @@ def test_materialize_rejects_symlink_parent_component(tmp_path: Path) -> None:
     manifest2["x-link"] = "ignored"
     with pytest.raises(BadPackage):
         materialize_package(manifest2, root, tmp_path / "out")
+
+
+def test_materialize_removes_dest_on_post_publish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import massaru.awilu_package as pkg
+
+    root = source(tmp_path)
+    dest = tmp_path / "materialized"
+    original = pkg._materialized_digest
+    calls = {"n": 0}
+
+    def failing(path: Path, manifest: dict) -> str:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise Tampered("injected post-publish failure")
+        return original(path, manifest)
+
+    monkeypatch.setattr(pkg, "_materialized_digest", failing)
+    with pytest.raises(Tampered):
+        pkg.materialize_package(manifest(), root, dest)
+    assert not dest.exists()

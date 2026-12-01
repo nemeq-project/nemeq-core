@@ -284,6 +284,29 @@ def _materialized_digest(root: Path, manifest: dict) -> str:
     )
 
 
+def _remove_materialized(path: Path) -> None:
+    """Best-effort removal of a materialized tree with read-only modes."""
+    path = Path(path)
+    if not path.exists():
+        return
+    for root, dirs, files in os.walk(path):
+        for name in dirs:
+            try:
+                os.chmod(os.path.join(root, name), 0o700)
+            except OSError:
+                pass
+        for name in files:
+            try:
+                os.chmod(os.path.join(root, name), 0o600)
+            except OSError:
+                pass
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def materialize_package(
     manifest: dict,
     source: Path,
@@ -307,6 +330,7 @@ def materialize_package(
     parent = dest.parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{dest.name}.tmp-{uuid.uuid4().hex}"
+    published = False
     try:
         tmp.mkdir(mode=0o700)
         for entry in files:
@@ -329,10 +353,15 @@ def materialize_package(
             for name in dirs:
                 os.chmod(os.path.join(root, name), 0o500)
         os.replace(tmp, dest)
+        published = True
         if _materialized_digest(dest, validated) != digest:
             raise Tampered("published materialization digest mismatch")
         return digest
     except Exception:
+        if published:
+            # The rename already happened: never leave an unverified
+            # publication for the next caller to trust.
+            _remove_materialized(dest)
         for root, dirs, _files in os.walk(tmp):
             for name in dirs:
                 try:
