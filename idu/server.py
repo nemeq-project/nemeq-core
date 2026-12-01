@@ -119,8 +119,15 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_ru
     Handler.gateway = gateway
     if host not in ("127.0.0.1", "::1", "localhost"):
         raw = os.environ.get("NEMEQ_IDU_TOKENS", "")
-        pairs = [item.split(":", 1) for item in raw.split(",") if ":" in item]
-        tokens = {token: agent for token, agent in pairs}
+        tokens: dict[str, str] = {}
+        for item in raw.split(","):
+            if ":" not in item:
+                continue
+            token, agent = item.split(":", 1)
+            token, agent = token.strip(), agent.strip()
+            if not token or not agent:
+                raise SystemExit("NEMEQ_IDU_TOKENS: empty token/agent forbidden")
+            tokens[token] = agent
         if not tokens:
             raise SystemExit("non-loopback bind requires NEMEQ_IDU_TOKENS=token:agent,...")
         Handler.token_agents = tokens

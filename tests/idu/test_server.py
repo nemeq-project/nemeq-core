@@ -145,3 +145,22 @@ def test_token_bound_to_agent(cfg):
         if server is not None:
             server.shutdown(); server.server_close()
         os.environ.pop("NEMEQ_IDU_TOKENS", None)
+
+
+def test_empty_token_rejected(cfg):
+    import os
+    import pytest
+    from conftest import FakeTransport
+    from idu.audit import AuditLog
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+    from idu.metrics import Metrics
+    from idu.server import serve
+
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(), audit=AuditLog(cfg.audit_path), metrics=Metrics())
+    os.environ["NEMEQ_IDU_TOKENS"] = ":vera"
+    try:
+        with pytest.raises(SystemExit):
+            serve(gw, host="0.0.0.0", port=0, dry_run=True)
+    finally:
+        os.environ.pop("NEMEQ_IDU_TOKENS", None)
