@@ -86,3 +86,13 @@ def test_jcs_utf16_key_order_golden() -> None:
     assert canonical_json({"\uE000": 1, "\U00010000": 2}) == (
         '{"\U00010000":2,"\uE000":1}'.encode("utf-8")
     )
+
+
+def test_json_numbers_are_ieee754_safe() -> None:
+    assert canonical_json(2**53 - 1) == str(2**53 - 1).encode()
+    with pytest.raises(PackageError):
+        canonical_json(2**53)
+    with pytest.raises(PackageError):
+        canonical_json(-(2**53))
+    with pytest.raises(PackageError):
+        canonical_json(1.5)

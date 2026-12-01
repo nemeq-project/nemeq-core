@@ -173,5 +173,19 @@
     "old": "            for key in sorted(value, key=lambda k: k.encode(\"utf-16-be\"))",
     "new": "            for key in sorted(value, key=lambda k: k.encode(\"utf-8\"))",
     "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M26_status_phase_writable",
+    "file": "apiserver/handlers.py",
+    "old": "        if kind == \"Epishu\" and (\"packageDigest\" in new_status or \"phase\" in new_status):",
+    "new": "        if kind == \"Epishu\" and \"packageDigest\" in new_status:",
+    "test": "tests/v1/test_staging_api_lock.py"
+  },
+  {
+    "name": "T2-M27_unsafe_int_allowed",
+    "file": "massaru/awilu_package.py",
+    "old": "        if abs(value) > 2**53 - 1:",
+    "new": "        if False:",
+    "test": "tests/v1/test_awilu_package.py"
   }
 ]

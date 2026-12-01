@@ -233,11 +233,11 @@ class Api:
         new_status = body.get("status", {})
         if not isinstance(new_status, dict):
             raise Problem(422, "Invalid", "status must be an object")
-        if kind == "Epishu" and "packageDigest" in new_status:
+        if kind == "Epishu" and ("packageDigest" in new_status or "phase" in new_status):
             raise Problem(
                 422, "ProtectedStatusField",
-                "status.packageDigest is controller-owned; "
-                "install references use spec.packageDigest",
+                "status.phase/packageDigest are controller-owned; "
+                "phase changes must go through the controller, not status API",
             )
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:

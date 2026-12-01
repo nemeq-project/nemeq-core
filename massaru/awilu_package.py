@@ -53,6 +53,10 @@ def canonical_json(value: object) -> bytes:
     if isinstance(value, bool):
         return b"true" if value else b"false"
     if isinstance(value, int):
+        # Explicit RFC 8785 limit for the transport canon: only safe
+        # integers are accepted; arbitrary-precision ints are rejected.
+        if abs(value) > 2**53 - 1:
+            raise PackageError("integer outside IEEE-754 safe range")
         return str(value).encode("ascii")
     if isinstance(value, float):
         raise PackageError("float not allowed")

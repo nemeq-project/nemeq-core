@@ -48,7 +48,7 @@ def test_viewer_cannot_write(server):
     call(s, "POST", f"{API}/epishus",
          body={"name": "e1", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     status, _ = call(s, "PUT", f"{API}/epishus/e1/status",
-                     body={"status": {"phase": "Ready"}}, actor="v")
+                     body={"status": {"observedGeneration": 1}}, actor="v")
     assert status == 403
 
 
@@ -88,7 +88,7 @@ def test_ops_cannot_set_status_without_status_verb(server):
                      body={"name": "one", "spec": {"ziRef": "z2", "suRef": "s"}}, actor="o")
     assert status == 200
     status, _ = call(s, "PUT", f"{API}/epishus/one/status",
-                     body={"status": {"phase": "Ready"}}, actor="o")
+                     body={"status": {"observedGeneration": 1}}, actor="o")
     assert status == 403
 
 
@@ -98,8 +98,8 @@ def test_status_verb_grant_allows_status(server):
     call(s, "POST", f"{API}/epishus",
          body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     status, body = call(s, "PUT", f"{API}/epishus/one/status",
-                        body={"status": {"phase": "Ready"}}, actor="s")
-    assert status == 200 and body["status"]["phase"] == "Ready"
+                        body={"status": {"observedGeneration": 1}}, actor="s")
+    assert status == 200 and body["status"]["observedGeneration"] == 1
 
 
 def test_watch_filtered_by_scope(server):
