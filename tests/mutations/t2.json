@@ -82,5 +82,33 @@
     "old": "    _fsync_dir(root)\n",
     "new": "    pass\n",
     "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M13_epishu_pair_not_required",
+    "file": "apiserver/resources.py",
+    "old": "        if not legacy and not package:",
+    "new": "        if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M14_digest_excludes_files",
+    "file": "massaru/awilu_package.py",
+    "old": "        \"files\": [\n            {\"path\": e.path, \"sha256\": e.sha256, \"size\": e.size}\n            for e in entries\n        ],",
+    "new": "        \"files\": [],",
+    "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M15_cli_does_not_stage",
+    "file": "nqctl/commands.py",
+    "old": "    stage_package(source, root, digest=loaded_digest, digest_fn=digest_fn)",
+    "new": "    pass",
+    "test": "tests/v1/test_apply_package.py"
+  },
+  {
+    "name": "T2-M16_package_ref_empty",
+    "file": "nqctl/commands.py",
+    "old": "            \"packageRef\": validated[\"id\"],",
+    "new": "            \"packageRef\": \"\",",
+    "test": "tests/v1/test_apply_package.py"
   }
 ]

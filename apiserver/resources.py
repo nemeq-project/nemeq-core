@@ -23,7 +23,6 @@ STATUS_SUBRESOURCE: frozenset[str] = frozenset({"epishus", "sessions", "quotas"}
 REQUIRED_SPEC: dict[str, tuple[str, ...]] = {
     "Zi": ("image", "digest"),
     "Su": ("image", "digest"),
-    "Epishu": ("ziRef", "suRef"),
     "Session": ("epishuRef", "principal"),
     "Grant": ("subject", "role", "scope", "verbs"),
     "Quota": ("scope",),
@@ -91,6 +90,22 @@ def validate_spec(kind: str, spec: object) -> dict[str, Any]:
             continue
         if not isinstance(value, str) or not value:
             raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
+
+    if kind == "Epishu":
+        legacy = bool(spec.get("ziRef")) and bool(spec.get("suRef"))
+        package = bool(spec.get("packageRef")) and bool(spec.get("packageDigest"))
+        if not legacy and not package:
+            raise Reject(
+                422, "Invalid",
+                "Epishu requires either ziRef+suRef or packageRef+packageDigest",
+            )
+        for field in ("packageRef", "packageDigest"):
+            if field in spec:
+                value = spec[field]
+                if not isinstance(value, str) or not value:
+                    raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
+        if package and not str(spec["packageDigest"]).startswith("sha256:"):
+            raise Reject(422, "Invalid", "spec.packageDigest must be sha256:<hex>")
 
     for field, value in spec.items():
         if field in ("readOnly",):
