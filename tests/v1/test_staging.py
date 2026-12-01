@@ -667,3 +667,35 @@ def test_staging_lock_serializes_staging(
         assert not done.wait(0.2)
     assert done.wait(2.0)
     thread.join(timeout=2.0)
+
+
+def test_forced_remove_fsyncs_audit_dir_before_remove(
+    staging_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import massaru.staging as staging
+
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+
+    calls: list[str] = []
+    orig_fsync = staging._fsync_dir
+    orig_rmtree = staging._rmtree
+
+    def fsync(path: Path) -> None:
+        if Path(path) == staging_root:
+            calls.append("fsync_dir")
+        orig_fsync(path)
+
+    def rmtree(path: Path) -> None:
+        calls.append("remove")
+        orig_rmtree(path)
+
+    monkeypatch.setattr(staging, "_fsync_dir", fsync)
+    monkeypatch.setattr(staging, "_rmtree", rmtree)
+    remove_staged(
+        staging_root, digest, force=True,
+        actor="versta", reason="durable-order test",
+    )
+    assert calls.index("fsync_dir") < calls.index("remove")
+    assert (staging_root / "audit.jsonl").is_file()

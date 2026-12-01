@@ -307,6 +307,10 @@ def _audit_remove(
         handle.write(line)
         handle.flush()
         os.fsync(handle.fileno())
+    # The audit file itself is durable, but on first creation the *directory
+    # entry* also needs fsync before the package is removed; otherwise a power
+    # loss can lose the audit name while the removal is already visible.
+    _fsync_dir(root)
 
 
 def _safe_digest_call(digest_fn: Callable[[Path], str], root: Path) -> str:

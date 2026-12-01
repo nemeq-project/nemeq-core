@@ -75,5 +75,12 @@
     "old": "    if force:\n        _audit_remove(",
     "new": "    if False:\n        _audit_remove(",
     "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M12_audit_dir_not_fsynced",
+    "file": "massaru/staging.py",
+    "old": "    _fsync_dir(root)\n",
+    "new": "    pass\n",
+    "test": "tests/v1/test_staging.py"
   }
 ]
