@@ -198,3 +198,11 @@ def test_timeout_cached_per_key(cfg):
     assert first.error.code == "TimeoutUnknown"
     assert second.error.code == "TimeoutUnknown"
     assert len(transport.calls) == 1
+
+
+def test_idempotency_conflict_on_different_request(gateway):
+    first = gateway.call(make_request(idempotency_key="k2"))
+    assert first.ok
+    second = gateway.call(make_request(idempotency_key="k2", model="other-model"))
+    assert second.error.code == "IdempotencyConflict"
+    assert len(gateway.transport.calls) == 1

@@ -82,3 +82,15 @@ class TimeoutUnknown(GatewayError):
             retryable=False,
         )
         self.timeout_s = timeout_s
+
+
+class IdempotencyConflict(GatewayError):
+    """Тот же idempotency_key, но другой запрос: не перезапись, а конфликт."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(
+            code="IdempotencyConflict",
+            message=f"idempotency key {key!r} reused with different request",
+            retryable=False,
+        )
+        self.key = key

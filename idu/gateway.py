@@ -21,6 +21,7 @@ from .authz import CAPABILITY, Authorizer
 from .config import GatewayConfig, ProviderConfig
 from .errors import (
     GatewayError,
+    IdempotencyConflict,
     LLMError,
     QatumDenied,
     QuotaExceeded,
@@ -101,7 +102,7 @@ class Gateway:
         self.audit = audit or AuditLog(config.audit_path, clock=clock)
         self.metrics = metrics or Metrics()
         self.clock = clock
-        self._cache: dict[tuple[str, str], CallResult] = {}
+        self._cache: dict[tuple[str, str], tuple[str, CallResult]] = {}
         self._key_locks: dict[tuple[str, str], threading.Lock] = {}
         self._agent_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
@@ -124,6 +125,18 @@ class Gateway:
         with lock:
             yield
 
+    @staticmethod
+    def _fingerprint(request: CallRequest) -> str:
+        import hashlib, json
+        body = {
+            "provider": request.provider,
+            "model": request.model,
+            "messages": request.messages,
+            "tools": request.tools,
+            "max_tokens": request.max_tokens,
+        }
+        return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
     def call(self, request: CallRequest) -> CallResult:
         """Авторизация → singleflight по (agent, key) → сериализация квоты агента."""
         if not self._authorized(request.agent, request.provider):
@@ -132,19 +145,49 @@ class Gateway:
         if key is None:
             with self._agent_lock(request.agent):
                 return self._call_unlocked(request)
+        fingerprint = self._fingerprint(request)
         with self._lock:
             key_lock = self._key_locks.setdefault(key, threading.Lock())
         with key_lock:
             with self._lock:
                 cached = self._cache.get(key)
             if cached is not None:
-                from dataclasses import replace
-                return replace(cached, request_id=request.request_id)
+                cached_fp, cached_result = cached
+                if cached_fp == fingerprint:
+                    from dataclasses import replace
+                    return replace(cached_result, request_id=request.request_id)
+                return self._conflict(request)
             with self._agent_lock(request.agent):
                 result = self._call_unlocked(request)
             with self._lock:
-                self._cache[key] = result
+                self._cache[key] = (fingerprint, result)
             return result
+
+    def _conflict(self, request: CallRequest) -> CallResult:
+        started = self.clock()
+        result = CallResult(
+            request_id=request.request_id, agent=request.agent,
+            provider=request.provider, model=request.model,
+        )
+        result.error = IdempotencyConflict(request.idempotency_key or "")
+        result.duration_ms = int((self.clock() - started) * 1000)
+        self.metrics.inc(
+            "nq_idu_llm_requests_total",
+            {"provider": request.provider, "model": request.model, "status": "conflict"},
+        )
+        self.metrics.inc(
+            "nq_idu_llm_errors_total",
+            {"provider": request.provider, "reason": "IdempotencyConflict"},
+        )
+        self.audit.write({
+            "request_id": request.request_id, "idempotency_key": request.idempotency_key,
+            "agent": request.agent, "provider": request.provider, "model": request.model,
+            "status": "conflict", "error_code": "IdempotencyConflict", "usage": result.usage.to_dict(),
+            "duration_ms": result.duration_ms, "cost_rub": None,
+            "prompt_sha256": prompt_digest(request.messages), "tools": len(request.tools or []),
+            "message_count": len(request.messages),
+        })
+        return result
 
     def _denied(self, request: CallRequest) -> CallResult:
         started = self.clock()
