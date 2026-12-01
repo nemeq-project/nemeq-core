@@ -36,11 +36,12 @@ def running(cfg):
     server.server_close()
 
 
-def _post(base, path, payload):
+def _post(base, path, payload, token=None):
     body = json.dumps(payload).encode()
-    request = urllib.request.Request(
-        base + path, data=body, method="POST", headers={"Content-Type": "application/json"}
-    )
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Nemeq-Token"] = token
+    request = urllib.request.Request(base + path, data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, json.loads(response.read())
@@ -117,3 +118,30 @@ def test_bad_json_is_400(running):
         urllib.request.urlopen(request, timeout=5)
     except urllib.error.HTTPError as exc:
         assert exc.code == 400
+
+
+def test_token_bound_to_agent(cfg):
+    import os
+    from conftest import FakeTransport
+    from idu.audit import AuditLog
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+    from idu.metrics import Metrics
+    from idu.server import serve
+
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(), audit=AuditLog(cfg.audit_path), metrics=Metrics())
+    os.environ["NEMEQ_IDU_TOKENS"] = "t1:vera"
+    server = None
+    try:
+        server = serve(gw, host="0.0.0.0", port=0, dry_run=True)
+        import threading
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        base = f"http://{host}:{port}"
+        status, body = _post(base, "/v1/call", {"agent": "other", "provider": "routerai", "model": "m", "messages": [{"role": "user", "content": "hi"}]}, token="t1")
+        assert status == 403
+    finally:
+        if server is not None:
+            server.shutdown(); server.server_close()
+        os.environ.pop("NEMEQ_IDU_TOKENS", None)

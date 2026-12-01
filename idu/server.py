@@ -20,6 +20,7 @@ MAX_BODY = 8 * 1024 * 1024  # 8 МиБ: контекст сессии может
 class Handler(BaseHTTPRequestHandler):
     gateway: Gateway | None = None
     require_token: str | None = None
+    token_agents: dict[str, str] | None = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         pass  # журнал — audit.jsonl, не stderr
@@ -51,9 +52,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"code": "NotFound", "message": "unknown path"})
         if self.gateway is None:
             return self._json(503, {"code": "Unavailable", "message": "gateway not bound"})
-        if self.require_token is not None:
-            if self.headers.get("X-Nemeq-Token") != self.require_token:
-                return self._json(401, {"code": "Unauthorized", "message": "token required"})
+        if self.token_agents is not None:
+            token = self.headers.get("X-Nemeq-Token") or ""
+            bound_agent = self.token_agents.get(token)
+            if bound_agent is None:
+                return self._json(401, {"code": "Unauthorized", "message": "valid token required"})
+        else:
+            bound_agent = None
 
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length <= 0 or length > MAX_BODY:
@@ -64,6 +69,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"code": "BadRequest", "message": "invalid JSON"})
 
         try:
+            if bound_agent is not None:
+                if "agent" in payload and str(payload["agent"]) != bound_agent:
+                    return self._json(403, {"code": "QatumDenied", "message": "token is bound to another agent"})
+                payload["agent"] = bound_agent
             request = CallRequest(
                 agent=str(payload["agent"]),
                 messages=payload["messages"],
@@ -109,12 +118,14 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_ru
     """Блокирующий сервер. Возвращает объект, чтобы тесты могли shutdown()."""
     Handler.gateway = gateway
     if host not in ("127.0.0.1", "::1", "localhost"):
-        token = os.environ.get("NEMEQ_IDU_TOKEN")
-        if not token:
-            raise SystemExit("non-loopback bind requires NEMEQ_IDU_TOKEN")
-        Handler.require_token = token
+        raw = os.environ.get("NEMEQ_IDU_TOKENS", "")
+        pairs = [item.split(":", 1) for item in raw.split(",") if ":" in item]
+        tokens = {token: agent for token, agent in pairs}
+        if not tokens:
+            raise SystemExit("non-loopback bind requires NEMEQ_IDU_TOKENS=token:agent,...")
+        Handler.token_agents = tokens
     else:
-        Handler.require_token = None
+        Handler.token_agents = None
     server = ThreadingHTTPServer((host, port), Handler)
     if dry_run is not None:
         return server
