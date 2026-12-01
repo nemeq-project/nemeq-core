@@ -100,6 +100,8 @@ def _http_status(error: GatewayError | None) -> int:
         return 429
     if error.code == "TimeoutUnknown":
         return 504
+    if error.code == "IdempotencyConflict":
+        return 409
     return 502
 
 

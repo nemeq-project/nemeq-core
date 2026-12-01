@@ -206,3 +206,23 @@ def test_idempotency_conflict_on_different_request(gateway):
     second = gateway.call(make_request(idempotency_key="k2", model="other-model"))
     assert second.error.code == "IdempotencyConflict"
     assert len(gateway.transport.calls) == 1
+
+
+def test_url_error_timeout_is_unknown(cfg):
+    import urllib.error
+    from conftest import FakeTransport
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+
+    transport = FakeTransport(exc=urllib.error.URLError(TimeoutError("timed out")))
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, clock=lambda: 1_800_000_000.0)
+    result = gw.call(make_request())
+    assert result.error.code == "TimeoutUnknown"
+
+
+def test_cache_hit_writes_audit(gateway, cfg):
+    from conftest import read_jsonl
+    gateway.call(make_request(idempotency_key="k3"))
+    gateway.call(make_request(idempotency_key="k3"))
+    entries = read_jsonl(cfg.audit_path)
+    assert [e["status"] for e in entries] == ["ok", "cached"]

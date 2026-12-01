@@ -11,7 +11,9 @@ audit → metrics. Никаких решений о сессии: gateway не �
 from __future__ import annotations
 
 import contextlib
+import socket
 import threading
+import urllib.error
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -155,7 +157,21 @@ class Gateway:
                 cached_fp, cached_result = cached
                 if cached_fp == fingerprint:
                     from dataclasses import replace
-                    return replace(cached_result, request_id=request.request_id)
+                    hit = replace(cached_result, request_id=request.request_id)
+                    self.metrics.inc(
+                        "nq_idu_llm_requests_total",
+                        {"provider": request.provider, "model": request.model, "status": "cached"},
+                    )
+                    self.audit.write({
+                        "request_id": request.request_id,
+                        "idempotency_key": request.idempotency_key,
+                        "agent": request.agent, "provider": request.provider, "model": request.model,
+                        "status": "cached", "error_code": None, "usage": hit.usage.to_dict(),
+                        "duration_ms": 0, "cost_rub": None,
+                        "prompt_sha256": prompt_digest(request.messages),
+                        "tools": len(request.tools or []), "message_count": len(request.messages),
+                    })
+                    return hit
                 return self._conflict(request)
             with self._agent_lock(request.agent):
                 result = self._call_unlocked(request)
@@ -303,6 +319,12 @@ class Gateway:
         except LLMError as exc:
             self._ledger(request, Usage(), "error")
             return finish(exc, status="error")
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                self._ledger(request, Usage(), "timeout_unknown")
+                return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
+            self._ledger(request, Usage(), "error")
+            return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
         except OSError as exc:
             self._ledger(request, Usage(), "error")
             return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")

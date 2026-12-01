@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.request
 from typing import Protocol
@@ -41,6 +42,10 @@ class UrllibTransport:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
                 return response.status, json.loads(raw or b"{}")
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise TimeoutError("provider timeout") from exc
+            raise
         except urllib.error.HTTPError as exc:
             raw = exc.read()[:2000]
             try:
