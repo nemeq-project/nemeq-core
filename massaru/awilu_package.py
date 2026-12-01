@@ -192,6 +192,7 @@ def scan_package(
     *,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_package_bytes: int = MAX_PACKAGE_BYTES,
+    exclude: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[FileEntry, ...]:
     root = Path(source)
     if root.is_symlink() or not root.is_dir():
@@ -219,6 +220,8 @@ def scan_package(
                 raise BadPackage("package too large")
             rel = unicodedata.normalize("NFC", path.relative_to(root).as_posix())
             _check_path(rel)
+            if rel in exclude:
+                continue
             digest = hashlib.sha256()
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
@@ -253,6 +256,34 @@ def load_package(
 _DIGEST_FILE = ".package-digest"
 
 
+def _open_beneath(root: Path, rel: str) -> int:
+    """Open a package file without following any path component symlink."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fds: list[int] = []
+    try:
+        root_fd = os.open(Path(root), flags | getattr(os, "O_DIRECTORY", 0))
+        fds.append(root_fd)
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            fds.append(
+                os.open(
+                    part,
+                    flags | getattr(os, "O_DIRECTORY", 0),
+                    dir_fd=fds[-1],
+                )
+            )
+        return os.open(parts[-1], flags, dir_fd=fds[-1])
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _materialized_digest(root: Path, manifest: dict) -> str:
+    return package_digest(
+        manifest, scan_package(root, exclude={_DIGEST_FILE})
+    )
+
+
 def materialize_package(
     manifest: dict,
     source: Path,
@@ -261,27 +292,27 @@ def materialize_package(
     expected_digest: str | None = None,
 ) -> str:
     """Copy verified package files to ``dest`` atomically; return digest."""
-    digest, _validated = load_package(manifest, source, expected_digest=expected_digest)
+    digest, validated = load_package(manifest, source, expected_digest=expected_digest)
     files = scan_package(source)
     dest = Path(dest)
     if dest.exists():
         marker = dest / _DIGEST_FILE
         try:
-            if marker.read_text(encoding="utf-8").strip() == digest:
-                return digest
+            recorded = marker.read_text(encoding="utf-8").strip()
         except OSError:
-            pass
-        raise BadPackage(f"destination already exists: {dest}")
+            recorded = ""
+        if recorded == digest and _materialized_digest(dest, validated) == digest:
+            return digest
+        raise BadPackage(f"destination exists but does not verify: {dest}")
     parent = dest.parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{dest.name}.tmp-{uuid.uuid4().hex}"
     try:
         tmp.mkdir(mode=0o700)
         for entry in files:
-            src = Path(source) / entry.path
             target = tmp / entry.path
             target.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = _open_beneath(Path(source), entry.path)
             try:
                 with os.fdopen(fd, "rb") as fin, open(target, "wb") as fout:
                     shutil.copyfileobj(fin, fout, length=1024 * 1024)
@@ -290,11 +321,16 @@ def materialize_package(
             finally:
                 pass
             os.chmod(target, 0o400)
+        # Verify the *copy*, not only the source, before publishing it.
+        if _materialized_digest(tmp, validated) != digest:
+            raise Tampered("materialized copy digest mismatch")
         (tmp / _DIGEST_FILE).write_text(digest + "\n", encoding="utf-8")
         for root, dirs, _files in os.walk(tmp):
             for name in dirs:
                 os.chmod(os.path.join(root, name), 0o500)
         os.replace(tmp, dest)
+        if _materialized_digest(dest, validated) != digest:
+            raise Tampered("published materialization digest mismatch")
         return digest
     except Exception:
         for root, dirs, _files in os.walk(tmp):

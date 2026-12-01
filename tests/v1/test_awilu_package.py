@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -138,8 +139,32 @@ def test_materialize_and_t2_stage_share_canon(tmp_path: Path) -> None:
 
     staging = tmp_path / "staging"
     package = stage_package(
-        root, staging, digest=digest,
-        digest_fn=lambda p: package_digest(manifest(), scan_package(p)),
+        dest, staging, digest=digest,
+        digest_fn=lambda p: package_digest(
+            manifest(), scan_package(p, exclude={".package-digest"})
+        ),
     )
     assert package.digest == digest
     assert (package.root / "prompt.md").read_bytes() == b"persona"
+
+
+def test_materialize_existing_dest_verifies_tree(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    dest = tmp_path / "materialized"
+    digest = materialize_package(manifest(), root, dest)
+    os.chmod(dest / "prompt.md", 0o600)
+    (dest / "prompt.md").write_bytes(b"tampered")
+    with pytest.raises(BadPackage):
+        materialize_package(manifest(), root, dest)
+
+
+def test_materialize_rejects_symlink_parent_component(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "prompt.md").write_bytes(b"evil")
+    (root / "linkdir").symlink_to(outside, target_is_directory=True)
+    manifest2 = manifest()
+    manifest2["x-link"] = "ignored"
+    with pytest.raises(BadPackage):
+        materialize_package(manifest2, root, tmp_path / "out")

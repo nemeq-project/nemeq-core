@@ -222,5 +222,12 @@
     "old": "    if k <= n <= 21:",
     "new": "    if False:",
     "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M33_existing_dest_trusted",
+    "file": "massaru/awilu_package.py",
+    "old": "        if recorded == digest and _materialized_digest(dest, validated) == digest:",
+    "new": "        if recorded == digest:",
+    "test": "tests/v1/test_awilu_package.py"
   }
 ]
