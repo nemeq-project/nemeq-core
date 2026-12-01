@@ -360,6 +360,7 @@ def materialize_package(
         for root, dirs, _files in os.walk(tmp):
             for name in dirs:
                 os.chmod(os.path.join(root, name), 0o500)
+        os.chmod(tmp, 0o500)
         marker_tmp = dest.parent / f".{dest.name}.marker-{uuid.uuid4().hex}"
         marker_tmp.write_text(digest + "\n", encoding="utf-8")
         try:

@@ -36,6 +36,8 @@ def package(tmp_path: Path) -> tuple[Path, Path, str]:
     root = tmp_path / "pkg"
     root.mkdir()
     (root / "prompt.md").write_bytes(b"persona")
+    (root / "body").mkdir()
+    (root / "body" / "a.txt").write_bytes(b"a")
     manifest = root / "golem.yaml"
     manifest.write_text(manifest_text(), encoding="utf-8")
     digest = package_digest(
@@ -150,3 +152,16 @@ def test_cmd_apply_uses_materialized_tree(
     assert code == 201, out
     assert called["materialize"] == 1
     assert client.body["spec"]["packageDigest"] == digest
+
+
+def test_cli_apply_cleans_materialize_temp(tmp_path: Path, monkeypatch) -> None:
+    manifest, root, digest = package(tmp_path)
+    staging = tmp_path / "staging"
+    monkeypatch.setenv("NEMEQ_STAGING_ROOT", str(staging))
+    client = FakeClient()
+    code, out = cmd_apply(
+        client, manifest.read_text(encoding="utf-8"),
+        manifest_path=manifest, digest=digest, package_dir=str(root),
+    )
+    assert code == 201, out
+    assert not list(staging.glob(".materialize-*"))

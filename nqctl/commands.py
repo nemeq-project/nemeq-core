@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -106,6 +107,29 @@ def cmd_describe(client: Client, kind: str, name: str) -> Tuple[int, str]:
         return 400, json.dumps({"title": "Invalid", "detail": str(exc)}, sort_keys=True)
 
 
+def _rmtree_writable(path: Path) -> None:
+    """Remove a materialized tree whose dirs/files are intentionally read-only."""
+    path = Path(path)
+    if not path.exists():
+        return
+    for root, dirs, files in os.walk(path):
+        for name in dirs:
+            try:
+                os.chmod(os.path.join(root, name), 0o700)
+            except OSError:
+                pass
+        for name in files:
+            try:
+                os.chmod(os.path.join(root, name), 0o600)
+            except OSError:
+                pass
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
                   package_dir: str | None, staging_root: str | None) -> dict:
     try:
@@ -132,7 +156,7 @@ def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
         # source tree; the marker lives outside the tree.
         stage_package(materialized, root, digest=loaded_digest, digest_fn=digest_fn)
     finally:
-        shutil.rmtree(holder, ignore_errors=True)
+        _rmtree_writable(holder)
     return {
         "apiVersion": "nemeq.io/v1alpha1",
         "kind": "Epishu",
