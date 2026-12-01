@@ -106,3 +106,8 @@ class FileCache:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, self.path)
+        dir_fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
