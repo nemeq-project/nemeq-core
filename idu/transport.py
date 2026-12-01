@@ -42,10 +42,6 @@ class UrllibTransport:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
                 return response.status, json.loads(raw or b"{}")
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                raise TimeoutError("provider timeout") from exc
-            raise
         except urllib.error.HTTPError as exc:
             raw = exc.read()[:2000]
             try:
@@ -53,3 +49,7 @@ class UrllibTransport:
             except ValueError:
                 parsed = {"raw": raw.decode("utf-8", "replace")}
             return exc.code, parsed
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise TimeoutError("provider timeout") from exc
+            raise
