@@ -109,8 +109,6 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     stg.add_argument("--digest", default=None, help="with remove")
     stg.add_argument("--keep", action="append", default=[], help="digest to keep (gc)")
     stg.add_argument("--dry-run", action="store_true", help="with gc")
-    stg.add_argument("--epishu", default=None,
-                     help="with remove: read phase from Epishu via REST")
     stg.add_argument("--force", action="store_true",
                      help="with remove: explicit operator override (audited)")
     stg.set_defaults(local_staging=True, action_name="staging")
@@ -155,40 +153,36 @@ def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
     if getattr(args, "local_staging", False):
-        phase = None
-        if args.action == "remove":
-            if not args.epishu and not args.force:
+        references = None
+        references_complete = False
+        used = None
+        used_complete = False
+        if args.action in ("remove", "gc") and not args.force:
+            config = load_config()
+            client = Client(
+                resolve_url(args.api_url, config), resolve_actor(args.actor, config)
+            )
+            try:
+                items = client.list("epishus").get("items", [])
+                references = staging_mod.install_references_from_epishus(items)
+                used = staging_mod.used_digests(references)
+                references_complete = used_complete = True
+            except (ApiError, staging_mod.StagingError) as exc:
                 print(json.dumps(
-                    {
-                        "title": "StateUnknown",
-                        "detail": "--epishu is required to read the real phase; "
-                                  "--force is the explicit override",
-                    },
+                    {"title": "StateUnknown", "detail": str(exc)},
                     ensure_ascii=False, sort_keys=True,
                 ))
                 return 409
-            if args.epishu:
-                config = load_config()
-                client = Client(
-                    resolve_url(args.api_url, config),
-                    resolve_actor(args.actor, config),
-                )
-                try:
-                    obj = client.get("epishus", args.epishu)
-                    phase = (obj.get("status") or {}).get("phase")
-                except ApiError as exc:
-                    print(json.dumps(
-                        {"title": "StateUnknown", "detail": str(exc)},
-                        ensure_ascii=False, sort_keys=True,
-                    ))
-                    return 409
         code, payload = staging_mod.run_cli_staging(
             args.action,
             args.root,
             digest=args.digest,
             keep=args.keep,
+            used=used,
+            complete=used_complete,
+            references=references,
+            references_complete=references_complete,
             dry_run=args.dry_run,
-            phase=phase,
             force=args.force,
         )
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))

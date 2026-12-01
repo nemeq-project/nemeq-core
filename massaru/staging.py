@@ -108,6 +108,13 @@ class GCRequiresKeep(StagingError):
     status = 409
 
 
+class GCKeepIncomplete(StagingError):
+    """The keep-set does not cover every digest referenced by installs."""
+
+    code = "GCKeepIncomplete"
+    status = 409
+
+
 @dataclass(frozen=True)
 class StagedPackage:
     """A verified, immutable package copy."""
@@ -432,11 +439,13 @@ def list_staged(staging_root: Path) -> list[StagedPackage]:
         except StagingError:
             continue
         digest = meta.get("digest")
-        if not isinstance(digest, str):
+        dir_digest = DIGEST_PREFIX + child.name
+        if digest != dir_digest:
+            # Metadata is not allowed to redirect GC to another directory.
             continue
         result.append(
             StagedPackage(
-                digest=digest,
+                digest=dir_digest,
                 root=child / _PACKAGE_DIR,
                 meta_path=meta_path,
                 created_at=str(meta.get("created_at", "")),
@@ -449,25 +458,32 @@ def remove_staged(
     staging_root: Path,
     digest: str,
     *,
-    phase: str | None = None,
+    references: Iterable[ExistingInstall] | None = None,
+    references_complete: bool = False,
     force: bool = False,
 ) -> bool:
-    """Remove a staged package after checking the real incarnation phase.
+    """Remove a staged package only after checking *all* install references.
 
-    ``phase`` must come from the Epishu object (or the MCP observation), not
-    from an operator-supplied boolean.  Unknown phase is fail-closed; ``force``
-    is the explicit operator override and should be audited by the caller.
+    ``references`` must be the complete install snapshot: every Epishu that
+    could reference any digest, not just one target.  A single ``--epishu`` is
+    not enough.  Unknown/incomplete references are fail-closed; ``force`` is
+    the explicit operator override and must be audited.
     """
     expected = normalize_digest(digest)
     if not force:
-        if phase is None:
+        if references is None or not references_complete:
             raise StateUnknown(
-                "incarnation phase unknown; pass phase from Epishu or force"
+                "complete install reference set is required for remove"
             )
-        if phase in ACTIVE_PHASES:
-            raise PackageInUse("cannot remove staging of an active incarnation")
-        if phase not in STOPPED_PHASES:
-            raise StateUnknown(f"cannot safely remove staging in phase {phase!r}")
+        for reference in references:
+            try:
+                ref_digest = normalize_digest(reference.digest)
+            except InvalidDigest as exc:
+                raise StateUnknown("invalid digest in install reference") from exc
+            if ref_digest == expected and reference.phase in ACTIVE_PHASES:
+                raise PackageInUse(
+                    f"staging is referenced by active {reference.epishu!r}"
+                )
     target = package_path(staging_root, expected)
     if not target.exists():
         return False
@@ -587,15 +603,18 @@ def gc_staged(
     staging_root: Path,
     keep: Iterable[str],
     *,
+    used: Iterable[str] | None = None,
+    complete: bool = False,
     dry_run: bool = False,
 ) -> list[str]:
     """Remove staged packages whose digest is not in ``keep``.
 
     ``keep`` must contain every digest referenced by an installed or active
-    Epishu.  An empty keep-set is **fail-closed**: GC deletes nothing rather
-    than guessing that everything is unreferenced.  Invalid digests are
-    ignored (they cannot protect anything), and a package with unreadable
-    metadata is left in place.
+    Epishu.  ``used`` is the complete set obtained from the API; ``complete``
+    asserts that it is complete.  GC is fail-closed: an empty keep-set, an
+    incomplete keep-set, or a missing/partial used-set removes nothing.
+    Invalid digests and staging records whose ``meta.json`` does not match the
+    directory name are ignored/left untouched.
     """
     protected: set[str] = set()
     for value in keep:
@@ -605,6 +624,17 @@ def gc_staged(
             continue
     if not protected:
         raise GCRequiresKeep("gc requires at least one valid --keep digest")
+    if not complete or used is None:
+        raise GCRequiresKeep("gc requires the complete used-digest set from the API")
+    used_set: set[str] = set()
+    for value in used:
+        try:
+            used_set.add(normalize_digest(value))
+        except InvalidDigest as exc:
+            raise GCKeepIncomplete("invalid digest in used set") from exc
+    if not used_set <= protected:
+        missing = sorted(used_set - protected)
+        raise GCKeepIncomplete(f"keep does not cover used digests: {missing}")
     removed: list[str] = []
     for package in list_staged(staging_root):
         if package.digest in protected:
@@ -623,8 +653,11 @@ def run_cli_staging(
     *,
     digest: str | None = None,
     keep: Iterable[str] = (),
+    used: Iterable[str] | None = None,
+    complete: bool = False,
     dry_run: bool = False,
-    phase: str | None = None,
+    references: Iterable[ExistingInstall] | None = None,
+    references_complete: bool = False,
     force: bool = False,
 ) -> tuple[int, dict]:
     """Small JSON-friendly adapter for ``nqctl staging``.
@@ -652,23 +685,76 @@ def run_cli_staging(
         if action == "stats":
             return 0, staging_stats(staging_root)
         if action == "gc":
-            removed = gc_staged(staging_root, keep, dry_run=dry_run)
+            removed = gc_staged(
+                staging_root,
+                keep,
+                used=used,
+                complete=complete,
+                dry_run=dry_run,
+            )
             return 0, {"removed": removed, "dryRun": bool(dry_run)}
         if action == "remove":
             if not digest:
                 return 2, {"title": "Invalid", "detail": "--digest is required"}
             removed = remove_staged(
-                staging_root, digest, phase=phase, force=force
+                staging_root,
+                digest,
+                references=references,
+                references_complete=references_complete,
+                force=force,
             )
             return 0, {
                 "removed": removed,
                 "digest": normalize_digest(digest),
-                "phase": phase,
                 "forced": bool(force),
             }
         return 2, {"title": "Invalid", "detail": f"unknown action: {action!r}"}
     except StagingError as exc:
         return exc.status, {"title": exc.code, "detail": exc.message}
+
+
+def install_references_from_epishus(
+    items: Iterable[dict],
+) -> tuple[ExistingInstall, ...]:
+    """Build the complete install-reference snapshot from API objects.
+
+    The API object must expose ``status.packageDigest`` (or
+    ``spec.packageDigest``).  If any object lacks it, the snapshot is not
+    complete and the caller must fail closed rather than guess.
+    """
+    refs: list[ExistingInstall] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise StateUnknown("invalid Epishu object in reference snapshot")
+        meta = item.get("metadata") or {}
+        spec = item.get("spec") or {}
+        status = item.get("status") or {}
+        name = str(meta.get("name") or item.get("name") or "")
+        digest = status.get("packageDigest") or spec.get("packageDigest")
+        phase = status.get("phase")
+        if not name or not isinstance(digest, str) or not isinstance(phase, str):
+            raise StateUnknown(
+                f"Epishu {name!r} has no packageDigest/phase; refusal"
+            )
+        refs.append(
+            ExistingInstall(
+                epishu=name,
+                digest=digest,
+                package_revision=_revision(
+                    status.get("packageRevision", spec.get("packageRevision"))
+                ),
+                phase=phase,
+            )
+        )
+    return tuple(refs)
+
+
+def used_digests(references: Iterable[ExistingInstall]) -> tuple[str, ...]:
+    """Unique digests referenced by a complete install snapshot."""
+    result: set[str] = set()
+    for reference in references:
+        result.add(normalize_digest(reference.digest))
+    return tuple(sorted(result))
 
 
 def materialization_payload(
@@ -696,6 +782,7 @@ __all__ = [
     "ExistingInstall",
     "InstallPlan",
     "InstallResult",
+    "GCKeepIncomplete",
     "GCRequiresKeep",
     "InvalidDigest",
     "PackageInUse",
@@ -706,6 +793,7 @@ __all__ = [
     "StagingError",
     "UnsafePackage",
     "apply_install",
+    "install_references_from_epishus",
     "gc_staged",
     "list_staged",
     "load_staged",
@@ -713,6 +801,7 @@ __all__ = [
     "normalize_digest",
     "package_path",
     "staging_stats",
+    "used_digests",
     "plan_install",
     "remove_staged",
     "run_cli_staging",

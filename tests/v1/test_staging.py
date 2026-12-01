@@ -11,6 +11,7 @@ import pytest
 
 from massaru.staging import (
     ExistingInstall,
+    GCKeepIncomplete,
     GCRequiresKeep,
     InvalidDigest,
     PackageInUse,
@@ -20,6 +21,7 @@ from massaru.staging import (
     StagingError,
     UnsafePackage,
     apply_install,
+    install_references_from_epishus,
     gc_staged,
     list_staged,
     load_staged,
@@ -31,6 +33,7 @@ from massaru.staging import (
     run_cli_staging,
     stage_package,
     staging_stats,
+    used_digests,
 )
 
 
@@ -53,6 +56,7 @@ def tree_digest(root: Path) -> str:
 
 
 def make_source(root: Path, files: dict[str, bytes] | None = None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
     source = root / "source"
     source.mkdir()
     for name, data in (files or {"prompt.md": b"golem prompt", "body/a.txt": b"a"}).items():
@@ -227,7 +231,7 @@ def test_noop_restages_lost_staging(staging_root: Path, tmp_path: Path) -> None:
     source = make_source(tmp_path)
     digest = tree_digest(source)
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
-    remove_staged(staging_root, digest, phase="Done")
+    remove_staged(staging_root, digest, references=(), references_complete=True)
 
     result = apply_install(
         source,
@@ -247,15 +251,25 @@ def test_remove_refuses_active_and_is_idempotent(
     digest = tree_digest(source)
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
 
+    active = (ExistingInstall("golem", digest, 1, "Active"),)
     with pytest.raises(PackageInUse):
-        remove_staged(staging_root, digest, phase="Active")
+        remove_staged(
+            staging_root, digest, references=active, references_complete=True
+        )
     with pytest.raises(StateUnknown):
         remove_staged(staging_root, digest)
+    with pytest.raises(StateUnknown):
+        remove_staged(staging_root, digest, references=(), references_complete=False)
     assert package_path(staging_root, digest).is_dir()
 
-    assert remove_staged(staging_root, digest, phase="Done") is True
+    done = (ExistingInstall("golem", digest, 1, "Done"),)
+    assert remove_staged(
+        staging_root, digest, references=done, references_complete=True
+    ) is True
     assert not package_path(staging_root, digest).exists()
-    assert remove_staged(staging_root, digest, phase="Done") is False
+    assert remove_staged(
+        staging_root, digest, references=done, references_complete=True
+    ) is False
 
 
 def test_atomic_failure_leaves_no_target(
@@ -315,11 +329,16 @@ def test_staging_stats_and_gc(staging_root: Path, tmp_path: Path) -> None:
     assert stats["packages"] == 2
     assert stats["bytes"] > 0
 
-    dry = gc_staged(staging_root, [first_digest], dry_run=True)
+    dry = gc_staged(
+        staging_root, [first_digest],
+        used=[first_digest], complete=True, dry_run=True,
+    )
     assert dry == [second_digest]
     assert package_path(staging_root, second_digest).is_dir()
 
-    removed = gc_staged(staging_root, [first_digest])
+    removed = gc_staged(
+        staging_root, [first_digest], used=[first_digest], complete=True
+    )
     assert removed == [second_digest]
     assert package_path(staging_root, first_digest).is_dir()
     assert not package_path(staging_root, second_digest).exists()
@@ -344,19 +363,26 @@ def test_staging_cli_adapter(staging_root: Path, tmp_path: Path) -> None:
     assert payload["title"] == "GCRequiresKeep"
 
     code, payload = run_cli_staging(
-        "gc", staging_root, keep=[digest], dry_run=True
+        "gc", staging_root, keep=[digest],
+        used=[digest], complete=True, dry_run=True,
     )
     assert code == 0
     assert payload["removed"] == []
     assert package_path(staging_root, digest).is_dir()
 
+    active = (ExistingInstall("golem", digest, 1, "Active"),)
     code, payload = run_cli_staging(
-        "remove", staging_root, digest=digest, phase="Active"
+        "remove", staging_root, digest=digest,
+        references=active, references_complete=True,
     )
     assert code == 409
     assert payload["title"] == "ReinstallRequiresStop"
 
-    code, payload = run_cli_staging("remove", staging_root, digest=digest, phase="Done")
+    done = (ExistingInstall("golem", digest, 1, "Done"),)
+    code, payload = run_cli_staging(
+        "remove", staging_root, digest=digest,
+        references=done, references_complete=True,
+    )
     assert code == 0
     assert payload["removed"] is True
 
@@ -469,7 +495,9 @@ def test_cli_remove_unknown_phase_is_fail_closed(
     assert package_path(staging_root, digest).is_dir()
 
 
-def test_nqctl_remove_requires_epishu(staging_root: Path, tmp_path: Path) -> None:
+def test_remove_without_complete_references_is_fail_closed(
+    staging_root: Path, tmp_path: Path
+) -> None:
     from nqctl.cli import main
 
     source = make_source(tmp_path)
@@ -481,3 +509,89 @@ def test_nqctl_remove_requires_epishu(staging_root: Path, tmp_path: Path) -> Non
     ])
     assert code == 409
     assert package_path(staging_root, digest).is_dir()
+
+
+def test_remove_rejects_other_active_epishu_with_same_digest(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    refs = (
+        ExistingInstall("golem", digest, 1, "Done"),
+        ExistingInstall("golem-2", digest, 1, "Active"),
+    )
+    with pytest.raises(PackageInUse):
+        remove_staged(
+            staging_root, digest, references=refs, references_complete=True
+        )
+    assert package_path(staging_root, digest).is_dir()
+
+
+def test_gc_rejects_incomplete_keep(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    first = make_source(tmp_path / "first")
+    second = make_source(tmp_path / "second", {"prompt.md": b"second"})
+    first_digest = tree_digest(first)
+    second_digest = tree_digest(second)
+    stage_package(first, staging_root, digest=first_digest, digest_fn=tree_digest)
+    stage_package(second, staging_root, digest=second_digest, digest_fn=tree_digest)
+
+    with pytest.raises(GCKeepIncomplete):
+        gc_staged(
+            staging_root,
+            [first_digest],
+            used=[first_digest, second_digest],
+            complete=True,
+        )
+    assert package_path(staging_root, first_digest).is_dir()
+    assert package_path(staging_root, second_digest).is_dir()
+
+
+def test_gc_does_not_follow_spoofed_metadata(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    first = make_source(tmp_path / "first")
+    second = make_source(tmp_path / "second", {"prompt.md": b"second"})
+    first_digest = tree_digest(first)
+    second_digest = tree_digest(second)
+    stage_package(first, staging_root, digest=first_digest, digest_fn=tree_digest)
+    stage_package(second, staging_root, digest=second_digest, digest_fn=tree_digest)
+
+    # Point first's metadata at second's digest.  GC must not delete second
+    # by following the spoofed value, and first must be left untouched.
+    meta = package_path(staging_root, first_digest) / "meta.json"
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data["digest"] = second_digest
+    meta.write_text(json.dumps(data), encoding="utf-8")
+
+    removed = gc_staged(
+        staging_root, [second_digest], used=[second_digest], complete=True
+    )
+    assert removed == []
+    assert package_path(staging_root, first_digest).is_dir()
+    assert package_path(staging_root, second_digest).is_dir()
+
+
+def test_install_references_from_api_snapshot() -> None:
+    digest = "sha256:" + "a" * 64
+    items = [
+        {"metadata": {"name": "golem"},
+         "spec": {}, "status": {"packageDigest": digest, "packageRevision": 2,
+                                 "phase": "Done"}},
+        {"metadata": {"name": "golem-2"},
+         "spec": {}, "status": {"packageDigest": digest, "packageRevision": 1,
+                                 "phase": "Active"}},
+    ]
+    refs = install_references_from_epishus(items)
+    assert [r.epishu for r in refs] == ["golem", "golem-2"]
+    assert used_digests(refs) == (digest,)
+
+
+def test_install_references_missing_digest_fail_closed() -> None:
+    with pytest.raises(StateUnknown):
+        install_references_from_epishus([
+            {"metadata": {"name": "golem"}, "spec": {},
+             "status": {"phase": "Done"}},
+        ])

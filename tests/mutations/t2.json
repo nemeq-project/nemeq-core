@@ -30,14 +30,35 @@
   {
     "name": "T2-M5_remove_active_allowed",
     "file": "massaru/staging.py",
-    "old": "        if phase in ACTIVE_PHASES:\n            raise PackageInUse(\"cannot remove staging of an active incarnation\")",
-    "new": "        if False:\n            raise PackageInUse(\"cannot remove staging of an active incarnation\")",
+    "old": "            if ref_digest == expected and reference.phase in ACTIVE_PHASES:\n                raise PackageInUse(",
+    "new": "            if False:\n                raise PackageInUse(",
     "test": "tests/v1/test_staging.py"
   },
   {
     "name": "T2-M6_gc_removes_kept",
     "file": "massaru/staging.py",
     "old": "        if package.digest in protected:",
+    "new": "        if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M7_gc_incomplete_allowed",
+    "file": "massaru/staging.py",
+    "old": "    if not used_set <= protected:",
+    "new": "    if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M8_gc_spoofed_meta_allowed",
+    "file": "massaru/staging.py",
+    "old": "        if digest != dir_digest:",
+    "new": "        if False:",
+    "test": "tests/v1/test_staging.py"
+  },
+  {
+    "name": "T2-M9_remove_incomplete_allowed",
+    "file": "massaru/staging.py",
+    "old": "        if references is None or not references_complete:",
     "new": "        if False:",
     "test": "tests/v1/test_staging.py"
   }
