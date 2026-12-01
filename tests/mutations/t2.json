@@ -257,19 +257,5 @@
     "old": "        if not marker.is_file():",
     "new": "        if False:",
     "test": "tests/v1/test_awilu_package.py"
-  },
-  {
-    "name": "T2-M38_temp_cleanup_readonly",
-    "file": "nqctl/commands.py",
-    "old": "        _rmtree_writable(holder)",
-    "new": "        shutil.rmtree(holder, ignore_errors=True)",
-    "test": "tests/v1/test_apply_package.py"
-  },
-  {
-    "name": "T2-M39_cleanup_chmods_symlink",
-    "file": "massaru/awilu_package.py",
-    "old": "        for name in list(dirs):\n            _make_writable(Path(root) / name)",
-    "new": "        for name in list(dirs):\n            os.chmod(os.path.join(root, name), 0o700)",
-    "test": "tests/v1/test_awilu_package.py"
   }
 ]

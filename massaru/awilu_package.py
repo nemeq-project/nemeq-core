@@ -286,77 +286,22 @@ def _materialized_digest(root: Path, manifest: dict) -> str:
     return package_digest(manifest, scan_package(root))
 
 
-def _make_writable(path: Path) -> None:
-    """Make a tree entry writable without ever following a symlink.
+def _remove_materialized(path: Path) -> None:
+    """Remove a materialized tree with plain rmtree.
 
-    ``os.open(O_NOFOLLOW)`` pins the inode before ``fchmod``: a symlink
-    substituted after lstat/open is either rejected (ELOOP) and unlinked, or
-    the fchmod applies to the already-open inode, never to an external target.
+    Directories are owner-writable (0755); only files are 0400.  Unlinking a
+    file needs write permission on its parent directory, not on the file, so
+    cleanup needs no chmod at all.  rmtree does not follow symlinks, including
+    symlinked intermediate components.
     """
     path = Path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags | getattr(os, "O_DIRECTORY", 0))
+    if path.is_symlink():
         try:
-            os.fchmod(fd, 0o700)
-        finally:
-            os.close(fd)
-        return
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-            return
-    try:
-        fd = os.open(path, flags)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-
-
-def _remove_materialized(path: Path) -> None:
-    """Best-effort removal of a materialized tree with read-only modes."""
-    path = Path(path)
-    if os.path.islink(path):
-        try:
-            os.unlink(path)
+            path.unlink()
         except OSError:
             pass
         return
-    if not os.path.exists(path):
-        return
-    for root, dirs, files in os.walk(path):
-        for name in list(dirs):
-            _make_writable(Path(root) / name)
-        for name in files:
-            _make_writable(Path(root) / name)
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fchmod(fd, 0o700)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-
-    def _onexc(func, child, _exc):
-        try:
-            _make_writable(Path(child))
-        except OSError:
-            pass
-        func(child)
-
-    shutil.rmtree(path, onexc=_onexc)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def remove_materialized(path: Path) -> None:
@@ -415,8 +360,8 @@ def materialize_package(
             raise Tampered("materialized copy digest mismatch")
         for root, dirs, _files in os.walk(tmp):
             for name in dirs:
-                os.chmod(os.path.join(root, name), 0o500)
-        os.chmod(tmp, 0o500)
+                os.chmod(os.path.join(root, name), 0o755)
+        os.chmod(tmp, 0o755)
         marker_tmp = dest.parent / f".{dest.name}.marker-{uuid.uuid4().hex}"
         marker_tmp.write_text(digest + "\n", encoding="utf-8")
         try:
