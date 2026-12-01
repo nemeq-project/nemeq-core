@@ -138,5 +138,40 @@
     "old": "                    body[\"spec\"][\"packageRevision\"] = old_rev + 1",
     "new": "                    body[\"spec\"][\"packageRevision\"] = old_rev",
     "test": "tests/v1/test_apply_package.py"
+  },
+  {
+    "name": "T2-M21_type_transition_allowed",
+    "file": "apiserver/handlers.py",
+    "old": "        if old_pkg != new_pkg:",
+    "new": "        if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M22_revision_exact_not_enforced",
+    "file": "apiserver/handlers.py",
+    "old": "        if new_rev != old_rev + 1:",
+    "new": "        if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M23_revision_change_without_package",
+    "file": "apiserver/handlers.py",
+    "old": "        if not old_pkg and not new_pkg:\n            if new_rev != old_rev:",
+    "new": "        if not old_pkg and not new_pkg:\n            if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M24_digest_prefix_only",
+    "file": "apiserver/resources.py",
+    "old": "        if package and not re.fullmatch(r\"sha256:[0-9a-f]{64}\", str(spec[\"packageDigest\"])):",
+    "new": "        if package and not str(spec[\"packageDigest\"]).startswith(\"sha256:\"):",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M25_jcs_utf8_sort",
+    "file": "massaru/awilu_package.py",
+    "old": "            for key in sorted(value, key=lambda k: k.encode(\"utf-16-be\"))",
+    "new": "            for key in sorted(value, key=lambda k: k.encode(\"utf-8\"))",
+    "test": "tests/v1/test_awilu_package.py"
   }
 ]

@@ -36,8 +36,9 @@ def test_epishu_requires_exactly_one_pair() -> None:
 
 
 def test_package_digest_must_be_sha256() -> None:
-    with pytest.raises(Reject):
-        validate_spec("Epishu", {"packageRef": "golem", "packageDigest": "md5:bad"})
+    for bad in ("md5:bad", "sha256:bad", "sha256:" + "A" * 64):
+        with pytest.raises(Reject):
+            validate_spec("Epishu", {"packageRef": "golem", "packageDigest": bad})
 
 
 def test_api_update_rejects_digest_change_on_active(monkeypatch) -> None:
@@ -77,3 +78,44 @@ def test_api_update_rejects_digest_change_on_active(monkeypatch) -> None:
         }, actor="admin")
     assert exc.value.status == 409
     assert exc.value.reason == "ReinstallRequiresStop"
+
+
+def test_api_reinstall_policy_handles_type_transition_and_revision() -> None:
+    from apiserver.handlers import Api
+
+    digest_a = "sha256:" + "a" * 64
+    digest_b = "sha256:" + "b" * 64
+    pkg = {"packageRef": "golem", "packageDigest": digest_a,
+           "packageRevision": 1}
+    legacy = {"ziRef": "z", "suRef": "s"}
+    active = {"spec": pkg, "status": {"phase": "Active"}}
+    done = {"spec": pkg, "status": {"phase": "Done"}}
+
+    # legacy <-> package via update is not a silent install.
+    assert Api._check_reinstall(active, {"packageRef": "golem",
+                                        "packageDigest": digest_b,
+                                        "packageRevision": 2})[1] == "ReinstallRequiresStop"
+    type_change = Api._check_reinstall({"spec": legacy, "status": {"phase": "Done"}},
+                                       {"packageRef": "golem",
+                                        "packageDigest": digest_a,
+                                        "packageRevision": 2})
+    assert type_change[1] == "SpecTypeChange"
+
+    # package->package requires exactly +1 when digest changes.
+    assert Api._check_reinstall(done, {"packageRef": "golem",
+                                       "packageDigest": digest_b,
+                                       "packageRevision": 3})[1] == "PackageRevisionMustIncrease"
+    assert Api._check_reinstall(done, {"packageRef": "golem",
+                                       "packageDigest": digest_b,
+                                       "packageRevision": 2}) is None
+
+    # revision cannot move without a package change.
+    assert Api._check_reinstall(done, {"packageRef": "golem",
+                                       "packageDigest": digest_a,
+                                       "packageRevision": 2})[1] == "RevisionChangeWithoutPackage"
+    legacy_done = {"spec": {"ziRef": "z", "suRef": "s", "packageRevision": 1},
+                   "status": {"phase": "Done"}}
+    assert Api._check_reinstall(legacy_done, {"ziRef": "z", "suRef": "s",
+                                              "packageRevision": 2})[1] == (
+        "RevisionChangeWithoutPackage"
+    )

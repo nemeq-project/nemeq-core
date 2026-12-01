@@ -66,7 +66,7 @@ def canonical_json(value: object) -> bytes:
                 raise PackageError("object keys must be strings")
         pairs = (
             canonical_json(key) + b":" + canonical_json(value[key])
-            for key in sorted(value, key=lambda k: k.encode("utf-8"))
+            for key in sorted(value, key=lambda k: k.encode("utf-16-be"))
         )
         return b"{" + b",".join(pairs) + b"}"
     raise PackageError(f"unsupported type: {type(value).__name__}")

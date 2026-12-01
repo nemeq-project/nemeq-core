@@ -12,6 +12,7 @@ from massaru.awilu_package import (
     FileEntry,
     PackageError,
     Tampered,
+    canonical_json,
     load_package,
     package_digest,
     scan_package,
@@ -77,3 +78,11 @@ def test_symlink_and_hardlink_rejected(tmp_path: Path) -> None:
 def test_file_entry_hash_validation() -> None:
     with pytest.raises(BadPackage):
         package_digest(manifest(), [FileEntry("a", "bad", 1)])
+
+
+def test_jcs_utf16_key_order_golden() -> None:
+    # U+10000 (UTF-16 D800 DC00) sorts before U+E000 by UTF-16 code units;
+    # UTF-8 would order them the other way.
+    assert canonical_json({"\uE000": 1, "\U00010000": 2}) == (
+        '{"\U00010000":2,"\uE000":1}'.encode("utf-8")
+    )

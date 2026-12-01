@@ -55,9 +55,32 @@ class Api:
     def _check_reinstall(old: dict[str, Any], new_spec: dict[str, Any]) -> tuple[int, str, str] | None:
         """Server-side install policy for a digest change on an Epishu."""
         old_spec = old.get("spec") or {}
+        old_pkg = bool(old_spec.get("packageRef")) and bool(old_spec.get("packageDigest"))
+        new_pkg = bool(new_spec.get("packageRef")) and bool(new_spec.get("packageDigest"))
+        old_rev = old_spec.get("packageRevision", 1)
+        new_rev = new_spec.get("packageRevision", 1)
+        if not isinstance(old_rev, int) or isinstance(old_rev, bool):
+            old_rev = 1
+        if not isinstance(new_rev, int) or isinstance(new_rev, bool):
+            return 422, "Invalid", "packageRevision must be int"
+        if old_pkg != new_pkg:
+            return 422, "SpecTypeChange", (
+                "legacy zi/su and package-backed Epishu are not interchangeable "
+                "via update; delete/recreate"
+            )
+        if not old_pkg and not new_pkg:
+            if new_rev != old_rev:
+                return 422, "RevisionChangeWithoutPackage", (
+                    "packageRevision cannot change without a package change"
+                )
+            return None
         old_digest = old_spec.get("packageDigest")
         new_digest = new_spec.get("packageDigest")
-        if not old_digest or not new_digest or old_digest == new_digest:
+        if old_digest == new_digest:
+            if new_rev != old_rev:
+                return 422, "RevisionChangeWithoutPackage", (
+                    "packageRevision cannot change without a package change"
+                )
             return None
         phase = (old.get("status") or {}).get("phase")
         if phase in ACTIVE_PHASES:
@@ -66,15 +89,9 @@ class Api:
             )
         if phase not in STOPPED_PHASES:
             return 409, "StateUnknown", f"cannot safely reinstall in phase {phase!r}"
-        old_rev = old_spec.get("packageRevision", 1)
-        new_rev = new_spec.get("packageRevision", 0)
-        if not isinstance(new_rev, int) or isinstance(new_rev, bool):
-            return 422, "Invalid", "packageRevision must be int"
-        if not isinstance(old_rev, int) or isinstance(old_rev, bool):
-            old_rev = 1
-        if new_rev <= old_rev:
+        if new_rev != old_rev + 1:
             return 422, "PackageRevisionMustIncrease", (
-                f"packageRevision must be > {old_rev}"
+                f"packageRevision must be exactly {old_rev + 1}"
             )
         return None
 

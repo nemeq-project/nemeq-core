@@ -106,8 +106,8 @@ def validate_spec(kind: str, spec: object) -> dict[str, Any]:
                 value = spec[field]
                 if not isinstance(value, str) or not value:
                     raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
-        if package and not str(spec["packageDigest"]).startswith("sha256:"):
-            raise Reject(422, "Invalid", "spec.packageDigest must be sha256:<hex>")
+        if package and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(spec["packageDigest"])):
+            raise Reject(422, "Invalid", "spec.packageDigest must be sha256:<64 hex>")
         if "packageRevision" in spec:
             value = spec["packageRevision"]
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
