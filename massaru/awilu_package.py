@@ -220,6 +220,8 @@ def scan_package(
                 raise BadPackage("package too large")
             rel = unicodedata.normalize("NFC", path.relative_to(root).as_posix())
             _check_path(rel)
+            if rel in _RESERVED_NAMES:
+                raise BadPackage(f"reserved package name: {rel!r}")
             if rel in exclude:
                 continue
             digest = hashlib.sha256()
@@ -254,6 +256,7 @@ def load_package(
 
 
 _DIGEST_FILE = ".package-digest"
+_RESERVED_NAMES = frozenset({_DIGEST_FILE})
 
 
 def _open_beneath(root: Path, rel: str) -> int:
@@ -279,9 +282,7 @@ def _open_beneath(root: Path, rel: str) -> int:
 
 
 def _materialized_digest(root: Path, manifest: dict) -> str:
-    return package_digest(
-        manifest, scan_package(root, exclude={_DIGEST_FILE})
-    )
+    return package_digest(manifest, scan_package(root))
 
 
 def _remove_materialized(path: Path) -> None:
@@ -318,8 +319,8 @@ def materialize_package(
     digest, validated = load_package(manifest, source, expected_digest=expected_digest)
     files = scan_package(source)
     dest = Path(dest)
+    marker = dest.parent / f".{dest.name}.package-digest"
     if dest.exists():
-        marker = dest / _DIGEST_FILE
         try:
             recorded = marker.read_text(encoding="utf-8").strip()
         except OSError:
@@ -348,12 +349,18 @@ def materialize_package(
         # Verify the *copy*, not only the source, before publishing it.
         if _materialized_digest(tmp, validated) != digest:
             raise Tampered("materialized copy digest mismatch")
-        (tmp / _DIGEST_FILE).write_text(digest + "\n", encoding="utf-8")
         for root, dirs, _files in os.walk(tmp):
             for name in dirs:
                 os.chmod(os.path.join(root, name), 0o500)
+        marker_tmp = dest.parent / f".{dest.name}.marker-{uuid.uuid4().hex}"
+        marker_tmp.write_text(digest + "\n", encoding="utf-8")
         os.replace(tmp, dest)
         published = True
+        try:
+            os.replace(marker_tmp, marker)
+        except Exception:
+            marker_tmp.unlink(missing_ok=True)
+            raise
         if _materialized_digest(dest, validated) != digest:
             raise Tampered("published materialization digest mismatch")
         return digest
@@ -362,6 +369,10 @@ def materialize_package(
             # The rename already happened: never leave an unverified
             # publication for the next caller to trust.
             _remove_materialized(dest)
+            try:
+                marker.unlink()
+            except OSError:
+                pass
         for root, dirs, _files in os.walk(tmp):
             for name in dirs:
                 try:

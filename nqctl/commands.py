@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Tuple
 
 from massaru.awilu_package import (
     PackageError,
     load_package,
+    materialize_package,
     package_digest,
     scan_package,
 )
@@ -113,12 +116,23 @@ def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
         raise ValueError("package manifest must be an object")
     source = Path(package_dir) if package_dir else Path(manifest_path).parent
     root = resolve_staging_root(staging_root)
+    root.mkdir(parents=True, exist_ok=True)
+    loaded_digest, validated = load_package(manifest, source, expected_digest=digest)
 
     def digest_fn(path: Path) -> str:
-        return package_digest(manifest, scan_package(path))
+        return package_digest(validated, scan_package(path))
 
-    loaded_digest, validated = load_package(manifest, source, expected_digest=digest)
-    stage_package(source, root, digest=loaded_digest, digest_fn=digest_fn)
+    holder = Path(tempfile.mkdtemp(prefix=".materialize-", dir=root))
+    materialized = holder / "pkg"
+    try:
+        actual = materialize_package(manifest, source, materialized)
+        if actual != loaded_digest:
+            raise PackageError("materialized digest differs from loaded package")
+        # Staging consumes the verified materialization, not the mutable
+        # source tree; the marker lives outside the tree.
+        stage_package(materialized, root, digest=loaded_digest, digest_fn=digest_fn)
+    finally:
+        shutil.rmtree(holder, ignore_errors=True)
     return {
         "apiVersion": "nemeq.io/v1alpha1",
         "kind": "Epishu",

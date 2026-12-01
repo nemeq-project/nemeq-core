@@ -100,8 +100,8 @@
   {
     "name": "T2-M15_cli_does_not_stage",
     "file": "nqctl/commands.py",
-    "old": "    stage_package(source, root, digest=loaded_digest, digest_fn=digest_fn)",
-    "new": "    pass",
+    "old": "        stage_package(materialized, root, digest=loaded_digest, digest_fn=digest_fn)",
+    "new": "        pass",
     "test": "tests/v1/test_apply_package.py"
   },
   {
@@ -236,5 +236,19 @@
     "old": "        if published:\n            # The rename already happened: never leave an unverified\n            # publication for the next caller to trust.\n            _remove_materialized(dest)",
     "new": "        if False:\n            _remove_materialized(dest)",
     "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M35_reserved_marker_allowed",
+    "file": "massaru/awilu_package.py",
+    "old": "            if rel in _RESERVED_NAMES:",
+    "new": "            if False:",
+    "test": "tests/v1/test_awilu_package.py"
+  },
+  {
+    "name": "T2-M36_cli_skips_materialize",
+    "file": "nqctl/commands.py",
+    "old": "        actual = materialize_package(manifest, source, materialized)",
+    "new": "        actual = loaded_digest",
+    "test": "tests/v1/test_apply_package.py"
   }
 ]

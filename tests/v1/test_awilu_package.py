@@ -138,11 +138,11 @@ def test_materialize_and_t2_stage_share_canon(tmp_path: Path) -> None:
     assert (dest / "prompt.md").stat().st_mode & 0o777 == 0o400
 
     staging = tmp_path / "staging"
+    assert not (dest / ".package-digest").exists()
+    assert (tmp_path / f".{dest.name}.package-digest").is_file()
     package = stage_package(
         dest, staging, digest=digest,
-        digest_fn=lambda p: package_digest(
-            manifest(), scan_package(p, exclude={".package-digest"})
-        ),
+        digest_fn=lambda p: package_digest(manifest(), scan_package(p)),
     )
     assert package.digest == digest
     assert (package.root / "prompt.md").read_bytes() == b"persona"
@@ -190,3 +190,10 @@ def test_materialize_removes_dest_on_post_publish_failure(
     with pytest.raises(Tampered):
         pkg.materialize_package(manifest(), root, dest)
     assert not dest.exists()
+
+
+def test_marker_name_reserved_in_source(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    (root / ".package-digest").write_text("sha256:" + "0" * 64)
+    with pytest.raises(BadPackage):
+        load_package(manifest(), root)
