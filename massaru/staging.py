@@ -631,6 +631,25 @@ def run_cli_staging(
         return exc.status, {"title": exc.code, "detail": exc.message}
 
 
+def materialization_payload(
+    package: StagedPackage,
+    *,
+    epishu: str,
+    package_revision: int,
+) -> dict:
+    """MCP ``package.materialize`` payload; no source path leaks."""
+    if not isinstance(epishu, str) or not epishu:
+        raise StagingError("epishu must be a non-empty string")
+    if not isinstance(package_revision, int) or isinstance(package_revision, bool) or package_revision < 1:
+        raise StagingError("package_revision must be a positive integer")
+    return {
+        "epishu": epishu,
+        "digest": package.digest,
+        "packageRevision": package_revision,
+        "path": str(package.root),
+    }
+
+
 def package_revision_of(package: StagedPackage) -> int:
     """Small helper for callers that need a stable revision accessor."""
     return package.revision
@@ -653,6 +672,7 @@ __all__ = [
     "gc_staged",
     "list_staged",
     "load_staged",
+    "materialization_payload",
     "normalize_digest",
     "package_path",
     "package_revision_of",

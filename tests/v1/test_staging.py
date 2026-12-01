@@ -21,6 +21,7 @@ from massaru.staging import (
     gc_staged,
     list_staged,
     load_staged,
+    materialization_payload,
     normalize_digest,
     package_path,
     plan_install,
@@ -353,3 +354,19 @@ def test_nqctl_staging_stats(staging_root: Path, tmp_path: Path) -> None:
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
 
     assert main(["staging", "stats", "--root", str(staging_root)]) == 0
+
+
+def test_materialization_payload_has_no_source(staging_root: Path, tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    package = stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    payload = materialization_payload(
+        package, epishu="golem", package_revision=1
+    )
+    assert payload == {
+        "epishu": "golem",
+        "digest": digest,
+        "packageRevision": 1,
+        "path": str(package.root),
+    }
+    assert str(source) not in payload["path"]
