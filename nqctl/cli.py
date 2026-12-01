@@ -149,39 +149,67 @@ def _remote(args: argparse.Namespace) -> int:
     return 0 if code < 400 else 1
 
 
+def _all_epishus(client: Client) -> list[dict]:
+    """Read every page; only an empty next-token proves completeness."""
+    items: list[dict] = []
+    token: str | None = None
+    seen: set[str] = set()
+    while True:
+        page = client.list("epishus", limit=1000, continue_token=token)
+        items.extend(page.get("items") or [])
+        metadata = page.get("metadata")
+        if not isinstance(metadata, dict) or "continue" not in metadata:
+            raise RuntimeError("Epishu list has no pagination metadata")
+        token = metadata.get("continue") or None
+        if not token:
+            return items
+        if token in seen:
+            raise RuntimeError("Epishu pagination loop")
+        seen.add(token)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
     if getattr(args, "local_staging", False):
-        references = None
-        references_complete = False
-        used = None
-        used_complete = False
         if args.action in ("remove", "gc") and not args.force:
             config = load_config()
             client = Client(
                 resolve_url(args.api_url, config), resolve_actor(args.actor, config)
             )
             try:
-                items = client.list("epishus").get("items", [])
-                references = staging_mod.install_references_from_epishus(items)
-                used = staging_mod.used_digests(references)
-                references_complete = used_complete = True
-            except (ApiError, staging_mod.StagingError) as exc:
+                # Hold the staging lock across API snapshot + deletion; an
+                # install committing a new reference must take the same lock.
+                with staging_mod.staging_lock(args.root):
+                    items = _all_epishus(client)
+                    references = staging_mod.install_references_from_epishus(items)
+                    used = staging_mod.used_digests(references)
+                    code, payload = staging_mod.run_cli_staging(
+                        args.action,
+                        args.root,
+                        digest=args.digest,
+                        keep=args.keep,
+                        used=used,
+                        complete=True,
+                        references=references,
+                        references_complete=True,
+                        dry_run=args.dry_run,
+                        force=False,
+                        lock=False,
+                    )
+            except (ApiError, staging_mod.StagingError, RuntimeError) as exc:
                 print(json.dumps(
                     {"title": "StateUnknown", "detail": str(exc)},
                     ensure_ascii=False, sort_keys=True,
                 ))
                 return 409
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return code
         code, payload = staging_mod.run_cli_staging(
             args.action,
             args.root,
             digest=args.digest,
             keep=args.keep,
-            used=used,
-            complete=used_complete,
-            references=references,
-            references_complete=references_complete,
             dry_run=args.dry_run,
             force=args.force,
         )

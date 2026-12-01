@@ -31,6 +31,7 @@ verify→use window.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -39,9 +40,10 @@ import shutil
 import stat
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 DIGEST_PREFIX = "sha256:"
 _HEX_LEN = 64
@@ -190,6 +192,29 @@ def _fsync_dir(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def staging_lock(staging_root: Path) -> Iterator[None]:
+    """Serialize staging mutation with install/GC/remove.
+
+    apply/install must hold this lock across both the staging write **and**
+    the Epishu state commit; remove/GC hold it across the API snapshot and the
+    filesystem deletion.  Otherwise a new reference can appear between the
+    snapshot check and ``_rmtree``.
+    """
+    root = Path(staging_root)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".staging.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _utc_now() -> str:
@@ -364,6 +389,7 @@ def stage_package(
     digest: str,
     digest_fn: Callable[[Path], str],
     now: str | None = None,
+    lock: bool = True,
 ) -> StagedPackage:
     """Copy ``source`` into content-addressed storage and verify the copy.
 
@@ -374,6 +400,16 @@ def stage_package(
     is content-addressed and does **not** own ``package_revision`` (that is
     install state, see ``plan_install``).
     """
+    if lock:
+        with staging_lock(staging_root):
+            return stage_package(
+                source,
+                staging_root,
+                digest=digest,
+                digest_fn=digest_fn,
+                now=now,
+                lock=False,
+            )
     expected = normalize_digest(digest)
     staging_root = Path(staging_root)
     target = package_path(staging_root, expected)
@@ -461,6 +497,7 @@ def remove_staged(
     references: Iterable[ExistingInstall] | None = None,
     references_complete: bool = False,
     force: bool = False,
+    lock: bool = True,
 ) -> bool:
     """Remove a staged package only after checking *all* install references.
 
@@ -469,6 +506,16 @@ def remove_staged(
     not enough.  Unknown/incomplete references are fail-closed; ``force`` is
     the explicit operator override and must be audited.
     """
+    if lock:
+        with staging_lock(staging_root):
+            return remove_staged(
+                staging_root,
+                digest,
+                references=references,
+                references_complete=references_complete,
+                force=force,
+                lock=False,
+            )
     expected = normalize_digest(digest)
     if not force:
         if references is None or not references_complete:
@@ -551,12 +598,25 @@ def apply_install(
     digest: str,
     digest_fn: Callable[[Path], str],
     existing: ExistingInstall | None = None,
+    commit: Callable[[InstallResult], None] | None = None,
+    lock: bool = True,
 ) -> InstallResult:
     """Stage (if needed) and return the install decision.
 
     A no-op whose staging copy is missing is re-staged from ``source``; this is
     recovery from a lost staging area, not a silent digest change.
     """
+    if lock:
+        with staging_lock(staging_root):
+            return apply_install(
+                source,
+                staging_root,
+                digest=digest,
+                digest_fn=digest_fn,
+                existing=existing,
+                commit=commit,
+                lock=False,
+            )
     plan = plan_install(existing, digest=digest)
     if not plan.allowed:
         raise PackageInUse(plan.reason or "install rejected")
@@ -569,6 +629,7 @@ def apply_install(
                 staging_root,
                 digest=digest,
                 digest_fn=digest_fn,
+                lock=False,
             )
     else:
         package = stage_package(
@@ -576,8 +637,14 @@ def apply_install(
             staging_root,
             digest=digest,
             digest_fn=digest_fn,
+            lock=False,
         )
-    return InstallResult(package=package, plan=plan)
+    result = InstallResult(package=package, plan=plan)
+    if commit is not None:
+        # Must be called while the staging lock is held: the state write is
+        # what makes the new reference visible to remove/GC.
+        commit(result)
+    return result
 
 
 def staging_stats(staging_root: Path) -> dict[str, int]:
@@ -606,6 +673,7 @@ def gc_staged(
     used: Iterable[str] | None = None,
     complete: bool = False,
     dry_run: bool = False,
+    lock: bool = True,
 ) -> list[str]:
     """Remove staged packages whose digest is not in ``keep``.
 
@@ -616,6 +684,16 @@ def gc_staged(
     Invalid digests and staging records whose ``meta.json`` does not match the
     directory name are ignored/left untouched.
     """
+    if lock:
+        with staging_lock(staging_root):
+            return gc_staged(
+                staging_root,
+                keep,
+                used=used,
+                complete=complete,
+                dry_run=dry_run,
+                lock=False,
+            )
     protected: set[str] = set()
     for value in keep:
         try:
@@ -659,6 +737,7 @@ def run_cli_staging(
     references: Iterable[ExistingInstall] | None = None,
     references_complete: bool = False,
     force: bool = False,
+    lock: bool = True,
 ) -> tuple[int, dict]:
     """Small JSON-friendly adapter for ``nqctl staging``.
 
@@ -667,7 +746,8 @@ def run_cli_staging(
     ``load_staged`` before use).  GC without a non-empty ``keep`` is
     fail-closed.  ``remove`` requires the real Epishu phase; without it the
     operation is fail-closed.  ``force`` is an explicit, audit-worthy
-    operator override and is never presented as a state check.
+    operator override and is never presented as a state check.  The caller
+    that already holds ``staging_lock`` must pass ``lock=False``.
     """
     staging_root = Path(root)
     try:
@@ -691,6 +771,7 @@ def run_cli_staging(
                 used=used,
                 complete=complete,
                 dry_run=dry_run,
+                lock=lock,
             )
             return 0, {"removed": removed, "dryRun": bool(dry_run)}
         if action == "remove":
@@ -702,6 +783,7 @@ def run_cli_staging(
                 references=references,
                 references_complete=references_complete,
                 force=force,
+                lock=lock,
             )
             return 0, {
                 "removed": removed,

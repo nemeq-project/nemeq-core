@@ -32,6 +32,7 @@ from massaru.staging import (
     remove_staged,
     run_cli_staging,
     stage_package,
+    staging_lock,
     staging_stats,
     used_digests,
 )
@@ -595,3 +596,26 @@ def test_install_references_missing_digest_fail_closed() -> None:
             {"metadata": {"name": "golem"}, "spec": {},
              "status": {"phase": "Done"}},
         ])
+
+
+def test_staging_lock_serializes_staging(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    import threading
+
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    done = threading.Event()
+
+    def worker() -> None:
+        stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+        done.set()
+
+    from massaru.staging import staging_lock
+
+    with staging_lock(staging_root):
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert not done.wait(0.2)
+    assert done.wait(2.0)
+    thread.join(timeout=2.0)
