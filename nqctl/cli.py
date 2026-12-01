@@ -114,6 +114,8 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     stg.add_argument("--dry-run", action="store_true", help="with gc")
     stg.add_argument("--force", action="store_true",
                      help="with remove: explicit operator override (audited)")
+    stg.add_argument("--reason", default="",
+                     help="with remove --force: audit reason")
     stg.set_defaults(local_staging=True, action_name="staging")
 
     watch = sub.add_parser("watch", help="watch objects")
@@ -206,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
                         references_complete=True,
                         dry_run=args.dry_run,
                         force=False,
+                        actor=args.actor or "",
+                        reason=args.reason,
                         lock=False,
                     )
             except (ApiError, staging_mod.StagingError, RuntimeError) as exc:
@@ -223,6 +227,8 @@ def main(argv: list[str] | None = None) -> int:
             keep=args.keep,
             dry_run=args.dry_run,
             force=args.force,
+            actor=args.actor or "",
+            reason=args.reason,
         )
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return code

@@ -83,6 +83,13 @@ class StagingRootMismatch(StagingError):
     status = 409
 
 
+class AuditRequired(StagingError):
+    """Forced removal requires a durable audit record."""
+
+    code = "AuditRequired"
+    status = 409
+
+
 class PackageNotFound(StagingError):
     code = "PackageNotFound"
     status = 404
@@ -269,6 +276,37 @@ def staging_lock(staging_root: Path) -> Iterator[None]:
 
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _audit_remove(
+    staging_root: Path,
+    *,
+    actor: str,
+    digest: str,
+    reason: str,
+) -> None:
+    """Durable append-only audit before a forced/unsafe staging removal."""
+    if not isinstance(actor, str) or not actor.strip():
+        raise AuditRequired("forced remove requires a non-empty actor")
+    if not isinstance(reason, str) or not reason.strip():
+        raise AuditRequired("forced remove requires a non-empty reason")
+    record = {
+        "ts": _utc_now(),
+        "action": "staging.remove",
+        "actor": actor,
+        "digest": normalize_digest(digest),
+        "reason": reason,
+        "forced": True,
+    }
+    root = Path(staging_root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "audit.jsonl"
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True).encode() + b"\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _safe_digest_call(digest_fn: Callable[[Path], str], root: Path) -> str:
@@ -547,6 +585,8 @@ def remove_staged(
     references: Iterable[ExistingInstall] | None = None,
     references_complete: bool = False,
     force: bool = False,
+    actor: str = "",
+    reason: str = "",
     lock: bool = True,
 ) -> bool:
     """Remove a staged package only after checking *all* install references.
@@ -564,6 +604,8 @@ def remove_staged(
                 references=references,
                 references_complete=references_complete,
                 force=force,
+                actor=actor,
+                reason=reason,
                 lock=False,
             )
     expected = normalize_digest(digest)
@@ -577,10 +619,26 @@ def remove_staged(
                 ref_digest = normalize_digest(reference.digest)
             except InvalidDigest as exc:
                 raise StateUnknown("invalid digest in install reference") from exc
-            if ref_digest == expected and reference.phase in ACTIVE_PHASES:
+            if ref_digest != expected:
+                continue
+            phase = reference.phase
+            if not isinstance(phase, str):
+                raise StateUnknown(
+                    f"invalid phase for {reference.epishu!r}"
+                )
+            if phase in ACTIVE_PHASES:
                 raise PackageInUse(
                     f"staging is referenced by active {reference.epishu!r}"
                 )
+            if phase not in STOPPED_PHASES:
+                raise StateUnknown(
+                    f"cannot safely remove staging referenced by "
+                    f"{reference.epishu!r} in phase {phase!r}"
+                )
+    if force:
+        _audit_remove(
+            staging_root, actor=actor, digest=expected, reason=reason
+        )
     target = package_path(staging_root, expected)
     if not target.exists():
         return False
@@ -787,6 +845,8 @@ def run_cli_staging(
     references: Iterable[ExistingInstall] | None = None,
     references_complete: bool = False,
     force: bool = False,
+    actor: str = "",
+    reason: str = "",
     lock: bool = True,
 ) -> tuple[int, dict]:
     """Small JSON-friendly adapter for ``nqctl staging``.
@@ -833,6 +893,8 @@ def run_cli_staging(
                 references=references,
                 references_complete=references_complete,
                 force=force,
+                actor=actor,
+                reason=reason,
                 lock=lock,
             )
             return 0, {
@@ -916,6 +978,7 @@ def materialization_payload(
 
 __all__ = [
     "ACTIVE_PHASES",
+    "AuditRequired",
     "STOPPED_PHASES",
     "ExistingInstall",
     "InstallPlan",

@@ -18,6 +18,7 @@ from massaru.staging import (
     PackageNotFound,
     PackageTampered,
     StateUnknown,
+    AuditRequired,
     StagingError,
     UnsafePackage,
     apply_install,
@@ -476,14 +477,30 @@ def test_tamper_between_verify_and_publish_is_removed(
     assert not package_path(staging_root, digest).exists()
 
 
-def test_remove_force_is_explicit_override(
+def test_remove_force_requires_and_writes_audit(
     staging_root: Path, tmp_path: Path
 ) -> None:
     source = make_source(tmp_path)
     digest = tree_digest(source)
     stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
-    assert remove_staged(staging_root, digest, force=True) is True
+
+    with pytest.raises(AuditRequired):
+        remove_staged(staging_root, digest, force=True)
+    assert package_path(staging_root, digest).is_dir()
+
+    assert remove_staged(
+        staging_root, digest, force=True,
+        actor="versta", reason="operator cleanup",
+    ) is True
     assert not package_path(staging_root, digest).exists()
+    record = json.loads(
+        (staging_root / "audit.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert record["action"] == "staging.remove"
+    assert record["actor"] == "versta"
+    assert record["digest"] == digest
+    assert record["reason"] == "operator cleanup"
+    assert record["forced"] is True
 
 
 def test_cli_remove_unknown_phase_is_fail_closed(
@@ -527,6 +544,20 @@ def test_remove_rejects_other_active_epishu_with_same_digest(
         ExistingInstall("golem-2", digest, 1, "Active"),
     )
     with pytest.raises(PackageInUse):
+        remove_staged(
+            staging_root, digest, references=refs, references_complete=True
+        )
+    assert package_path(staging_root, digest).is_dir()
+
+
+def test_remove_rejects_unknown_reference_phase(
+    staging_root: Path, tmp_path: Path
+) -> None:
+    source = make_source(tmp_path)
+    digest = tree_digest(source)
+    stage_package(source, staging_root, digest=digest, digest_fn=tree_digest)
+    refs = (ExistingInstall("golem", digest, 1, "WeirdPhase"),)
+    with pytest.raises(StateUnknown):
         remove_staged(
             staging_root, digest, references=refs, references_complete=True
         )
