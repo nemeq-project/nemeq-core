@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from massaru.awilu_package import package_digest, scan_package
@@ -68,3 +69,59 @@ def test_cli_apply_package_stages_and_sets_package_fields(
     assert client.body["spec"]["packageRef"] == "golem"
     assert client.body["spec"]["packageDigest"] == digest
     assert (staging / "packages" / digest.split(":", 1)[1]).is_dir()
+
+
+class ConflictClient:
+    def __init__(self, phase: str):
+        self.phase = phase
+        self.body = None
+        self.replaced = None
+
+    def create(self, plural, body):
+        from nqctl.client import ApiError
+        raise ApiError(409, {"title": "Conflict", "detail": "exists"})
+
+    def get(self, plural, name):
+        return {
+            "metadata": {"name": name, "resourceVersion": "7"},
+            "spec": {"packageRef": "golem",
+                     "packageDigest": "sha256:" + "b" * 64,
+                     "packageRevision": 1},
+            "status": {"phase": self.phase},
+        }
+
+    def replace(self, plural, name, body):
+        if self.phase in ("Active", "Paused", "Fencing", "Unknown"):
+            raise AssertionError("active Epishu must not be replaced")
+        self.replaced = body
+        return {"metadata": {"name": name}, "spec": body["spec"]}
+
+
+def test_cli_apply_new_digest_on_active_is_rejected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manifest, root, digest = package(tmp_path)
+    monkeypatch.setenv("NEMEQ_STAGING_ROOT", str(tmp_path / "staging"))
+    client = ConflictClient("Active")
+    code, out = cmd_apply(
+        client, manifest.read_text(encoding="utf-8"),
+        manifest_path=manifest, digest=digest, package_dir=str(root),
+    )
+    assert code == 409
+    assert json.loads(out)["title"] == "ReinstallRequiresStop"
+    assert client.replaced is None
+
+
+def test_cli_apply_new_digest_on_stopped_bumps_revision(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manifest, root, digest = package(tmp_path)
+    monkeypatch.setenv("NEMEQ_STAGING_ROOT", str(tmp_path / "staging"))
+    client = ConflictClient("Done")
+    code, _ = cmd_apply(
+        client, manifest.read_text(encoding="utf-8"),
+        manifest_path=manifest, digest=digest, package_dir=str(root),
+    )
+    assert code == 200
+    assert client.replaced["spec"]["packageRevision"] == 2
+    assert client.replaced["spec"]["packageDigest"] == digest

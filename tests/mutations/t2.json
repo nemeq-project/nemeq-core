@@ -86,7 +86,7 @@
   {
     "name": "T2-M13_epishu_pair_not_required",
     "file": "apiserver/resources.py",
-    "old": "        if not legacy and not package:",
+    "old": "        if legacy == package:",
     "new": "        if False:",
     "test": "tests/v1/test_package_ref_api.py"
   },
@@ -109,6 +109,34 @@
     "file": "nqctl/commands.py",
     "old": "            \"packageRef\": validated[\"id\"],",
     "new": "            \"packageRef\": \"\",",
+    "test": "tests/v1/test_apply_package.py"
+  },
+  {
+    "name": "T2-M17_both_pairs_allowed",
+    "file": "apiserver/resources.py",
+    "old": "        if legacy == package:",
+    "new": "        if not legacy and not package:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M18_api_active_reinstall_allowed",
+    "file": "apiserver/handlers.py",
+    "old": "        if phase in ACTIVE_PHASES:",
+    "new": "        if False:",
+    "test": "tests/v1/test_package_ref_api.py"
+  },
+  {
+    "name": "T2-M19_cli_active_reinstall_allowed",
+    "file": "nqctl/commands.py",
+    "old": "                    if phase in ACTIVE_PHASES:",
+    "new": "                    if False:",
+    "test": "tests/v1/test_apply_package.py"
+  },
+  {
+    "name": "T2-M20_cli_revision_not_bumped",
+    "file": "nqctl/commands.py",
+    "old": "                    body[\"spec\"][\"packageRevision\"] = old_rev + 1",
+    "new": "                    body[\"spec\"][\"packageRevision\"] = old_rev",
     "test": "tests/v1/test_apply_package.py"
   }
 ]

@@ -110,6 +110,7 @@ class EpishuSpec:
     read_only: bool = True
     package_ref: str = ""
     package_digest: str = ""
+    package_revision: int = 1
 
 
 @dataclass

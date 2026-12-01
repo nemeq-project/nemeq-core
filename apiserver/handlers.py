@@ -19,7 +19,7 @@ from .authz import (
 )
 from .pagination import page_list
 from .watchpage import page_events
-from massaru.staging import staged_package_present, staging_lock
+from massaru.staging import ACTIVE_PHASES, STOPPED_PHASES, staged_package_present, staging_lock
 
 
 def _resource_version(body: dict) -> str | None:
@@ -50,6 +50,33 @@ class Api:
         if self.staging_root is None:
             return nullcontext()
         return staging_lock(self.staging_root)
+
+    @staticmethod
+    def _check_reinstall(old: dict[str, Any], new_spec: dict[str, Any]) -> tuple[int, str, str] | None:
+        """Server-side install policy for a digest change on an Epishu."""
+        old_spec = old.get("spec") or {}
+        old_digest = old_spec.get("packageDigest")
+        new_digest = new_spec.get("packageDigest")
+        if not old_digest or not new_digest or old_digest == new_digest:
+            return None
+        phase = (old.get("status") or {}).get("phase")
+        if phase in ACTIVE_PHASES:
+            return 409, "ReinstallRequiresStop", (
+                f"cannot change package on {phase} Epishu"
+            )
+        if phase not in STOPPED_PHASES:
+            return 409, "StateUnknown", f"cannot safely reinstall in phase {phase!r}"
+        old_rev = old_spec.get("packageRevision", 1)
+        new_rev = new_spec.get("packageRevision", 0)
+        if not isinstance(new_rev, int) or isinstance(new_rev, bool):
+            return 422, "Invalid", "packageRevision must be int"
+        if not isinstance(old_rev, int) or isinstance(old_rev, bool):
+            old_rev = 1
+        if new_rev <= old_rev:
+            return 422, "PackageRevisionMustIncrease", (
+                f"packageRevision must be > {old_rev}"
+            )
+        return None
 
     def _require_staged(self, spec: dict[str, Any]) -> None:
         """Inside the staging lock: the referenced digest must still exist.
@@ -160,6 +187,11 @@ class Api:
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":
+                current = self.store.get(key_for(plural, name)) or old
+                policy = self._check_reinstall(current, decision.spec)
+                if policy is not None:
+                    status, reason, detail = policy
+                    raise Problem(status, reason, detail)
                 self._require_staged(decision.spec)
             stored = self.store.put(key_for(plural, name),
                                     {"name": name, "spec": decision.spec,

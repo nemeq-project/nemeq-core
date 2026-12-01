@@ -10,7 +10,13 @@ from massaru.awilu_package import (
     package_digest,
     scan_package,
 )
-from massaru.staging import StagingError, resolve_staging_root, stage_package
+from massaru.staging import (
+    ACTIVE_PHASES,
+    STOPPED_PHASES,
+    StagingError,
+    resolve_staging_root,
+    stage_package,
+)
 
 from .client import Client, ApiError
 from .manifest import ManifestError, load_manifest
@@ -169,6 +175,32 @@ def cmd_apply(
             try:
                 name = (body.get("metadata") or {}).get("name", "")
                 existing = client.get(plural, name)
+                if "packageDigest" in (body.get("spec") or {}):
+                    old_spec = existing.get("spec") or {}
+                    old_digest = old_spec.get("packageDigest")
+                    new_digest = body["spec"]["packageDigest"]
+                    if old_digest == new_digest:
+                        return 200, json.dumps(existing, sort_keys=True)
+                    if not old_digest:
+                        raise ApiError(409, {
+                            "title": "Conflict",
+                            "detail": "existing Epishu has no packageDigest",
+                        })
+                    phase = (existing.get("status") or {}).get("phase")
+                    if phase in ACTIVE_PHASES:
+                        raise ApiError(409, {
+                            "title": "ReinstallRequiresStop",
+                            "detail": f"cannot replace package on {phase} Epishu",
+                        })
+                    if phase not in STOPPED_PHASES:
+                        raise ApiError(409, {
+                            "title": "StateUnknown",
+                            "detail": f"cannot safely replace package in {phase!r}",
+                        })
+                    old_rev = old_spec.get("packageRevision", 1)
+                    if not isinstance(old_rev, int) or isinstance(old_rev, bool):
+                        old_rev = 1
+                    body["spec"]["packageRevision"] = old_rev + 1
                 rv = existing.get("metadata", {}).get("resourceVersion", "")
                 body["metadata"]["resourceVersion"] = rv
                 result = client.replace(plural, name, body)
