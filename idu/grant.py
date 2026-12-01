@@ -32,6 +32,7 @@ class GrantClaims:
     runtime_generation: int
     service_id: str
     fencing_token: int
+    provider: str
 
 
 def _b64d(value: str) -> bytes:
@@ -45,6 +46,7 @@ def verify_grant(
     *,
     agent: str,
     model: str,
+    provider: str,
     epoch: int,
     runtime_generation: int,
     service_id: str,
@@ -72,11 +74,14 @@ def verify_grant(
         runtime_generation=int(payload.get("runtime_generation", -1)),
         service_id=str(payload.get("service_id", "")),
         fencing_token=int(payload.get("fencing_token", -1)),
+        provider=str(payload.get("provider", "")),
     )
     timestamp = time.time() if now is None else now
     if claims.exp < timestamp:
         raise QatumDenied(agent, capability)
     if claims.scope != capability or claims.subject != agent or claims.model != model:
+        raise QatumDenied(agent, capability)
+    if claims.provider and claims.provider != provider:
         raise QatumDenied(agent, capability)
     if claims.epoch != epoch or claims.runtime_generation != runtime_generation:
         raise StaleEpoch(epoch)

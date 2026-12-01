@@ -164,3 +164,29 @@ def test_empty_token_rejected(cfg):
             serve(gw, host="0.0.0.0", port=0, dry_run=True)
     finally:
         os.environ.pop("NEMEQ_IDU_TOKENS", None)
+
+
+def test_get_requires_token_on_non_loopback(cfg):
+    import os, threading, urllib.error
+    from conftest import FakeTransport
+    from idu.audit import AuditLog
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+    from idu.metrics import Metrics
+    from idu.server import serve
+
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=FakeTransport(), audit=AuditLog(cfg.audit_path), metrics=Metrics())
+    os.environ["NEMEQ_IDU_TOKENS"] = "t1:vera"
+    server = serve(gw, host="0.0.0.0", port=0, dry_run=True)
+    try:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=5)
+            assert False, "expected 401"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+    finally:
+        server.shutdown(); server.server_close()
+        os.environ.pop("NEMEQ_IDU_TOKENS", None)

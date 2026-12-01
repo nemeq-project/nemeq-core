@@ -15,10 +15,14 @@ PREFIX = "nq_idu_"
 BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 
 
+def _escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
 def _labels(pairs: dict[str, str]) -> str:
     if not pairs:
         return ""
-    body = ",".join(f'{k}="{v}"' for k, v in sorted(pairs.items()))
+    body = ",".join(f'{k}="{_escape(str(v))}"' for k, v in sorted(pairs.items()))
     return "{" + body + "}"
 
 

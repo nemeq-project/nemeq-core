@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from .authz import CapdFileAuthorizer
+from .cache import FileCache
+from .grant import load_public_key
 from .config import GatewayConfig, load_config
 from .gateway import Gateway
 from .quota import Quota, QuotaStore
@@ -19,7 +22,24 @@ def build(config: GatewayConfig, capd_path: str | None = None) -> Gateway:
         raise SystemExit("capd state path is required (--capd or gateway.capd_state_path)")
     authorizer = CapdFileAuthorizer(capd_path or config.capd_state_path)
     quota = QuotaStore(config.ledger_path) if config.ledger_path else None
-    return Gateway(config, authorizer=authorizer, transport=UrllibTransport(), quota=quota)
+    cache_path = os.environ.get("NEMEQ_IDU_CACHE_PATH")
+    cache = FileCache(cache_path) if cache_path else None
+    pubkey_path = os.environ.get("NEMEQ_IDU_PUBKEY")
+    require_grant = os.environ.get("NEMEQ_IDU_REQUIRE_GRANT") == "1"
+    if require_grant and not pubkey_path:
+        raise SystemExit("NEMEQ_IDU_REQUIRE_GRANT=1 requires NEMEQ_IDU_PUBKEY")
+    public_key = load_public_key(pubkey_path) if pubkey_path else None
+    return Gateway(
+        config,
+        authorizer=authorizer,
+        transport=UrllibTransport(),
+        quota=quota,
+        cache=cache,
+        grant_public_key=public_key,
+        require_grant=require_grant,
+        service_id=os.environ.get("NEMEQ_IDU_SERVICE_ID", ""),
+        fencing_token=int(os.environ.get("NEMEQ_IDU_FENCING_TOKEN", "0")),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_config(args.config)
     if args.check:
+        build(config, args.capd)
         print(
             json.dumps(
                 {

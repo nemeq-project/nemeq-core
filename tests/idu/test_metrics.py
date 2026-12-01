@@ -40,3 +40,11 @@ def test_no_forbidden_labels():
     text = m.render()
     assert "session_id" not in text
     assert "request_id" not in text
+
+
+def test_label_values_escaped():
+    from idu.metrics import Metrics
+    m = Metrics()
+    m.inc("nq_idu_llm_requests_total", {"model": 'a"b\nc'})
+    text = m.render()
+    assert 'a\\"b\\nc' in text

@@ -189,6 +189,7 @@ class Gateway:
                 self.grant_public_key,
                 agent=request.agent,
                 model=request.model,
+                provider=request.provider,
                 epoch=request.epoch,
                 runtime_generation=request.runtime_generation,
                 service_id=self.service_id,
@@ -229,6 +230,8 @@ class Gateway:
             if cached is not None:
                 cached_fp, cached_payload = cached
                 if cached_fp == fingerprint:
+                    if cached_payload.get("pending"):
+                        return self._error_result(request, TimeoutUnknown(0), "timeout_unknown")
                     from dataclasses import replace
                     hit = replace(self._result_from_dict(cached_payload), request_id=request.request_id)
                     self.metrics.inc(
@@ -247,6 +250,7 @@ class Gateway:
                     })
                     return hit
                 return self._conflict(request)
+            self.cache.put_pending(key, fingerprint)
             with self._agent_lock(request.agent):
                 result = self._call_unlocked(request)
             self.cache.put(key, fingerprint, self._result_to_dict(result))
@@ -413,14 +417,14 @@ class Gateway:
                 timeout_s=timeout_s,
             )
         except TimeoutError:
-            self._ledger(request, Usage(), "timeout_unknown")
+            self._ledger(request, Usage(prompt_tokens=estimate), "timeout_unknown")
             return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
         except LLMError as exc:
             self._ledger(request, Usage(), "error")
             return finish(exc, status="error")
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                self._ledger(request, Usage(), "timeout_unknown")
+                self._ledger(request, Usage(prompt_tokens=estimate), "timeout_unknown")
                 return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
             self._ledger(request, Usage(), "error")
             return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")

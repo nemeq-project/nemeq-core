@@ -30,6 +30,9 @@ class MemoryCache:
         with self._lock:
             return self._data.get(key)
 
+    def put_pending(self, key: tuple[str, str], fingerprint: str) -> None:
+        self.put(key, fingerprint, {"pending": True})
+
     def put(self, key: tuple[str, str], fingerprint: str, payload: dict) -> None:
         with self._lock:
             self._data[key] = (fingerprint, payload)
@@ -75,6 +78,9 @@ class FileCache:
                 return None
             return fingerprint, payload
 
+    def put_pending(self, key: tuple[str, str], fingerprint: str) -> None:
+        self.put(key, fingerprint, {"pending": True})
+
     def put(self, key: tuple[str, str], fingerprint: str, payload: dict) -> None:
         with self._lock:
             self._data[key] = (self.clock(), fingerprint, payload)
@@ -86,7 +92,8 @@ class FileCache:
     def _rewrite(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")
-        with temp.open("w", encoding="utf-8") as handle:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             for (agent, key), (ts, fingerprint, payload) in self._data.items():
                 handle.write(
                     json.dumps(

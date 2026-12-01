@@ -314,3 +314,57 @@ def test_file_cache_survives_restart(cfg, tmp_path):
     gw2 = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, cache=FileCache(cache_path), clock=lambda: 1_800_000_000.0)
     gw2.call(make_request(idempotency_key="r1"))
     assert len(transport.calls) == 1
+
+
+def test_build_enables_grant_and_file_cache(cfg, tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    import base64
+    from idu.__main__ import build
+    from idu.config import load_config
+
+    private = Ed25519PrivateKey.generate()
+    pub_path = tmp_path / "pub.b64"
+    pub_path.write_text(base64.urlsafe_b64encode(private.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode())
+    monkeypatch.setenv("NEMEQ_IDU_REQUIRE_GRANT", "1")
+    monkeypatch.setenv("NEMEQ_IDU_PUBKEY", str(pub_path))
+    monkeypatch.setenv("NEMEQ_IDU_CACHE_PATH", str(tmp_path / "cache.jsonl"))
+    monkeypatch.setenv("NEMEQ_IDU_SERVICE_ID", "idu")
+    monkeypatch.setenv("NEMEQ_IDU_FENCING_TOKEN", "1")
+    gw = build(cfg, "/tmp/capd.json")
+    assert gw.require_grant is True
+    assert gw.grant_public_key is not None
+    assert gw.cache.__class__.__name__ == "FileCache"
+
+
+def test_pending_result_does_not_call_provider(cfg, tmp_path):
+    from conftest import FakeTransport
+    from idu.authz import StaticAuthorizer
+    from idu.cache import FileCache
+    from idu.gateway import Gateway
+
+    transport = FakeTransport()
+    cache = FileCache(tmp_path / "c.jsonl")
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, cache=cache, clock=lambda: 1_800_000_000.0)
+    fp = gw._fingerprint(make_request(idempotency_key="p1"))
+    cache.put_pending(("vera", "p1"), fp)
+    result = gw.call(make_request(idempotency_key="p1"))
+    assert result.error.code == "TimeoutUnknown"
+    assert transport.calls == []
+
+
+def test_timeout_reserves_quota(gateway, cfg):
+    import urllib.error
+    from conftest import FakeTransport, read_jsonl
+    from idu.authz import StaticAuthorizer
+    from idu.gateway import Gateway
+    from idu.quota import QuotaStore
+
+    transport = FakeTransport(exc=urllib.error.URLError(TimeoutError("t")))
+    ledger = cfg.ledger_path
+    quota = QuotaStore(ledger, clock=lambda: 1_800_000_000.0)
+    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, quota=quota, clock=lambda: 1_800_000_000.0)
+    gw.call(make_request())
+    entries = read_jsonl(ledger)
+    assert entries[-1]["total_tokens"] > 0

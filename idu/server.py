@@ -34,6 +34,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.token_agents is not None:
+            token = self.headers.get("X-Nemeq-Token") or ""
+            if token not in self.token_agents:
+                return self._json(401, {"code": "Unauthorized", "message": "valid token required"})
         if self.path == "/healthz":
             providers = sorted(self.gateway.config.providers) if self.gateway else []
             return self._json(200, {"status": "ok", "providers": providers})
