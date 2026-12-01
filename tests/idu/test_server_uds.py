@@ -89,3 +89,18 @@ def test_serve_uds_applies_group_when_permitted(tmp_path):
         server.server_close()
         os.unlink(path)
     Handler.gateway = None
+
+
+def test_prepare_uds_refuses_live_socket(tmp_path):
+    """Живой сокет не удаляется: иначе отцепим работающий сервер от пути."""
+    path = str(tmp_path / "live.sock")
+    live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    live.bind(path)
+    live.listen(1)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            prepare_uds(path)
+        assert "live process" in str(exc.value)
+        assert os.path.exists(path), "живой сокет не должен быть удалён"
+    finally:
+        live.close()

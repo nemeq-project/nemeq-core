@@ -167,7 +167,12 @@ class UnixHTTPServer(ThreadingHTTPServer):
 
 
 def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None:
-    """Удалить stale сокет и каталог, если нужно; каталог создаётся 0755."""
+    """Подготовить путь сокета: создать каталог, убрать stale, защитить живой.
+
+    Живой сокет (на него успешно устанавливается соединение) не удаляем:
+    иначе повторный запуск отцепляет работающий сервер от пути, а его
+    последующая очистка снимает файл уже нового сервера.
+    """
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -177,6 +182,22 @@ def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None
         return
     if not stat.S_ISSOCK(st.st_mode):
         raise SystemExit(f"{path} exists and is not a socket")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe.connect(path)
+    except (ConnectionRefusedError, FileNotFoundError):
+        alive = False
+    except OSError:
+        alive = False
+    else:
+        alive = True
+    finally:
+        probe.close()
+    if alive:
+        raise SystemExit(
+            f"{path} is served by a live process; stop it before starting a new one"
+        )
     os.unlink(path)
 
 
