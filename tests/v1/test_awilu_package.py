@@ -256,3 +256,39 @@ def test_remove_materialized_does_not_chmod_symlink_target(
     assert external.is_dir()
     assert (external / "keep.txt").read_bytes() == b"keep"
     assert external.stat().st_mode & 0o777 == 0o755
+
+
+def test_remove_materialized_symlink_swap_does_not_chmod_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import massaru.awilu_package as pkg
+
+    root = source(tmp_path)
+    dest = tmp_path / "materialized"
+    materialize_package(manifest(), root, dest)
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "keep.txt").write_bytes(b"keep")
+    os.chmod(external, 0o755)
+    os.chmod(dest, 0o700)
+    body = dest / "body"
+    body.mkdir()
+    (body / "a.txt").write_bytes(b"a")
+    os.chmod(body, 0o700)
+    shutil.rmtree(body)
+
+    real_open = pkg.os.open
+    swapped = {"done": False}
+
+    def swapping_open(path, flags, *args, **kwargs):
+        if Path(path) == body and not swapped["done"]:
+            swapped["done"] = True
+            body.symlink_to(external, target_is_directory=True)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(pkg.os, "open", swapping_open)
+    pkg._remove_materialized(dest)
+    assert not dest.exists()
+    assert external.stat().st_mode & 0o777 == 0o755
+    assert (external / "keep.txt").read_bytes() == b"keep"

@@ -268,8 +268,8 @@
   {
     "name": "T2-M39_cleanup_chmods_symlink",
     "file": "massaru/awilu_package.py",
-    "old": "        for name in dirs:\n            child = os.path.join(root, name)\n            if os.path.islink(child):",
-    "new": "        for name in dirs:\n            child = os.path.join(root, name)\n            if False:",
+    "old": "        for name in list(dirs):\n            _make_writable(Path(root) / name)",
+    "new": "        for name in list(dirs):\n            os.chmod(os.path.join(root, name), 0o700)",
     "test": "tests/v1/test_awilu_package.py"
   }
 ]

@@ -8,6 +8,7 @@ helpers are intentionally limited to what the transport needs.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -285,44 +286,82 @@ def _materialized_digest(root: Path, manifest: dict) -> str:
     return package_digest(manifest, scan_package(root))
 
 
+def _make_writable(path: Path) -> None:
+    """Make a tree entry writable without ever following a symlink.
+
+    ``os.open(O_NOFOLLOW)`` pins the inode before ``fchmod``: a symlink
+    substituted after lstat/open is either rejected (ELOOP) and unlinked, or
+    the fchmod applies to the already-open inode, never to an external target.
+    """
+    path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return
+    try:
+        fd = os.open(path, flags)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 def _remove_materialized(path: Path) -> None:
     """Best-effort removal of a materialized tree with read-only modes."""
     path = Path(path)
-    if path.is_symlink():
-        path.unlink()
+    if os.path.islink(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
         return
-    if not path.exists():
+    if not os.path.exists(path):
         return
     for root, dirs, files in os.walk(path):
-        for name in dirs:
-            child = os.path.join(root, name)
-            if os.path.islink(child):
-                try:
-                    os.unlink(child)
-                except OSError:
-                    pass
-                continue
-            try:
-                os.chmod(child, 0o700)
-            except OSError:
-                pass
+        for name in list(dirs):
+            _make_writable(Path(root) / name)
         for name in files:
-            child = os.path.join(root, name)
-            if os.path.islink(child):
-                try:
-                    os.unlink(child)
-                except OSError:
-                    pass
-                continue
-            try:
-                os.chmod(child, 0o600)
-            except OSError:
-                pass
+            _make_writable(Path(root) / name)
     try:
-        os.chmod(path, 0o700)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
     except OSError:
         pass
-    shutil.rmtree(path, ignore_errors=True)
+
+    def _onexc(func, child, _exc):
+        try:
+            _make_writable(Path(child))
+        except OSError:
+            pass
+        func(child)
+
+    shutil.rmtree(path, onexc=_onexc)
+
+
+def remove_materialized(path: Path) -> None:
+    """Public wrapper for safe removal of a materialized tree."""
+    _remove_materialized(Path(path))
 
 
 def materialize_package(
