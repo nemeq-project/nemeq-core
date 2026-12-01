@@ -1,0 +1,108 @@
+"""HTTP-обёртка llm-gateway.
+
+Слушает loopback: worker в той же cgroup ходит на `127.0.0.1:<port>`.
+Наружу порт не выставляется — единственный egress к провайдерам делает
+сам процесс gateway, а не worker.
+"""
+
+from __future__ import annotations
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .errors import GatewayError
+from .gateway import CallRequest, Gateway
+
+MAX_BODY = 8 * 1024 * 1024  # 8 МиБ: контекст сессии может быть крупным
+
+
+class Handler(BaseHTTPRequestHandler):
+    gateway: Gateway | None = None
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        pass  # журнал — audit.jsonl, не stderr
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/healthz":
+            providers = sorted(self.gateway.config.providers) if self.gateway else []
+            return self._json(200, {"status": "ok", "providers": providers})
+        if self.path == "/metrics":
+            body = (self.gateway.metrics.render() if self.gateway else "").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        return self._json(404, {"code": "NotFound", "message": "unknown path"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/call":
+            return self._json(404, {"code": "NotFound", "message": "unknown path"})
+        if self.gateway is None:
+            return self._json(503, {"code": "Unavailable", "message": "gateway not bound"})
+
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0 or length > MAX_BODY:
+            return self._json(413, {"code": "TooLarge", "message": "body size"})
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except ValueError:
+            return self._json(400, {"code": "BadRequest", "message": "invalid JSON"})
+
+        try:
+            request = CallRequest(
+                agent=str(payload["agent"]),
+                messages=payload["messages"],
+                provider=str(payload["provider"]),
+                model=str(payload["model"]),
+                tools=payload.get("tools"),
+                max_tokens=payload.get("max_tokens"),
+                timeout_s=payload.get("timeout_s"),
+                idempotency_key=payload.get("idempotency_key"),
+            )
+        except (KeyError, TypeError) as exc:
+            return self._json(400, {"code": "BadRequest", "message": f"missing field: {exc}"})
+
+        if not isinstance(request.messages, list) or not request.messages:
+            return self._json(400, {"code": "BadRequest", "message": "messages must be non-empty"})
+
+        try:
+            result = self.gateway.call(request)
+        except GatewayError as exc:  # конфигурационные отказы
+            return self._json(503, exc.to_dict())
+        except Exception as exc:  # noqa: BLE001 - наружу не выпускаем
+            return self._json(500, {"code": "Internal", "message": str(exc)})
+
+        status = 200 if result.ok else _http_status(result.error)
+        return self._json(status, result.to_dict())
+
+
+def _http_status(error: GatewayError | None) -> int:
+    if error is None:
+        return 200
+    if error.code == "QatumDenied":
+        return 403
+    if error.code == "QuotaExceeded":
+        return 429
+    if error.code == "TimeoutUnknown":
+        return 504
+    return 502
+
+
+def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_run=None):
+    """Блокирующий сервер. Возвращает объект, чтобы тесты могли shutdown()."""
+    Handler.gateway = gateway
+    server = ThreadingHTTPServer((host, port), Handler)
+    if dry_run is not None:
+        return server
+    server.serve_forever()
+    return server

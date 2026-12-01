@@ -1,0 +1,153 @@
+"""Тесты ядра gateway: успех, отказы, таймаут, аудит, квоты."""
+
+from __future__ import annotations
+
+import pytest
+
+from conftest import FakeTransport, read_jsonl
+from idu.authz import StaticAuthorizer
+from idu.gateway import CallRequest, Gateway, llm_fn
+from idu.quota import Quota, QuotaStore
+
+
+def make_request(**over):
+    data = {
+        "agent": "vera",
+        "provider": "routerai",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "сколько будет 2+2"}],
+    }
+    data.update(over)
+    return CallRequest(**data)
+
+
+def test_ok_call_returns_text_and_usage(gateway):
+    result = gateway.call(make_request())
+    assert result.ok
+    assert result.text == "привет"
+    assert result.usage.prompt_tokens == 10
+    assert result.usage.completion_tokens == 5
+    assert result.usage.total == 15
+
+
+def test_ok_call_writes_audit_without_prompt(gateway, cfg):
+    gateway.call(make_request())
+    entries = read_jsonl(cfg.audit_path)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["status"] == "ok"
+    assert entry["agent"] == "vera"
+    assert entry["prompt_sha256"]
+    # P-01/MET-02: текста промпта и ключа в аудите нет
+    dumped = cfg.audit_path.read_text(encoding="utf-8")
+    assert "2+2" not in dumped
+    assert "sk-test-SECRET-123" not in dumped
+
+
+def test_ok_call_writes_ledger(gateway, cfg):
+    gateway.call(make_request())
+    entries = read_jsonl(cfg.ledger_path)
+    assert len(entries) == 1
+    assert entries[0]["total_tokens"] == 15
+    assert entries[0]["status"] == "ok"
+
+
+def test_denied_by_capability(cfg):
+    gw = Gateway(
+        cfg,
+        authorizer=StaticAuthorizer({}),
+        transport=FakeTransport(),
+        clock=lambda: 1_800_000_000.0,
+    )
+    result = gw.call(make_request())
+    assert not result.ok
+    assert result.error.code == "QatumDenied"
+    assert gw.transport.calls == []  # провайдер не вызывался
+
+
+def test_quota_per_call_blocks(gateway):
+    gateway.quota.quotas["vera"] = Quota(max_tokens_per_call=1)
+    result = gateway.call(make_request())
+    assert not result.ok
+    assert result.error.code == "QuotaExceeded"
+    assert gateway.transport.calls == []
+
+
+def test_daily_quota_blocks_second_call(gateway):
+    gateway.quota.quotas["vera"] = Quota(max_requests_per_day=1)
+    first = gateway.call(make_request())
+    assert first.ok
+    second = gateway.call(make_request())
+    assert not second.ok
+    assert second.error.code == "QuotaExceeded"
+    assert len(gateway.transport.calls) == 1
+
+
+def test_timeout_is_unknown_not_retryable(cfg):
+    gw = Gateway(
+        cfg,
+        authorizer=StaticAuthorizer(
+            {"vera": {"llm.call"}}
+        ),
+        transport=FakeTransport(exc=TimeoutError()),
+        quota=QuotaStore(cfg.ledger_path, clock=lambda: 1_800_000_000.0),
+        clock=lambda: 1_800_000_000.0,
+    )
+    result = gw.call(make_request(timeout_s=7.5))
+    assert result.error.code == "TimeoutUnknown"
+    assert result.error.retryable is False
+    assert "7.5" in result.error.message
+
+
+def test_provider_500_is_retryable(cfg):
+    gw = Gateway(
+        cfg,
+        authorizer=StaticAuthorizer(
+            {"vera": {"llm.call"}}
+        ),
+        transport=FakeTransport(status=500, body={"error": {"message": "boom"}}),
+        clock=lambda: 1_800_000_000.0,
+    )
+    result = gw.call(make_request())
+    assert result.error.code == "LLMError"
+    assert result.error.retryable is True
+
+
+def test_provider_400_is_not_retryable(cfg):
+    gw = Gateway(
+        cfg,
+        authorizer=StaticAuthorizer(
+            {"vera": {"llm.call"}}
+        ),
+        transport=FakeTransport(status=400, body={"error": {"message": "bad"}}),
+        clock=lambda: 1_800_000_000.0,
+    )
+    result = gw.call(make_request())
+    assert result.error.code == "LLMError"
+    assert result.error.retryable is False
+
+
+def test_request_payload_shape(gateway):
+    gateway.call(make_request(tools=[{"name": "read"}], max_tokens=512))
+    call = gateway.transport.calls[0]
+    assert call["url"].endswith("/chat/completions")
+    assert call["headers"]["Authorization"].startswith("Bearer ")
+    assert call["payload"]["tools"] == [{"name": "read"}]
+    assert call["payload"]["max_tokens"] == 512
+    assert call["payload"]["stream"] is False
+
+
+def test_cost_computed(gateway):
+    result = gateway.call(make_request())
+    # 10 prompt * 30/1e6 + 5 completion * 120/1e6 = 0.0003 + 0.0006
+    assert result.cost_rub == pytest.approx(0.0009)
+
+
+def test_llm_fn_adapter(gateway):
+    fn = llm_fn(
+        gateway,
+        {"agent": "vera", "provider": "routerai", "model": "m", "max_tokens": 64},
+    )
+    reply = fn([{"role": "user", "content": "hi"}], tools=None)
+    assert reply["ok"] is True
+    assert reply["text"] == "привет"
