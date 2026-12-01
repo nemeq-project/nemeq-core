@@ -14,6 +14,7 @@ from massaru.awilu_package import (
     Tampered,
     canonical_json,
     load_package,
+    materialize_package,
     package_digest,
     scan_package,
 )
@@ -123,3 +124,22 @@ def test_manifest_with_float_schema_digest(tmp_path: Path) -> None:
     root = source(tmp_path)
     digest, _ = load_package(m, root)
     assert digest.startswith("sha256:")
+
+
+def test_materialize_and_t2_stage_share_canon(tmp_path: Path) -> None:
+    from massaru.staging import stage_package
+
+    root = source(tmp_path)
+    digest, _ = load_package(manifest(), root)
+    dest = tmp_path / "materialized"
+    assert materialize_package(manifest(), root, dest) == digest
+    assert (dest / "prompt.md").read_bytes() == b"persona"
+    assert (dest / "prompt.md").stat().st_mode & 0o777 == 0o400
+
+    staging = tmp_path / "staging"
+    package = stage_package(
+        root, staging, digest=digest,
+        digest_fn=lambda p: package_digest(manifest(), scan_package(p)),
+    )
+    assert package.digest == digest
+    assert (package.root / "prompt.md").read_bytes() == b"persona"

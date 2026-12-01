@@ -13,6 +13,8 @@ import hmac
 import json
 import math
 import os
+import shutil
+import uuid
 import re
 import stat
 import unicodedata
@@ -246,3 +248,60 @@ def load_package(
         if not hmac.compare_digest(digest, expected):
             raise Tampered(f"digest mismatch: expected {expected}, got {digest}")
     return digest, validated
+
+
+_DIGEST_FILE = ".package-digest"
+
+
+def materialize_package(
+    manifest: dict,
+    source: Path,
+    dest: Path,
+    *,
+    expected_digest: str | None = None,
+) -> str:
+    """Copy verified package files to ``dest`` atomically; return digest."""
+    digest, _validated = load_package(manifest, source, expected_digest=expected_digest)
+    files = scan_package(source)
+    dest = Path(dest)
+    if dest.exists():
+        marker = dest / _DIGEST_FILE
+        try:
+            if marker.read_text(encoding="utf-8").strip() == digest:
+                return digest
+        except OSError:
+            pass
+        raise BadPackage(f"destination already exists: {dest}")
+    parent = dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / f".{dest.name}.tmp-{uuid.uuid4().hex}"
+    try:
+        tmp.mkdir(mode=0o700)
+        for entry in files:
+            src = Path(source) / entry.path
+            target = tmp / entry.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with os.fdopen(fd, "rb") as fin, open(target, "wb") as fout:
+                    shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                    fout.flush()
+                    os.fsync(fout.fileno())
+            finally:
+                pass
+            os.chmod(target, 0o400)
+        (tmp / _DIGEST_FILE).write_text(digest + "\n", encoding="utf-8")
+        for root, dirs, _files in os.walk(tmp):
+            for name in dirs:
+                os.chmod(os.path.join(root, name), 0o500)
+        os.replace(tmp, dest)
+        return digest
+    except Exception:
+        for root, dirs, _files in os.walk(tmp):
+            for name in dirs:
+                try:
+                    os.chmod(os.path.join(root, name), 0o700)
+                except OSError:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
