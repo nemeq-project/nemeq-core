@@ -1,0 +1,106 @@
+"""Типизированные ошибки llm-gateway.
+
+Наружу не вылетает ни одно исключение: каждый отказ — значение `GatewayError`
+с машинным `code`. Это требование MCP-03 (типизированная ошибка) и INVARIANTS
+инварианта 10 (timeout = unknown).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass
+class GatewayError(Exception):
+    """Базовый отказ gateway. `code` — стабильный машинный идентификатор."""
+
+    code: str
+    message: str
+    retryable: bool = False
+
+    def __str__(self) -> str:  # pragma: no cover - тривиально
+        return f"{self.code}: {self.message}"
+
+    def to_dict(self) -> dict:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "retryable": self.retryable,
+        }
+
+
+class QatumDenied(GatewayError):
+    def __init__(self, agent: str, capability: str = "llm.call") -> None:
+        super().__init__(
+            code="QatumDenied",
+            message=f"agent {agent!r} has no capability {capability!r}",
+            retryable=False,
+        )
+        self.agent = agent
+        self.capability = capability
+
+
+class QuotaExceeded(GatewayError):
+    def __init__(self, agent: str, limit: str, used: int, requested: int) -> None:
+        super().__init__(
+            code="QuotaExceeded",
+            message=(
+                f"agent {agent!r} exceeded {limit}: used={used}, "
+                f"requested={requested}"
+            ),
+            retryable=False,
+        )
+        self.agent = agent
+        self.limit = limit
+
+
+class LLMError(GatewayError):
+    """Провайдер вернул ошибку. 5xx/429 помечаются как retryable."""
+
+    def __init__(self, status: int, message: str, retryable: bool | None = None) -> None:
+        if retryable is None:
+            retryable = status == 429 or 500 <= status < 600
+        super().__init__(
+            code="LLMError",
+            message=f"provider status {status}: {message}",
+            retryable=retryable,
+        )
+        self.status = status
+
+
+class TimeoutUnknown(GatewayError):
+    """Таймаут вызова. Исход неизвестен: провайдер мог списать токены.
+
+    Инвариант 10: это не «нет ответа» и не повод для безусловного повтора.
+    Повтор допустим только с явным idempotency key на стороне вызывающего.
+    """
+
+    def __init__(self, timeout_s: float) -> None:
+        super().__init__(
+            code="TimeoutUnknown",
+            message=f"no reply within {timeout_s:g}s; outcome unknown",
+            retryable=False,
+        )
+        self.timeout_s = timeout_s
+
+
+class IdempotencyConflict(GatewayError):
+    """Тот же idempotency_key, но другой запрос: не перезапись, а конфликт."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(
+            code="IdempotencyConflict",
+            message=f"idempotency key {key!r} reused with different request",
+            retryable=False,
+        )
+        self.key = key
+
+
+class StaleEpoch(GatewayError):
+    def __init__(self, epoch: int) -> None:
+        super().__init__(
+            code="StaleEpoch",
+            message=f"stale epoch {epoch}",
+            retryable=False,
+        )
+        self.epoch = epoch
