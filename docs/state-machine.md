@@ -9,11 +9,14 @@
 | Ready | Active | run / lease.issue | lease valid; one active per (kalam,epishu) | start worker/session | pid/unit active |
 | Active | Sleeping | sleep | safe point + checkpoint committed | drain, checkpoint, epoch+1, revoke lease, stop, wait_down | unit inactive, cgroup empty |
 | Sleeping | Active | wake | epoch/generation match; checkpoint checksum valid | materialize/resume, new generation | pid/unit active |
+| Ready | Stopping | stop before first run | no active runtime | set_observed Stopping | stopping |
 | Active/Sleeping | Stopping | stop / fatal | — | drain/stop, wait_down | stopping |
 | Stopping | Stopped | wait_down | pid dead AND cgroup empty AND unit inactive | set_observed Stopped | socket/unit gone |
 | Active | Fencing | lease/epoch conflict | — | stop, revoke lease | fencing |
 | Fencing | Stopped | wait_down | same as Stopping | set_observed Stopped | clean |
 | Any | Failed | unrecoverable | — | set_observed Failed | condition |
+| Failed | Pending | reinstall/retry install | same digest+packageRevision; materialize OK | claim, set_observed Pending | pending |
+| Failed | Ready | recheck installed materialization | digest+packageRevision match; layout valid | set_observed Ready | ready |
 | Any | Unknown | watch gap/410/timeout | — | full reconcile/relist | resync marker |
 
 ## Watch / F15
