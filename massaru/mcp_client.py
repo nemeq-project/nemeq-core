@@ -18,6 +18,15 @@ class McpError(Exception):
     pass
 
 
+class StaleRevisionError(McpError):
+    """410 from watch: the cursor is stale; caller must relist."""
+    code = 410
+
+    def __init__(self, message: str = "stale revision") -> None:
+        super().__init__(message)
+        self.status = 410
+
+
 class _UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, path: str, timeout: float) -> None:
         super().__init__("localhost", timeout=timeout)
@@ -40,8 +49,8 @@ def _decode(raw: bytes) -> dict[str, Any]:
         raise McpError("bad MCP frame")
     length = int.from_bytes(raw[4:8], "big")
     body = raw[8:8 + length]
-    if len(body) != length:
-        raise McpError("short MCP body")
+    if len(raw) != 8 + length:
+        raise McpError("MCP frame has trailing bytes")
     try:
         payload = json.loads(body)
     except ValueError as exc:
@@ -64,6 +73,7 @@ class McpDataClient:
         self.actor = actor
         self.grant = grant
         self.timeout = timeout
+        self._claims: dict[tuple[str, int, int], dict[str, Any]] = {}
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         headers = {"Content-Type": "application/nemeq-mcp", "X-Nemeq-Actor": self.actor}
@@ -79,6 +89,8 @@ class McpDataClient:
             raise McpError(f"MCP unavailable: {exc}") from exc
         finally:
             conn.close()
+        if response.status == 410:
+            raise StaleRevisionError(f"MCP HTTP 410 for {method}")
         if response.status != 200:
             raise McpError(f"MCP HTTP {response.status}")
         return _decode(raw)
@@ -91,9 +103,14 @@ class McpDataClient:
         return items
 
     def claim(self, name: str, *, epoch: int, generation: int) -> dict[str, Any]:
-        return self.call("epishu.claim", {
+        key = (name, epoch, generation)
+        if key in self._claims:
+            return self._claims[key]
+        result = self.call("epishu.claim", {
             "name": name, "epoch": epoch, "generation": generation,
         })
+        self._claims[key] = result
+        return result
 
     def set_observed(self, name: str, status: dict[str, Any], *,
                      observed_generation: int) -> dict[str, Any]:
@@ -101,3 +118,12 @@ class McpDataClient:
             "name": name, "status": status,
             "observedGeneration": observed_generation,
         })
+
+
+def watch_or_relist(client: McpDataClient, *, from_rev: int = 0,
+                    limit: int = 100) -> tuple[list[dict[str, Any]], int, bool]:
+    """F15: 410 means unknown cursor -> full relist, never continue stale."""
+    try:
+        return client.watch(from_rev=from_rev, limit=limit), from_rev, False
+    except StaleRevisionError:
+        return client.watch(from_rev=0, limit=limit), 0, True
