@@ -80,6 +80,14 @@ def build_parser() -> argparse.ArgumentParser:
         )
         command_parser.add_argument("epishu_id")
 
+    serve_parser = subparsers.add_parser(
+        "serve",
+        parents=[common],
+        help="run massaru controller loop (T3.1)",
+    )
+    serve_parser.add_argument("--once", action="store_true")
+    serve_parser.add_argument("--interval", type=float, default=5.0)
+
     bind_parser = subparsers.add_parser(
         "bind_model",
         parents=[common],
@@ -130,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         emit({"schema": SCHEMA, **payload})
         return 0
+
+    if args.command == "serve":
+        from .serve import serve_loop
+        return serve_loop(state_root, once=args.once, interval=args.interval)
 
     if args.command in LIFECYCLE_COMMANDS:
         emit(
