@@ -7,6 +7,7 @@ commit provides the daemon lifecycle (`serve --once` / loop / SIGTERM).
 from __future__ import annotations
 
 import json
+import math
 import signal
 import sys
 import threading
@@ -33,11 +34,13 @@ def serve_loop(
     interval: float = 5.0,
     stop: threading.Event | None = None,
 ) -> int:
+    if not isinstance(interval, (int, float)) or isinstance(interval, bool):
+        raise ValueError("interval must be a number")
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("interval must be finite and > 0")
     if once:
         print(json.dumps(snapshot(state_root), ensure_ascii=False, sort_keys=True), flush=True)
         return 0
-    if interval <= 0:
-        raise ValueError("interval must be > 0")
     stop_event = stop or threading.Event()
 
     def _term(_signum, _frame):
