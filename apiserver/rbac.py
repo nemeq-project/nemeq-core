@@ -131,11 +131,12 @@ def check_self_grant(grant: dict[str, Any], target_kind: str,
 
 
 def check_self_grant_all(grants: list[dict[str, Any]], target_kind: str,
-                         target_subject: str) -> str | None:
-    """Проверить self-grant по ВСЕМ grants actor'а.
+                         target_subject: str, actor: str) -> str | None:
+    """Проверить self-grant по grants текущего actor'а.
 
-    T4.1: actor может иметь несколько grants; authorize() проходит по любому,
-    но self-grant запрещает совпадение subject пакета с subject ЛЮБОГО grant actor'а.
+    T4.1: self-grant запрещён только если actor пытается выдать пакет
+    с именем, совпадающим с его собственным principal (subject grant'а).
+    Фильтруем grants по subject == actor, затем сверяем target_subject.
     """
     if target_kind not in ("Zi", "Su", "Epishu", "Session"):
         return None
@@ -144,6 +145,10 @@ def check_self_grant_all(grants: list[dict[str, Any]], target_kind: str,
             gs = grant.get("spec", {})
             if not isinstance(gs, dict):
                 continue
+            # Только grants этого actor'а
+            if gs.get("subject") != actor:
+                continue
+            # Если actor имеет grant и target_subject совпадает — self-grant
             if gs.get("subject") == target_subject:
                 return f"self-grant denied: {target_subject!r} cannot grant {target_kind!r}"
         except (KeyError, TypeError):

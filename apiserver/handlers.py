@@ -178,7 +178,8 @@ class Api:
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
         self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
         # T4.1: enriched lifecycle audit на успешный delete
-        self._store_audit_lifecycle(plural, name, "delete", actor, spec, None)
+        rv = old.get("resourceVersion") if old else None
+        self._store_audit_lifecycle(plural, name, "delete", actor, spec, rv)
         return {"status": "deleted"}
 
     def watch(self, plural: str, from_rev: int, limit: int = 100,

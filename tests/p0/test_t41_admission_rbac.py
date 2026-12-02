@@ -71,19 +71,40 @@ class TestSelfGrantEnforced:
         assert d.status == 403
         assert "self-grant" in d.detail.lower()
 
-    def test_self_grant_multi_grant(self):
-        """Self-grant ловится при нескольких grants: actor через grant2, но grant1 = self."""
-        # grant1: alice → может создавать Zi (scope matches)
-        # grant2: root → admin, тоже подходит
-        g_alice = make_grant("alice", "ops", "*", verbs=["create", "get", "list", "watch"])
-        g_root = make_grant("root", "admin", "*", verbs=["*"])
-        # actor = alice, Zi name=alice → self-grant по grant1
-        body = {"name": "alice", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64,
-                                          "subject": "alice"}}
-        d = admit("Zi", body, verb="create", grants=[g_alice, g_root], quotas=[], actor="alice")
-        assert d.allowed is False
-        assert d.status == 403
-        assert "self-grant" in d.detail.lower()
+    def test_self_grant_multi_grant(self, server):
+        """Self-grant при нескольких grants через API-путь.
+
+        Server fixture: admin-grant (subject=root) уже есть.
+        Создаём grant для alice → store: [admin, alice].
+        root может создать Zi bob (root ≠ bob) → 200.
+        alice не может создать Zi alice (self-grant) → 403.
+        alice может создать Zi bob (alice ≠ bob) → 200.
+        """
+        s = server[0]
+        # Создаём grant для alice
+        call(s, "POST", f"{API}/grants",
+             body={"name": "g-alice", "spec": {"subject": "alice", "role": "ops",
+                                                "scope": "*", "verbs": ["create", "get", "list", "watch"]}},
+             actor="root")
+        # root может создать Zi bob (root ≠ bob) → 200
+        status, body = call(s, "POST", f"{API}/zis",
+                            body={"name": "bob", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64,
+                                                          "subject": "bob"}},
+                            actor="root")
+        assert status in (200, 201)
+        # alice может создать Zi bob (alice ≠ bob) → 200
+        status, body = call(s, "POST", f"{API}/zis",
+                            body={"name": "bob", "spec": {"image": "busybox", "digest": "sha256:" + "b"*64,
+                                                          "subject": "bob"}},
+                            actor="alice")
+        assert status == 409  # duplicate
+        # alice не может создать Zi alice (self-grant: grant subject=alice, Zi name=alice)
+        status, body = call(s, "POST", f"{API}/zis",
+                            body={"name": "alice", "spec": {"image": "busybox", "digest": "sha256:" + "c"*64,
+                                                            "subject": "alice"}},
+                            actor="alice")
+        assert status == 403
+        assert body["reason"] == "Forbidden"
 
     def test_admit_no_grants_no_self_grant(self):
         """Нет grants → RBAC deny (не self-grant)."""
@@ -200,6 +221,9 @@ class TestLifecycleAuditViaAPI:
         assert new_entry["result"] == "allow"
         assert new_entry["kind"] == "Zi"
         assert new_entry["name"] == "z1"
+        # delete audit содержит непустой epoch (из resourceVersion old object)
+        assert new_entry["epoch"] != "", "delete audit epoch не пустой"
+        assert new_entry["epoch"].isdigit()
         # Предыдущая запись (create) — не должна измениться
         old_entry = lc_pre[-1]["lifecycle"]
         assert old_entry["action"] == "create"

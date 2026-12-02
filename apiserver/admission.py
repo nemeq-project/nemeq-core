@@ -222,10 +222,10 @@ def admit(
         )
 
     # T4.1: self-grant ban — package не может grant'ить себя
-    # Для пакетов (Zi/Su/Epishu/Session): проверяем ПО ВСЕМ grants actor'а
+    # Для пакетов (Zi/Su/Epishu/Session): проверяем grants текущего actor'а
     sg_reason = None
     if kind in ("Zi", "Su", "Epishu", "Session"):
-        sg_reason = check_self_grant_all(grants, kind, name)
+        sg_reason = check_self_grant_all(grants, kind, name, actor)
     # Для Grant kind: проверяем, что subject нового grant не совпадает с subject любого существующего grant
     if kind == "Grant" and not sg_reason:
         new_subject = spec.get("subject")
