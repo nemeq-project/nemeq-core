@@ -146,18 +146,23 @@ def test_410_relist_uses_snapshot_not_watch(tmp_path: Path) -> None:
         path,
         responses={
             "epishu.watch": {"items": [{"name": "a"}]},
-            "epishu.list": {"items": [{"name": "a"}, {"name": "b"}]},
+            "epishu.list": {"items": [{"name": "a"}, {"name": "b"}], "revision": 7},
         },
         statuses={"epishu.watch": 410, "epishu.list": 200},
     )
     try:
         client = McpDataClient(str(path))
+        with pytest.raises(StaleRevisionError):
+            client.watch(from_rev=99)
         items, cursor, relisted = watch_or_relist(client, from_rev=99)
+        assert relisted is True
+        assert cursor == 7
+        assert [item["name"] for item in items] == ["a", "b"]
+        srv.statuses["epishu.watch"] = 200
+        client.watch(from_rev=cursor)
+        assert srv.seen["params"]["fromRev"] == 7
     finally:
         srv.shutdown(); srv.server_close()
-    assert relisted is True
-    assert cursor == 0
-    assert [item["name"] for item in items] == ["a", "b"]
 
 
 def test_claim_returns_actual_object_and_rejects_invalid(tmp_path: Path) -> None:

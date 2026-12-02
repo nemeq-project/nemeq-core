@@ -102,12 +102,15 @@ class McpDataClient:
             raise McpError("watch response missing items")
         return items
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> tuple[list[dict[str, Any]], int]:
         result = self.call("epishu.list", {})
         items = result.get("items")
+        revision = result.get("revision")
         if not isinstance(items, list):
             raise McpError("list response missing items")
-        return items
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise McpError("list response missing revision")
+        return items, revision
 
     def claim(self, name: str, *, epoch: int, generation: int) -> dict[str, Any]:
         key = (name, epoch, generation)
@@ -133,5 +136,7 @@ def watch_or_relist(client: McpDataClient, *, from_rev: int = 0,
     try:
         return client.watch(from_rev=from_rev, limit=limit), from_rev, False
     except StaleRevisionError:
-        # watch() is incremental; a stale cursor requires a full snapshot/list.
-        return client.list(), 0, True
+        # watch() is incremental; a stale cursor requires a full snapshot/list
+        # and its consistent revision, not cursor 0.
+        items, revision = client.list()
+        return items, revision, True
