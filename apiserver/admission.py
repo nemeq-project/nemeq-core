@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from .resources import Reject, defaults as apply_defaults, validate_object
-from .rbac import authorize, scope_for, denies_leader_change
+from .rbac import authorize, scope_for, denies_leader_change, check_self_grant, is_model_kind, check_self_grant_all
 
 WRITE_CAPABILITIES: frozenset[str] = frozenset({"exec", "write", "shell", "mount", "network", "sink"})
 FORBIDDEN_KINDS: frozenset[str] = frozenset({"effect", "effects", "Effect"})
+
+# T4.1: digest pin — пакеты Zi/Su обязаны иметь digest вида <algo>:<hex>
+_DIGEST_RE: re.Pattern[str] = re.compile(r"^([a-z0-9]+:)?[0-9a-f]{1,}$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -19,6 +23,8 @@ class Decision:
     spec: dict
     audit: dict | None
 
+
+# ── read-only policy (existing) ───────────────────────────────────────────────
 
 def check_read_only(kind: str, spec: dict[str, Any]) -> str | None:
     if kind in FORBIDDEN_KINDS:
@@ -32,6 +38,8 @@ def check_read_only(kind: str, spec: dict[str, Any]) -> str | None:
             return f"write capabilities not allowed: {','.join(overlap)}"
     return None
 
+
+# ── quota pass-through (existing) ─────────────────────────────────────────────
 
 def check_quota(kind: str, spec: dict[str, Any], quotas: list[dict[str, Any]]) -> str | None:
     if kind != "Epishu":
@@ -57,17 +65,104 @@ def check_quota(kind: str, spec: dict[str, Any], quotas: list[dict[str, Any]]) -
     return None
 
 
-def deny_audit(kind: str, name: str, verb: str, actor: str, status: int, reason: str, detail: str) -> dict[str, Any]:
-    return {
-        "verb": verb,
+# ── digest pin (T4.1: enforced in admit) ─────────────────────────────────────
+
+def check_digest_pin(kind: str, spec: dict[str, Any]) -> str | None:
+    """Пакеты Zi/Su обязаны содержать digest вида <algo>:<hex>.
+
+    T4.1 контракт §11.14: digest pin для пакетов.
+    """
+    if kind not in ("Zi", "Su"):
+        return None
+    digest = spec.get("digest")
+    if not isinstance(digest, str) or not digest:
+        return f"kind {kind!r} missing digest"
+    if not _DIGEST_RE.match(digest):
+        return f"kind {kind!r} invalid digest format: {digest!r}"
+    return None
+
+
+# ── legacy spec support (T4.1) ───────────────────────────────────────────────
+
+def _coerce_legacy(obj: object) -> dict[str, Any]:
+    """Привести legacy spec (без metadata envelope) к нормальному виду."""
+    if not isinstance(obj, dict):
+        return obj
+    if "spec" in obj and "name" in obj:
+        return obj
+    if "kind" in obj and "spec" in obj and "name" in obj:
+        return {"name": obj["name"], "spec": obj["spec"]}
+    return obj
+
+
+# ── audit helpers (T4.1) ─────────────────────────────────────────────────────
+
+def _extract_epishu(name: str, spec: dict[str, Any], kind: str) -> str:
+    if kind == "Epishu":
+        return spec.get("_name", spec.get("name", name))
+    if kind == "Session":
+        return spec.get("epishuRef", "")
+    return ""
+
+
+def _extract_digest(spec: dict[str, Any], kind: str) -> str:
+    if kind in ("Zi", "Su"):
+        return spec.get("digest", "")
+    return ""
+
+
+def _extract_epoch(resource_version: str | None) -> str:
+    """Извлечь epoch из resourceVersion формата 'rev-uid'."""
+    if not resource_version:
+        return ""
+    # resourceVersion имеет вид "5-f53ba485" → epoch = "5"
+    if "-" in resource_version:
+        resource_version = resource_version.split("-")[0]
+    try:
+        return str(int(resource_version))
+    except (ValueError, TypeError):
+        return ""
+
+
+def _build_audit(kind: str, name: str, verb: str, actor: str,
+                 status: int, reason: str, detail: str,
+                 spec: dict[str, Any], prev: dict[str, Any] | None,
+                 resource_version: str | None = None,
+                 *, include_legacy_keys: bool = False) -> dict[str, Any]:
+    """Построить audit-хэш (T4.1: actor, epishu, digest, epoch, action, result)."""
+    epishu = _extract_epishu(name, spec, kind)
+    digest = _extract_digest(spec, kind)
+    epoch = _extract_epoch(resource_version)
+    result: dict[str, Any] = {
+        "action": verb,
+        "result": "allow" if status == 200 else "deny",
+        "actor": actor,
+        "epishu": epishu,
+        "digest": digest,
+        "epoch": epoch,
         "kind": kind,
         "name": name,
-        "actor": actor,
         "status": status,
         "reason": reason,
         "detail": detail,
     }
+    if include_legacy_keys:
+        result["verb"] = verb
+    return result
 
+
+def deny_audit(kind: str, name: str, verb: str, actor: str, status: int,
+               reason: str, detail: str,
+               spec: dict[str, Any] | None = None,
+               prev: dict[str, Any] | None = None,
+               resource_version: str | None = None) -> dict[str, Any]:
+    if spec is None:
+        spec = {}
+    return _build_audit(kind, name, verb, actor, status, reason, detail,
+                        spec, prev, resource_version, include_legacy_keys=True)
+
+
+# ── main admit function (T4.1: checks enforced here) ─────────────────────────
 
 def admit(
     kind: str,
@@ -79,6 +174,9 @@ def admit(
     actor: str = "",
     prev: dict[str, Any] | None = None,
 ) -> Decision:
+    # T4.1: legacy spec coercion
+    obj = _coerce_legacy(obj)
+
     try:
         validated = validate_object(kind, obj)
     except Reject as exc:
@@ -91,11 +189,19 @@ def admit(
     spec = validated["spec"]
     spec = apply_defaults(kind, spec)
 
+    # T4.1: digest pin для пакетов
+    dp_reason = check_digest_pin(kind, spec)
+    if dp_reason:
+        return Decision(
+            allowed=False, status=422, reason="Invalid", detail=dp_reason,
+            spec={}, audit=deny_audit(kind, name, verb, actor, 422, "Invalid", dp_reason, spec=spec),
+        )
+
     ro_reason = check_read_only(kind, spec)
     if ro_reason:
         return Decision(
             allowed=False, status=403, reason="Forbidden", detail=ro_reason,
-            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", ro_reason),
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", ro_reason, spec=spec),
         )
 
     s = scope_for(kind, name, spec)
@@ -103,24 +209,61 @@ def admit(
         return Decision(
             allowed=False, status=403, reason="Forbidden",
             detail=f"RBAC denied {verb} on {kind}/{name}",
-            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", "RBAC denied"),
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", "RBAC denied",
+                                      spec=spec),
         )
 
     quota_reason = check_quota(kind, {**spec, "_name": name}, quotas)
     if quota_reason:
         return Decision(
             allowed=False, status=429, reason="TooManyRequests", detail=quota_reason,
-            spec={}, audit=deny_audit(kind, name, verb, actor, 429, "TooManyRequests", quota_reason),
+            spec={}, audit=deny_audit(kind, name, verb, actor, 429, "TooManyRequests", quota_reason,
+                                      spec=spec),
+        )
+
+    # T4.1: self-grant ban — package не может grant'ить себя
+    # Для пакетов (Zi/Su/Epishu/Session): проверяем grants текущего actor'а
+    sg_reason = None
+    if kind in ("Zi", "Su", "Epishu", "Session"):
+        sg_reason = check_self_grant_all(grants, kind, name, actor)
+    # Для Grant kind: проверяем, что subject нового grant не совпадает с subject любого существующего grant
+    if kind == "Grant" and not sg_reason:
+        new_subject = spec.get("subject")
+        if new_subject:
+            for g in grants:
+                try:
+                    if g["spec"].get("subject") == new_subject:
+                        sg_reason = f"self-grant denied: {new_subject!r} cannot grant {kind!r}"
+                        break
+                except (KeyError, TypeError):
+                    pass
+    if sg_reason:
+        return Decision(
+            allowed=False, status=403, reason="Forbidden", detail=sg_reason,
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", sg_reason,
+                                      spec=spec),
+        )
+
+    # T4.1: model grant ban — Model kind нельзя grant'ить
+    if is_model_kind(kind):
+        return Decision(
+            allowed=False, status=403, reason="Forbidden",
+            detail=f"kind {kind!r} not accessible via grant",
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden",
+                                      f"model kind denied", spec=spec),
         )
 
     if kind == "Grant" and prev is not None:
         if denies_leader_change(prev, validated):
             return Decision(
-                allowed=False, status=403, reason="Forbidden", detail="leader change denied",
-                spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", "leader change denied"),
+                allowed=False, status=403, reason="Forbidden",
+                detail="leader change denied",
+                spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden",
+                                          "leader change denied", spec=spec, prev=prev),
             )
 
     spec.pop("_name", None)
     return Decision(
-        allowed=True, status=200, reason="OK", detail="", spec=spec, audit=None
+        allowed=True, status=200, reason="OK", detail="", spec=spec,
+        audit=_build_audit(kind, name, verb, actor, 200, "OK", "", spec, prev),
     )

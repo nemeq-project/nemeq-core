@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import Problem
-from .resources import RESOURCES, STATUS_SUBRESOURCE, key_for
+from .resources import RESOURCES, STATUS_SUBRESOURCE, key_for, Reject
 from .envelope import to_envelope, from_envelope, to_list, status_envelope
 from .admission import admit
 from .rbac import scope_for
@@ -16,6 +16,7 @@ from .authz import (
     audit_target,
     require_actor,
     visible,
+    audit_lifecycle,
 )
 from .pagination import page_list
 from .watchpage import page_events
@@ -23,9 +24,17 @@ from massaru.staging import ACTIVE_PHASES, STOPPED_PHASES, staged_package_presen
 
 
 def _resource_version(body: dict) -> str | None:
+    """Извлечь resourceVersion из тела запроса."""
     meta = body.get("metadata", {}) if isinstance(body, dict) else {}
     rv = meta.get("resourceVersion") if isinstance(meta, dict) else None
     return rv if isinstance(rv, str) and rv else None
+
+
+class ConflictError(Exception):
+    """T4.1: duplicate key — store возвращает 409."""
+    def __init__(self, message: str = ""):
+        self.message = message
+        super().__init__(message)
 
 
 class Api:
@@ -189,10 +198,21 @@ class Api:
         with guard:
             if kind == "Epishu":
                 self._require_staged(decision.spec)
-            stored = self.store.put(key_for(plural, name),
-                                    {"name": name, "spec": decision.spec,
-                                     "status": {}},
-                                    expected_rev=0)
+            try:
+                stored = self.store.put(key_for(plural, name),
+                                        {"name": name, "spec": decision.spec,
+                                         "status": {}},
+                                        expected_rev=0)
+            except Exception as exc:  # noqa: BLE001 - классифицируем ниже
+                # T4.1: дубликат → 409 Conflict
+                cls_name = type(exc).__name__
+                if cls_name in ("ConflictError", "StoreBusy"):
+                    raise Problem(409, "Conflict",
+                                  f"{kind}/{name} already exists") from exc
+                raise
+        # T4.1: enriched lifecycle audit на успешный create
+        self._store_audit_lifecycle(plural, name, "create", actor, decision.spec,
+                                    stored.get("resourceVersion"))
         return to_envelope(kind, stored)
 
     def update(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -232,10 +252,20 @@ class Api:
                 old_status = current.get("status") or {}
             else:
                 old_status = old.get("status") or {}
-            stored = self.store.put(key_for(plural, name),
-                                    {"name": name, "spec": decision.spec,
-                                     "status": old_status},
-                                    expected_rev=rv)
+            try:
+                stored = self.store.put(key_for(plural, name),
+                                        {"name": name, "spec": decision.spec,
+                                         "status": old_status},
+                                        expected_rev=rv)
+            except Exception as exc:  # noqa: BLE001 - классифицируем ниже
+                cls_name = type(exc).__name__
+                if cls_name in ("ConflictError", "StoreBusy"):
+                    raise Problem(409, "Conflict",
+                                  f"{kind}/{name} concurrent update") from exc
+                raise
+        # T4.1: enriched lifecycle audit на успешный update
+        self._store_audit_lifecycle(plural, name, "update", actor, decision.spec,
+                                    stored.get("resourceVersion"))
         return to_envelope(kind, stored)
 
     def replace_status(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -281,6 +311,9 @@ class Api:
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
+        # T4.1: enriched lifecycle audit на успешный delete
+        rv = old.get("resourceVersion") if old else None
+        self._store_audit_lifecycle(plural, name, "delete", actor, spec, rv)
         return {"status": "deleted"}
 
     def watch(self, plural: str, from_rev: int, limit: int = 100,
@@ -312,3 +345,14 @@ class Api:
                                   "name": kind_name, "actor": actor,
                                   "status": status, "reason": reason, "detail": detail}}
         self.store.put(key, payload)
+
+    # T4.1: enriched lifecycle audit (store helper)
+    def _store_audit_lifecycle(self, plural: str, name: str, verb: str, actor: str,
+                               spec: dict[str, Any],
+                               resource_version: str | None = None) -> None:
+        kind = RESOURCES.get(plural, plural)
+        audit_entry = audit_lifecycle(kind, name, verb, actor, 200, "OK", "",
+                                       spec, resource_version)
+        key = f"audits/lc-{self._deny_seq}"
+        self._deny_seq += 1
+        self.store.put(key, {"lifecycle": audit_entry})

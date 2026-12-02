@@ -83,7 +83,8 @@ def test_admit_success_returns_defaults():
     assert d.allowed is True
     assert d.status == 200
     assert d.spec.get("readOnly") is True
-    assert d.audit is None
+    assert d.audit is not None
+    assert d.audit["result"] == "allow"
 
 
 def test_admit_rejects_rbac():

@@ -125,8 +125,8 @@ def test_denied_operation_creates_audit(server):
          body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     call(s, "DELETE", f"{API}/epishus/one", actor="v")
     audits, _ = server[1].list("audits/")
-    last = sorted(audits, key=lambda x: list(x.keys()))[-1]
-    deny = last["auditDeny"]
+    deny_entries = [a for a in audits if "auditDeny" in a]
+    deny = deny_entries[-1]["auditDeny"]
     assert deny["verb"] == "delete" and deny["status"] == 403 and deny["actor"] == "v"
 
 
@@ -137,7 +137,8 @@ def test_audit_does_not_leak_name_out_of_scope(server):
          body={"name": "secret", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     call(s, "GET", f"{API}/epishus/secret", actor="v")
     audits, _ = server[1].list("audits/")
-    text = json.dumps(audits)
+    deny_entries = [a for a in audits if "auditDeny" in a]
+    text = json.dumps(deny_entries)
     assert "secret" not in text
 
 
