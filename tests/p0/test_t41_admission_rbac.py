@@ -33,10 +33,11 @@ class TestSelfGrantEnforced:
 
     def test_admit_self_grant_returns_403(self):
         """admit(Grant, self-grant) → 403 Forbidden."""
-        g = make_grant("zi1", "admin", "cluster")
+        # Grant для zi1 → RBAC проходит, но self-grant цикл по grants блокирует
+        g = make_grant("zi1", "admin", "cluster", verbs=["*"])
         body = {"name": "g1", "spec": {"subject": "zi1", "role": "admin",
                                         "scope": "cluster", "verbs": ["*"]}}
-        d = admit("Grant", body, verb="create", grants=[g], quotas=[], actor="root")
+        d = admit("Grant", body, verb="create", grants=[g], quotas=[], actor="zi1")
         # Self-grant: zi1 уже имеет grant → не может grant'ить себя
         assert d.status == 403
         assert d.audit is not None
@@ -53,19 +54,22 @@ class TestSelfGrantEnforced:
 
     def test_admit_self_grant_zi(self):
         """Zi с subject=zi1 не может grant'ить сам себя."""
-        g = make_grant("zi1", "admin", "cluster")
-        body = {"name": "z1", "spec": {"image": "busybox", "digest": "abc", "subject": "zi1"}}
-        d = admit("Zi", body, verb="create", grants=[g], quotas=[], actor="root")
+        # Grant для zi1 → RBAC проходит (subject=zi1, actor=zi1)
+        g = make_grant("zi1", "admin", "*", verbs=["*"])
+        body = {"name": "zi1", "spec": {"image": "busybox", "digest": "abc", "subject": "zi1"}}
+        d = admit("Zi", body, verb="create", grants=[g], quotas=[], actor="zi1")
         assert d.allowed is False
         assert d.status == 403
+        assert "self-grant" in d.detail.lower()
 
     def test_admit_self_grant_epishu(self):
         """Epishu с subject=ep1 не может grant'ить сам себя."""
-        g = make_grant("ep1", "admin", "epishu/ep1")
+        g = make_grant("ep1", "admin", "epishu/ep1", verbs=["*"])
         body = {"name": "ep1", "spec": {"ziRef": "z", "suRef": "s", "subject": "ep1"}}
-        d = admit("Epishu", body, verb="create", grants=[g], quotas=[], actor="root")
+        d = admit("Epishu", body, verb="create", grants=[g], quotas=[], actor="ep1")
         assert d.allowed is False
         assert d.status == 403
+        assert "self-grant" in d.detail.lower()
 
     def test_admit_no_grants_no_self_grant(self):
         """Нет grants → RBAC deny (не self-grant)."""
@@ -161,18 +165,30 @@ class TestLifecycleAuditViaAPI:
         assert lc["kind"] == "Zi"
 
     def test_delete_writes_lifecycle_audit(self, server):
-        """DELETE writes lifecycle audit."""
+        """DELETE writes lifecycle audit with action=delete, AFTER create."""
         s = server[0]
         call(s, "POST", f"{API}/zis",
              body={"name": "z1", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64}},
              actor="root")
+        # Подсчёт lifecycle-записей ДО delete
+        audits_pre, _ = server[1].list("audits/")
+        lc_pre = [a for a in audits_pre if "lifecycle" in a]
+        n_before = len(lc_pre)
+        # Удаляем
         status, _ = call(s, "DELETE", f"{API}/zis/z1", actor="root")
-        assert status == 200 or status == 404  # delete может быть идемпотентным
-        audits, _ = server[1].list("audits/")
-        lc_entries = [a for a in audits if "lifecycle" in a]
-        assert len(lc_entries) >= 1
-        lc = lc_entries[-1]["lifecycle"]
-        assert lc["action"] == "delete" or lc["action"] == "create"
+        assert status == 200 or status == 404
+        # Проверяем: появилась НОВАЯ запись с action=delete ПОСЛЕ всех предыдущих
+        audits_post, _ = server[1].list("audits/")
+        lc_post = [a for a in audits_post if "lifecycle" in a]
+        assert len(lc_post) > n_before
+        new_entry = lc_post[-1]["lifecycle"]
+        assert new_entry["action"] == "delete"
+        assert new_entry["result"] == "allow"
+        assert new_entry["kind"] == "Zi"
+        assert new_entry["name"] == "z1"
+        # Предыдущая запись (create) — не должна измениться
+        old_entry = lc_pre[-1]["lifecycle"]
+        assert old_entry["action"] == "create"
 
     def test_update_writes_lifecycle_audit(self, server):
         """UPDATE writes lifecycle audit."""
@@ -286,14 +302,20 @@ class TestMutants:
     """Мутанты: проверка, что убрать вызов → тест ломается."""
 
     def test_mutant_remove_self_grant_check(self):
-        """Мутант: убрать check_self_grant из admit() → self-grant pass."""
-        # При текущем коде self-grant → 403
-        g = make_grant("zi1", "admin", "cluster")
-        body = {"name": "g1", "spec": {"subject": "zi1", "role": "admin",
-                                        "scope": "cluster", "verbs": ["*"]}}
-        d = admit("Grant", body, verb="create", grants=[g], quotas=[], actor="root")
+        """Мутант: убрать check_self_grant из admit() → Zi self-grant pass.
+
+        Grant subject="root", actor="root" → RBAC проходит.
+        Zi name="root", subject="root" → check_self_grant(grants[0], "Zi", "root")
+        → "self-grant denied: 'root' cannot grant 'Zi'".
+        Снятие check_self_grant → admit разрешит (RBAC уже прошёл) → тест краснеет.
+        """
+        g = make_grant("root", "admin", "*", verbs=["*"])
+        body = {"name": "root", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64,
+                                         "subject": "root"}}
+        d = admit("Zi", body, verb="create", grants=[g], quotas=[], actor="root")
         assert d.allowed is False
-        assert d.status == 403  # Если убрать check, будет True
+        assert d.status == 403
+        assert "self-grant" in d.detail.lower()  # Убедимся что самопредоставление
 
     def test_mutant_remove_model_check(self):
         """Мутант: убрать is_model_kind из admit() → Model pass."""
