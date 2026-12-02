@@ -64,9 +64,12 @@ def _extract_digest(spec: dict[str, Any], kind: str) -> str:
 
 
 def _extract_epoch(resource_version: str | None) -> str:
-    """Извлечь epoch из resourceVersion."""
+    """Извлечь epoch из resourceVersion формата 'rev-uid'."""
     if not resource_version:
         return ""
+    # resourceVersion имеет вид "5-f53ba485" → epoch = "5"
+    if "-" in resource_version:
+        resource_version = resource_version.split("-")[0]
     try:
         return str(int(resource_version))
     except (ValueError, TypeError):

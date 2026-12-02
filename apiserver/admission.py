@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .resources import Reject, defaults as apply_defaults, validate_object
-from .rbac import authorize, scope_for, denies_leader_change, check_self_grant, is_model_kind
+from .rbac import authorize, scope_for, denies_leader_change, check_self_grant, is_model_kind, check_self_grant_all
 
 WRITE_CAPABILITIES: frozenset[str] = frozenset({"exec", "write", "shell", "mount", "network", "sink"})
 FORBIDDEN_KINDS: frozenset[str] = frozenset({"effect", "effects", "Effect"})
@@ -112,8 +112,12 @@ def _extract_digest(spec: dict[str, Any], kind: str) -> str:
 
 
 def _extract_epoch(resource_version: str | None) -> str:
+    """Извлечь epoch из resourceVersion формата 'rev-uid'."""
     if not resource_version:
         return ""
+    # resourceVersion имеет вид "5-f53ba485" → epoch = "5"
+    if "-" in resource_version:
+        resource_version = resource_version.split("-")[0]
     try:
         return str(int(resource_version))
     except (ValueError, TypeError):
@@ -218,8 +222,10 @@ def admit(
         )
 
     # T4.1: self-grant ban — package не может grant'ить себя
-    # Для пакетов (Zi/Su/Epishu/Session): проверяем по первому grant
-    sg_reason = check_self_grant(grants[0] if grants else {}, kind, name)
+    # Для пакетов (Zi/Su/Epishu/Session): проверяем ПО ВСЕМ grants actor'а
+    sg_reason = None
+    if kind in ("Zi", "Su", "Epishu", "Session"):
+        sg_reason = check_self_grant_all(grants, kind, name)
     # Для Grant kind: проверяем, что subject нового grant не совпадает с subject любого существующего grant
     if kind == "Grant" and not sg_reason:
         new_subject = spec.get("subject")

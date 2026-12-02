@@ -130,6 +130,27 @@ def check_self_grant(grant: dict[str, Any], target_kind: str,
     return None
 
 
+def check_self_grant_all(grants: list[dict[str, Any]], target_kind: str,
+                         target_subject: str) -> str | None:
+    """Проверить self-grant по ВСЕМ grants actor'а.
+
+    T4.1: actor может иметь несколько grants; authorize() проходит по любому,
+    но self-grant запрещает совпадение subject пакета с subject ЛЮБОГО grant actor'а.
+    """
+    if target_kind not in ("Zi", "Su", "Epishu", "Session"):
+        return None
+    for grant in grants:
+        try:
+            gs = grant.get("spec", {})
+            if not isinstance(gs, dict):
+                continue
+            if gs.get("subject") == target_subject:
+                return f"self-grant denied: {target_subject!r} cannot grant {target_kind!r}"
+        except (KeyError, TypeError):
+            continue
+    return None
+
+
 # ── T4.1: model grant ban ────────────────────────────────────────────────────
 
 def is_model_kind(kind: str) -> bool:

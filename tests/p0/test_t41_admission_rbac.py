@@ -71,6 +71,20 @@ class TestSelfGrantEnforced:
         assert d.status == 403
         assert "self-grant" in d.detail.lower()
 
+    def test_self_grant_multi_grant(self):
+        """Self-grant ловится при нескольких grants: actor через grant2, но grant1 = self."""
+        # grant1: alice → может создавать Zi (scope matches)
+        # grant2: root → admin, тоже подходит
+        g_alice = make_grant("alice", "ops", "*", verbs=["create", "get", "list", "watch"])
+        g_root = make_grant("root", "admin", "*", verbs=["*"])
+        # actor = alice, Zi name=alice → self-grant по grant1
+        body = {"name": "alice", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64,
+                                          "subject": "alice"}}
+        d = admit("Zi", body, verb="create", grants=[g_alice, g_root], quotas=[], actor="alice")
+        assert d.allowed is False
+        assert d.status == 403
+        assert "self-grant" in d.detail.lower()
+
     def test_admit_no_grants_no_self_grant(self):
         """Нет grants → RBAC deny (не self-grant)."""
         d = admit("Grant", {"name": "g1", "spec": {"subject": "a", "role": "ops",
@@ -203,6 +217,24 @@ class TestLifecycleAuditViaAPI:
         audits, _ = server[1].list("audits/")
         lc_entries = [a for a in audits if "lifecycle" in a]
         assert len(lc_entries) >= 2  # create + update
+
+    def test_lifecycle_audit_has_epoch(self, server):
+        """UPDATE lifecycle audit содержит непустой epoch (из resourceVersion)."""
+        s = server[0]
+        call(s, "POST", f"{API}/zis",
+             body={"name": "z1", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64}},
+             actor="root")
+        # Обновляем — создаётся вторая lifecycle-запись с epoch
+        call(s, "PUT", f"{API}/zis/z1",
+             body={"name": "z1", "spec": {"image": "busybox", "digest": "sha256:" + "b"*64}},
+             actor="root")
+        audits, _ = server[1].list("audits/")
+        lc_entries = [a for a in audits if "lifecycle" in a]
+        # Последняя запись — update, должна иметь непустой epoch
+        update_lc = lc_entries[-1]["lifecycle"]
+        assert update_lc["action"] == "update"
+        assert update_lc["epoch"] != "", "epoch не пустой (resourceVersion → rev-uid)"
+        assert update_lc["epoch"].isdigit()
 
 
 # ── T4.1.5: self-grant enforced через API-пути ──────────────────────────────
