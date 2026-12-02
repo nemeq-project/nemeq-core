@@ -14,9 +14,10 @@ from massaru import install as install_mod
 from massaru import deps as deps_mod
 from massaru import unit as unit_mod
 from massaru import doctor as doctor_mod
+from massaru import staging as staging_mod
 
 from . import commands
-from .client import Client, load_config, resolve_actor, resolve_url
+from .client import ApiError, Client, load_config, resolve_actor, resolve_url
 
 
 def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
@@ -56,6 +57,10 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
 
     apply_ = sub.add_parser("apply", help="apply JSON manifest")
     apply_.add_argument("-f", "--file", required=True)
+    apply_.add_argument("--digest", default=None,
+                        help="package digest; enables awilu package staging")
+    apply_.add_argument("--package-dir", default=None,
+                        help="package files root (default: manifest directory)")
     apply_.set_defaults(remote_api=True, action="apply")
 
     inst = sub.add_parser(
@@ -102,6 +107,21 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
                     help="require sandbox to be enforced")
     dr.set_defaults(local_doctor=True, action_name="doctor")
 
+    stg = sub.add_parser("staging", help="package staging inventory / GC")
+    stg.add_argument("action", choices=["list", "stats", "gc", "remove"])
+    stg.add_argument(
+        "--root", default=None,
+        help="staging root; must match NEMEQ_STAGING_ROOT",
+    )
+    stg.add_argument("--digest", default=None, help="with remove")
+    stg.add_argument("--keep", action="append", default=[], help="digest to keep (gc)")
+    stg.add_argument("--dry-run", action="store_true", help="with gc")
+    stg.add_argument("--force", action="store_true",
+                     help="with remove: explicit operator override (audited)")
+    stg.add_argument("--reason", default="",
+                     help="with remove --force: audit reason")
+    stg.set_defaults(local_staging=True, action_name="staging")
+
     watch = sub.add_parser("watch", help="watch objects")
     watch.add_argument("kind")
     watch.add_argument("--from-rev", type=int, default=0)
@@ -127,7 +147,18 @@ def _remote(args: argparse.Namespace) -> int:
         except OSError as exc:
             print(json.dumps({"title": "Invalid", "detail": str(exc)}))
             return 1
-        code, out = commands.cmd_apply(client, manifest)
+        digest = getattr(args, "digest", None)
+        package_dir = getattr(args, "package_dir", None)
+        if digest is not None:
+            code, out = commands.cmd_apply(
+                client,
+                manifest,
+                manifest_path=Path(args.file),
+                digest=digest,
+                package_dir=package_dir,
+            )
+        else:
+            code, out = commands.cmd_apply(client, manifest)
     elif action == "watch":
         code, out = commands.cmd_watch(client, args.kind, from_rev=args.from_rev, limit=args.limit)
     else:
@@ -138,9 +169,84 @@ def _remote(args: argparse.Namespace) -> int:
     return 0 if code < 400 else 1
 
 
+def _all_epishus(client: Client) -> list[dict]:
+    """Read every page; only an empty next-token proves completeness."""
+    items: list[dict] = []
+    token: str | None = None
+    seen: set[str] = set()
+    while True:
+        page = client.list("epishus", limit=1000, continue_token=token)
+        items.extend(page.get("items") or [])
+        metadata = page.get("metadata")
+        if not isinstance(metadata, dict) or "continue" not in metadata:
+            raise RuntimeError("Epishu list has no pagination metadata")
+        token = metadata.get("continue") or None
+        if not token:
+            return items
+        if token in seen:
+            raise RuntimeError("Epishu pagination loop")
+        seen.add(token)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
+    if getattr(args, "local_staging", False):
+        try:
+            root = staging_mod.resolve_staging_root(args.root)
+        except staging_mod.StagingRootMismatch as exc:
+            print(json.dumps(
+                {"title": exc.code, "detail": exc.message},
+                ensure_ascii=False, sort_keys=True,
+            ))
+            return 409
+        if args.action in ("remove", "gc") and not args.force:
+            config = load_config()
+            client = Client(
+                resolve_url(args.api_url, config), resolve_actor(args.actor, config)
+            )
+            try:
+                # Hold the staging lock across API snapshot + deletion; an
+                # install committing a new reference must take the same lock.
+                with staging_mod.staging_lock(root):
+                    items = _all_epishus(client)
+                    references = staging_mod.install_references_from_epishus(items)
+                    used = staging_mod.used_digests(references)
+                    code, payload = staging_mod.run_cli_staging(
+                        args.action,
+                        root,
+                        digest=args.digest,
+                        keep=args.keep,
+                        used=used,
+                        complete=True,
+                        references=references,
+                        references_complete=True,
+                        dry_run=args.dry_run,
+                        force=False,
+                        actor=args.actor or "",
+                        reason=args.reason,
+                        lock=False,
+                    )
+            except (ApiError, staging_mod.StagingError, RuntimeError) as exc:
+                print(json.dumps(
+                    {"title": "StateUnknown", "detail": str(exc)},
+                    ensure_ascii=False, sort_keys=True,
+                ))
+                return 409
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return code
+        code, payload = staging_mod.run_cli_staging(
+            args.action,
+            root,
+            digest=args.digest,
+            keep=args.keep,
+            dry_run=args.dry_run,
+            force=args.force,
+            actor=args.actor or "",
+            reason=args.reason,
+        )
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return code
     if getattr(args, "local_doctor", False):
         kw = {}
         if args.max_state_bytes is not None:

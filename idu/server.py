@@ -7,8 +7,12 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
+import socket
+import stat
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .errors import GatewayError
@@ -148,3 +152,142 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 8711, *, dry_ru
         return server
     server.serve_forever()
     return server
+
+
+class UnixHTTPServer(ThreadingHTTPServer):
+    """HTTP-сервер на AF_UNIX. proto-профиль: Idu на UDS (APP §4.2a).
+
+    Права применяются в server_bind — то есть ДО listen (server_activate).
+    Сокет, который ещё не слушает, подключить нельзя, поэтому окно, где
+    путь существует с широкими правами, недоступно снаружи.
+    """
+
+    address_family = socket.AF_UNIX
+    allow_reuse_address = False
+    uds_mode: int = 0o660
+    uds_gid: int | None = None
+    uds_ino: int | None = None
+
+    def __init__(self, address, handler, *, mode: int = 0o660, gid: int | None = None,
+                 bind_and_activate: bool = True) -> None:
+        self.uds_mode = mode
+        self.uds_gid = gid
+        super().__init__(address, handler, bind_and_activate)
+
+    def server_bind(self) -> None:
+        # TCP-специфичный bind из HTTPServer неприменим к AF_UNIX.
+        old_umask = os.umask(0o077)
+        try:
+            self.socket.bind(self.server_address)
+        finally:
+            os.umask(old_umask)
+        self.server_name = "nemeq-idu"
+        self.server_port = 0
+        self._apply_uds_perms()
+
+    def _apply_uds_perms(self) -> None:
+        path = self.server_address
+        # follow_symlinks=False: права не уходят на цель подменённой ссылки.
+        os.chmod(path, self.uds_mode, follow_symlinks=False)
+        if self.uds_gid is not None:
+            os.chown(path, -1, self.uds_gid, follow_symlinks=False)
+        self.uds_ino = os.lstat(path).st_ino
+
+    def server_activate(self) -> None:
+        super().server_activate()  # listen — только после прав
+
+
+def _probe_connect(path: str) -> int | None:
+    """Проверить сокет пробным connect.
+
+    None — соединение установилось (слушатель жив), иначе errno ошибки.
+    """
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe.connect(path)
+    except OSError as exc:
+        return exc.errno or -1
+    finally:
+        probe.close()
+    return None
+
+
+def prepare_uds(path: str, *, gid: int | None = None, mode: int = 0o660) -> None:
+    """Проверить путь сокета перед bind. НИЧЕГО не удаляет.
+
+    Удаление stale-сокета по пути — принципиально гонка (lstat → unlink
+    между проверкой и удалением путь может быть подменён, а inode
+    переиспользован). Поэтому очистку выполняет тот, кто владеет запуском:
+    в proto-профиле это systemd (`ExecStartPre=-rm -f <sock>`), а не код.
+
+    Живой сокет → отказ (не отцепляем работающий сервер от пути).
+    Мёртвый stale → отказ с подсказкой удалить явно.
+    Не-сокет на месте пути → отказ.
+    """
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        raise SystemExit(f"{path} exists and is not a socket")
+    err = _probe_connect(path)
+    if err is None:
+        raise SystemExit(
+            f"{path} is served by a live process; stop it before starting a new one"
+        )
+    if err not in (errno.ECONNREFUSED, errno.ENOENT):
+        raise SystemExit(
+            f"cannot probe {path} (errno {err}); refusing to start while "
+            "the socket liveness is unknown"
+        )
+    raise SystemExit(
+        f"stale socket at {path}; remove it explicitly "
+        "(proto profile: ExecStartPre=-/usr/bin/rm -f) — auto-removal is unsafe"
+    )
+
+
+def serve_uds(
+    gateway: Gateway,
+    path: str,
+    *,
+    gid: int | None = None,
+    mode: int = 0o660,
+    dry_run=None,
+):
+    """Блокирующий UDS-сервер.
+
+    Единый lifecycle: подготовка → bind с правами → listen → обслуживание →
+    снятие своего сокета. Всё под flock на `<path>.lock`, поэтому два
+    процесса не готовят путь одновременно. В finally удаляется только
+    сокет, созданный этим процессом (сверка inode).
+    """
+    Handler.gateway = gateway
+    Handler.token_agents = None
+
+    lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    server: UnixHTTPServer | None = None
+    keep = dry_run is not None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        prepare_uds(path, gid=gid, mode=mode)
+        # Права и inode пишутся в server_bind (до listen), listen — в
+        # server_activate внутри конструктора.
+        server = UnixHTTPServer(path, Handler, mode=mode, gid=gid)
+        if keep:
+            return server
+        server.serve_forever()
+        return server
+    finally:
+        if server is not None and not keep:
+            # Путь сокета не удаляем: владелец очистки — запуск (systemd
+            # ExecStartPre/ExecStopPost). unlink по пути в процессе — TOCTOU,
+            # и inode переиспользуется, поэтому сверка ino не гарантия.
+            server.server_close()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)

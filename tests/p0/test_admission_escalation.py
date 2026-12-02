@@ -31,12 +31,12 @@ def test_ops_status_requires_explicit_status(server):
     call(s, "POST", f"{API}/epishus", body={"name": "e1", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     make_grant(server[1], "o1", "o1", "ops", "epishu/e1", ["get", "update"])
     status, _ = call(s, "PUT", f"{API}/epishus/e1/status",
-                     body={"status": {"phase": "Ready"}}, actor="o1")
+                     body={"status": {"observedGeneration": 1}}, actor="o1")
     assert status == 403
     make_grant(server[1], "o2", "o2", "ops", "epishu/e1", ["get", "status"])
     status, body = call(s, "PUT", f"{API}/epishus/e1/status",
-                        body={"status": {"phase": "Ready"}}, actor="o2")
-    assert status == 200 and body["status"]["phase"] == "Ready"
+                        body={"status": {"observedGeneration": 1}}, actor="o2")
+    assert status == 200 and body["status"]["observedGeneration"] == 1
 
 
 def test_escalation_attempt_is_audited(server):

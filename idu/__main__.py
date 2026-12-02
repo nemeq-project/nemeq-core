@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 
 from .authz import CapdFileAuthorizer
@@ -13,7 +14,7 @@ from .grant import load_public_key
 from .config import GatewayConfig, load_config
 from .gateway import Gateway
 from .quota import Quota, QuotaStore
-from .server import serve
+from .server import serve, serve_uds
 from .transport import UrllibTransport
 
 
@@ -63,6 +64,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--capd", default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8711)
+    parser.add_argument(
+        "--uds",
+        default=None,
+        help="Unix domain socket path (proto profile, APP §4.2a); overrides --host/--port",
+    )
+    parser.add_argument(
+        "--uds-gid",
+        type=int,
+        default=None,
+        help="group id owning the UDS (default: NEMEQ_IDU_UDS_GID)",
+    )
+    parser.add_argument(
+        "--uds-mode",
+        default="0660",
+        help="UDS permissions in octal (default 0660)",
+    )
     parser.add_argument("--check", action="store_true", help="проверить конфиг и выйти")
     args = parser.parse_args(argv)
 
@@ -83,6 +100,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     gateway = build(config, args.capd)
+    if args.uds:
+        gid = args.uds_gid
+        if gid is None:
+            env_gid = os.environ.get("NEMEQ_IDU_UDS_GID", "")
+            gid = int(env_gid) if env_gid.strip() else None
+        mode = int(args.uds_mode, 8)
+        print(f"llm-gateway on unix://{args.uds} mode={mode:04o} gid={gid}", file=sys.stderr)
+        # SIGTERM → graceful exit: сокет снимается в finally serve_uds (T8.1).
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        serve_uds(gateway, args.uds, gid=gid, mode=mode)
+        return 0
     print(f"llm-gateway on http://{args.host}:{args.port}", file=sys.stderr)
     serve(gateway, host=args.host, port=args.port)
     return 0

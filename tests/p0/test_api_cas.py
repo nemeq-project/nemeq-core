@@ -30,8 +30,8 @@ def test_status_subresource(server):
     call(s, "POST", f"{API}/epishus",
          body={"name": "o", "spec": {"ziRef": "z", "suRef": "s"}})
     status, body = call(s, "PUT", f"{API}/epishus/o/status",
-                        body={"status": {"phase": "Ready"}})
-    assert status == 200 and body["status"]["phase"] == "Ready"
+                        body={"status": {"observedGeneration": 1}})
+    assert status == 200 and body["status"]["observedGeneration"] == 1
     call(s, "POST", f"{API}/zis",
          body={"name": "z1", "spec": {"image": "i", "digest": "d"}})
     status, body = call(s, "PUT", f"{API}/zis/z1/status", body={"status": {}})

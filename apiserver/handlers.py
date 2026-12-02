@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 from .errors import Problem
@@ -17,6 +20,7 @@ from .authz import (
 )
 from .pagination import page_list
 from .watchpage import page_events
+from massaru.staging import ACTIVE_PHASES, STOPPED_PHASES, staged_package_present, staging_lock
 
 
 def _resource_version(body: dict) -> str | None:
@@ -34,10 +38,93 @@ class ConflictError(Exception):
 
 
 class Api:
-    def __init__(self, store: Any, grants_provider: Any) -> None:
+    def __init__(
+        self,
+        store: Any,
+        grants_provider: Any,
+        staging_root: str | Path | None = None,
+    ) -> None:
         self.store = store
         self.grants_provider = grants_provider
+        self.staging_root = Path(staging_root) if staging_root else None
         self._deny_seq: int = 0
+
+    def _staging_guard(self):
+        """Server-side lock shared with ``nqctl staging remove/gc``.
+
+        Epishu link creation/update/delete is the operation that makes a
+        package referenced.  It must hold the same filesystem lock as the
+        staging snapshot + deletion; a CLI-only lock cannot close that race.
+        """
+        if self.staging_root is None:
+            return nullcontext()
+        return staging_lock(self.staging_root)
+
+    @staticmethod
+    def _check_reinstall(old: dict[str, Any], new_spec: dict[str, Any]) -> tuple[int, str, str] | None:
+        """Server-side install policy for a digest change on an Epishu."""
+        old_spec = old.get("spec") or {}
+        old_pkg = bool(old_spec.get("packageRef")) and bool(old_spec.get("packageDigest"))
+        new_pkg = bool(new_spec.get("packageRef")) and bool(new_spec.get("packageDigest"))
+        old_rev = old_spec.get("packageRevision", 1)
+        new_rev = new_spec.get("packageRevision", 1)
+        if not isinstance(old_rev, int) or isinstance(old_rev, bool):
+            old_rev = 1
+        if not isinstance(new_rev, int) or isinstance(new_rev, bool):
+            return 422, "Invalid", "packageRevision must be int"
+        if old_pkg != new_pkg:
+            return 422, "SpecTypeChange", (
+                "legacy zi/su and package-backed Epishu are not interchangeable "
+                "via update; delete/recreate"
+            )
+        if not old_pkg and not new_pkg:
+            if new_rev != old_rev:
+                return 422, "RevisionChangeWithoutPackage", (
+                    "packageRevision cannot change without a package change"
+                )
+            return None
+        old_digest = old_spec.get("packageDigest")
+        new_digest = new_spec.get("packageDigest")
+        if old_digest == new_digest:
+            if new_rev != old_rev:
+                return 422, "RevisionChangeWithoutPackage", (
+                    "packageRevision cannot change without a package change"
+                )
+            return None
+        phase = (old.get("status") or {}).get("phase")
+        if phase in ACTIVE_PHASES:
+            return 409, "ReinstallRequiresStop", (
+                f"cannot change package on {phase} Epishu"
+            )
+        if phase not in STOPPED_PHASES:
+            return 409, "StateUnknown", f"cannot safely reinstall in phase {phase!r}"
+        if new_rev != old_rev + 1:
+            return 422, "PackageRevisionMustIncrease", (
+                f"packageRevision must be exactly {old_rev + 1}"
+            )
+        return None
+
+    def _require_staged(self, spec: dict[str, Any]) -> None:
+        """Inside the staging lock: the referenced digest must still exist.
+
+        GC/remove cannot delete it until we release the lock; after our
+        store.put() the reference protects it from the next GC snapshot.
+        """
+        if self.staging_root is None:
+            return
+        digest = spec.get("packageDigest") or spec.get("package_digest")
+        if not digest:
+            if os.environ.get("NEMEQ_STAGING_REQUIRE_DIGEST") == "1":
+                raise Problem(
+                    409, "PackageNotStaged",
+                    "Epishu has no packageDigest; staging cannot be verified",
+                )
+            return
+        if not staged_package_present(self.staging_root, str(digest)):
+            raise Problem(
+                409, "PackageNotStaged",
+                f"package digest {digest!r} is not staged",
+            )
 
     def _get_kind(self, plural: str) -> str:
         if plural not in RESOURCES:
@@ -96,18 +183,33 @@ class Api:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
-        try:
-            stored = self.store.put(key_for(plural, name),
-                                    {"name": name, "spec": decision.spec,
-                                     "status": validated.get("status") or {}},
-                                    expected_rev=0)
-        except (ConflictError, Exception) as exc:
-            # T4.1: duplicate → 409 Conflict
-            cls_name = type(exc).__name__
-            if cls_name in ("ConflictError", "StoreBusy"):
-                raise Problem(409, "Conflict",
-                              f"{kind}/{name} already exists") from exc
-            raise
+        if kind == "Epishu":
+            if decision.spec.get("packageRevision", 1) != 1:
+                raise Problem(
+                    422, "PackageRevisionMustStartAtOne",
+                    "packageRevision must be 1 on create",
+                )
+            if validated.get("status"):
+                raise Problem(
+                    422, "ProtectedStatusField",
+                    "Epishu status is controller-owned and cannot be set on create",
+                )
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            if kind == "Epishu":
+                self._require_staged(decision.spec)
+            try:
+                stored = self.store.put(key_for(plural, name),
+                                        {"name": name, "spec": decision.spec,
+                                         "status": {}},
+                                        expected_rev=0)
+            except Exception as exc:  # noqa: BLE001 - классифицируем ниже
+                # T4.1: дубликат → 409 Conflict
+                cls_name = type(exc).__name__
+                if cls_name in ("ConflictError", "StoreBusy"):
+                    raise Problem(409, "Conflict",
+                                  f"{kind}/{name} already exists") from exc
+                raise
         # T4.1: enriched lifecycle audit на успешный create
         self._store_audit_lifecycle(plural, name, "create", actor, decision.spec,
                                     stored.get("resourceVersion"))
@@ -130,17 +232,37 @@ class Api:
             self.audit_deny(plural, name, "update", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
-        try:
-            stored = self.store.put(key_for(plural, name),
-                                    {"name": name, "spec": decision.spec,
-                                     "status": old.get("status") or {}},
-                                    expected_rev=_resource_version(body))
-        except (ConflictError, Exception) as exc:
-            cls_name = type(exc).__name__
-            if cls_name in ("ConflictError", "StoreBusy"):
-                raise Problem(409, "Conflict",
-                              f"{kind}/{name} concurrent update") from exc
-            raise
+        rv = _resource_version(body)
+        if kind == "Epishu" and not rv:
+            raise Problem(
+                422, "ResourceVersionRequired",
+                "Epishu update requires metadata.resourceVersion (CAS)",
+            )
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            if kind == "Epishu":
+                current = self.store.get(key_for(plural, name))
+                if current is None:
+                    raise Problem(404, "NotFound", f"{kind}/{name} not found")
+                policy = self._check_reinstall(current, decision.spec)
+                if policy is not None:
+                    status, reason, detail = policy
+                    raise Problem(status, reason, detail)
+                self._require_staged(decision.spec)
+                old_status = current.get("status") or {}
+            else:
+                old_status = old.get("status") or {}
+            try:
+                stored = self.store.put(key_for(plural, name),
+                                        {"name": name, "spec": decision.spec,
+                                         "status": old_status},
+                                        expected_rev=rv)
+            except Exception as exc:  # noqa: BLE001 - классифицируем ниже
+                cls_name = type(exc).__name__
+                if cls_name in ("ConflictError", "StoreBusy"):
+                    raise Problem(409, "Conflict",
+                                  f"{kind}/{name} concurrent update") from exc
+                raise
         # T4.1: enriched lifecycle audit на успешный update
         self._store_audit_lifecycle(plural, name, "update", actor, decision.spec,
                                     stored.get("resourceVersion"))
@@ -161,9 +283,19 @@ class Api:
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", "status not visible")
         new_status = body.get("status", {})
-        stored = self.store.put(key, {"name": name, "spec": old.get("spec") or {},
-                                       "status": new_status},
-                                expected_rev=_resource_version(body))
+        if not isinstance(new_status, dict):
+            raise Problem(422, "Invalid", "status must be an object")
+        if kind == "Epishu" and ("packageDigest" in new_status or "phase" in new_status):
+            raise Problem(
+                422, "ProtectedStatusField",
+                "status.phase/packageDigest are controller-owned; "
+                "phase changes must go through the controller, not status API",
+            )
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            stored = self.store.put(key, {"name": name, "spec": old.get("spec") or {},
+                                           "status": new_status},
+                                    expected_rev=_resource_version(body))
         return status_envelope(kind, stored)
 
     def delete(self, plural: str, name: str, expected_rv: str | None = None, actor: str = "") -> dict:
@@ -176,7 +308,9 @@ class Api:
             self.audit_deny(plural, name, "delete", actor, 403, "Forbidden",
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
-        self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
+        guard = self._staging_guard() if kind == "Epishu" else nullcontext()
+        with guard:
+            self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
         # T4.1: enriched lifecycle audit на успешный delete
         rv = old.get("resourceVersion") if old else None
         self._store_audit_lifecycle(plural, name, "delete", actor, spec, rv)
