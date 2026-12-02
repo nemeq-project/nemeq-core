@@ -29,15 +29,19 @@ class _Handler(BaseHTTPRequestHandler):
             "actor": self.headers.get("X-Nemeq-Actor"),
             "grant": self.headers.get("X-Nemeq-Grant"),
         }
-        if getattr(self.server, "stale_nonzero", False):
-            self.server.status = 410 if body["params"].get("fromRev", 0) else 200
-        response = self.server.response
+        method = body["method"]
+        response = getattr(self.server, "responses", {}).get(
+            method, self.server.response
+        )
+        status = getattr(self.server, "statuses", {}).get(
+            method, getattr(self.server, "status", 200)
+        )
         data = json.dumps(response).encode()
         framed = MCP_HEADER + len(data).to_bytes(4, "big") + data
         if getattr(self.server, "trailing", False):
             framed += b"junk"
         self.server.calls = getattr(self.server, "calls", 0) + 1
-        self.send_response(getattr(self.server, "status", 200))
+        self.send_response(status)
         self.send_header("Content-Type", "application/nemeq-mcp")
         self.send_header("Content-Length", str(len(framed)))
         self.end_headers()
@@ -49,12 +53,16 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 def _serve(path: Path, response=None, *, status=200, trailing=False,
-           stale_nonzero=False):
+           stale_nonzero=False, responses=None, statuses=None):
+    if path.exists():
+        path.unlink()
     srv = _Server(str(path), _Handler)
     srv.response = response or {}
     srv.status = status
     srv.trailing = trailing
     srv.stale_nonzero = stale_nonzero
+    srv.responses = responses or {}
+    srv.statuses = statuses or {}
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     return srv
@@ -105,10 +113,6 @@ def test_watch_410_is_typed_and_relisted(tmp_path: Path) -> None:
         client = McpDataClient(str(path))
         with pytest.raises(StaleRevisionError):
             client.watch(from_rev=99)
-        srv.stale_nonzero = True
-        items, cursor, relisted = watch_or_relist(client, from_rev=99)
-        assert items == [{"name": "a"}]
-        assert cursor == 0 and relisted is True
     finally:
         srv.shutdown(); srv.server_close()
 
@@ -134,3 +138,56 @@ def test_claim_same_generation_is_idempotent(tmp_path: Path) -> None:
         srv.shutdown(); srv.server_close()
     assert first == second
     assert srv.calls == 1
+
+
+def test_410_relist_uses_snapshot_not_watch(tmp_path: Path) -> None:
+    path = tmp_path / "mcp.sock"
+    srv = _serve(
+        path,
+        responses={
+            "epishu.watch": {"items": [{"name": "a"}]},
+            "epishu.list": {"items": [{"name": "a"}, {"name": "b"}]},
+        },
+        statuses={"epishu.watch": 410, "epishu.list": 200},
+    )
+    try:
+        client = McpDataClient(str(path))
+        items, cursor, relisted = watch_or_relist(client, from_rev=99)
+    finally:
+        srv.shutdown(); srv.server_close()
+    assert relisted is True
+    assert cursor == 0
+    assert [item["name"] for item in items] == ["a", "b"]
+
+
+def test_claim_returns_actual_object_and_rejects_invalid(tmp_path: Path) -> None:
+    path = tmp_path / "mcp.sock"
+    claim_obj = {
+        "spec": {"ziRef": "z", "suRef": "s"},
+        "status": {"phase": "Ready"},
+        "resourceVersion": "7-abc",
+    }
+    srv = _serve(
+        path,
+        responses={"epishu.claim": claim_obj},
+        statuses={"epishu.claim": 200},
+    )
+    try:
+        client = McpDataClient(str(path))
+        first = client.claim("golem", epoch=1, generation=2)
+        second = client.claim("golem", epoch=1, generation=2)
+    finally:
+        srv.shutdown(); srv.server_close()
+    assert first == second == claim_obj
+    assert srv.calls == 1
+
+    srv = _serve(
+        path,
+        responses={"epishu.claim": {"error": "forbidden"}},
+        statuses={"epishu.claim": 403},
+    )
+    try:
+        with pytest.raises(McpError):
+            McpDataClient(str(path)).claim("other", epoch=1, generation=2)
+    finally:
+        srv.shutdown(); srv.server_close()
