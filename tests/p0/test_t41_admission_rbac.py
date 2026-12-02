@@ -75,10 +75,12 @@ class TestSelfGrantEnforced:
         """Self-grant при нескольких grants через API-путь.
 
         Server fixture: admin-grant (subject=root) уже есть.
-        Создаём grant для alice → store: [admin, alice].
-        root может создать Zi bob (root ≠ bob) → 200.
-        alice не может создать Zi alice (self-grant) → 403.
-        alice может создать Zi bob (alice ≠ bob) → 200.
+        Создаём grant для alice -> store: [admin, alice].
+
+        Сценарии:
+        - alice создаёт Zi "alice" (self-grant: grant subject=alice == Zi name=alice) -> 403
+        - root создаёт Zi "alice" (root != alice, чужой principal) -> 200
+        - alice создаёт Zi "charlie" (alice != charlie, чужой principal) -> 200
         """
         s = server[0]
         # Создаём grant для alice
@@ -86,25 +88,25 @@ class TestSelfGrantEnforced:
              body={"name": "g-alice", "spec": {"subject": "alice", "role": "ops",
                                                 "scope": "*", "verbs": ["create", "get", "list", "watch"]}},
              actor="root")
-        # root может создать Zi bob (root ≠ bob) → 200
+        # alice создаёт Zi "alice" (self-grant: grant subject=alice == Zi name=alice) -> 403
         status, body = call(s, "POST", f"{API}/zis",
-                            body={"name": "bob", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64,
-                                                          "subject": "bob"}},
-                            actor="root")
-        assert status in (200, 201)
-        # alice может создать Zi bob (alice ≠ bob) → 200
-        status, body = call(s, "POST", f"{API}/zis",
-                            body={"name": "bob", "spec": {"image": "busybox", "digest": "sha256:" + "b"*64,
-                                                          "subject": "bob"}},
-                            actor="alice")
-        assert status == 409  # duplicate
-        # alice не может создать Zi alice (self-grant: grant subject=alice, Zi name=alice)
-        status, body = call(s, "POST", f"{API}/zis",
-                            body={"name": "alice", "spec": {"image": "busybox", "digest": "sha256:" + "c"*64,
+                            body={"name": "alice", "spec": {"image": "busybox", "digest": "sha256:" + "a"*64,
                                                             "subject": "alice"}},
                             actor="alice")
         assert status == 403
         assert body["reason"] == "Forbidden"
+        # root создаёт Zi "alice" (root != alice, чужой principal) -> 200
+        status, body = call(s, "POST", f"{API}/zis",
+                            body={"name": "alice", "spec": {"image": "busybox", "digest": "sha256:" + "b"*64,
+                                                            "subject": "alice"}},
+                            actor="root")
+        assert status in (200, 201)
+        # alice создаёт Zi "charlie" (alice != charlie, чужой principal) -> 200
+        status, body = call(s, "POST", f"{API}/zis",
+                            body={"name": "charlie", "spec": {"image": "busybox", "digest": "sha256:" + "c"*64,
+                                                              "subject": "charlie"}},
+                            actor="alice")
+        assert status in (200, 201)
 
     def test_admit_no_grants_no_self_grant(self):
         """Нет grants → RBAC deny (не self-grant)."""
