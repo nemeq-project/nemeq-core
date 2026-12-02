@@ -108,6 +108,9 @@ class Api:
                 raise Problem(409, "Conflict",
                               f"{kind}/{name} already exists") from exc
             raise
+        # T4.1: enriched lifecycle audit на успешный create
+        self._store_audit_lifecycle(plural, name, "create", actor, decision.spec,
+                                    stored.get("resourceVersion"))
         return to_envelope(kind, stored)
 
     def update(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -138,6 +141,9 @@ class Api:
                 raise Problem(409, "Conflict",
                               f"{kind}/{name} concurrent update") from exc
             raise
+        # T4.1: enriched lifecycle audit на успешный update
+        self._store_audit_lifecycle(plural, name, "update", actor, decision.spec,
+                                    stored.get("resourceVersion"))
         return to_envelope(kind, stored)
 
     def replace_status(self, plural: str, name: str, body: dict, actor: str = "") -> dict:
@@ -171,6 +177,8 @@ class Api:
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
         self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
+        # T4.1: enriched lifecycle audit на успешный delete
+        self._store_audit_lifecycle(plural, name, "delete", actor, spec, None)
         return {"status": "deleted"}
 
     def watch(self, plural: str, from_rev: int, limit: int = 100,
@@ -203,15 +211,13 @@ class Api:
                                   "status": status, "reason": reason, "detail": detail}}
         self.store.put(key, payload)
 
-    # T4.1: enriched lifecycle audit
-    def audit_lifecycle(self, plural: str, name: str, verb: str, actor: str,
-                        status: int, reason: str, detail: str,
-                        spec: dict[str, Any],
-                        resource_version: str | None = None) -> None:
+    # T4.1: enriched lifecycle audit (store helper)
+    def _store_audit_lifecycle(self, plural: str, name: str, verb: str, actor: str,
+                               spec: dict[str, Any],
+                               resource_version: str | None = None) -> None:
         kind = RESOURCES.get(plural, plural)
-        audit_entry = audit_lifecycle(kind, name, verb, actor, status, reason, detail,
+        audit_entry = audit_lifecycle(kind, name, verb, actor, 200, "OK", "",
                                        spec, resource_version)
-        # Используем префикс lc- чтобы не конфликтовать с deny-записями
         key = f"audits/lc-{self._deny_seq}"
         self._deny_seq += 1
         self.store.put(key, {"lifecycle": audit_entry})
