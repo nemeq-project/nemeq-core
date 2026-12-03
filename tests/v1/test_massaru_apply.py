@@ -11,8 +11,8 @@ class Client:
     def __init__(self):
         self.calls = []
 
-    def set_observed(self, epishu, *, phase, observed_generation, epoch, resource_version):
-        self.calls.append((epishu, phase, observed_generation, epoch, resource_version))
+    def set_observed(self, epishu, *, phase, observed_generation, epoch, resourceVersion):
+        self.calls.append((epishu, phase, observed_generation, epoch, resourceVersion))
         return {}
 
 

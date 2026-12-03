@@ -35,7 +35,7 @@ def apply_plan(name: str, plan: ReconcilePlan, client: StatusClient, *,
             client.set_observed(
                 name, phase=status["phase"],
                 observed_generation=action.status.observed_generation,
-                epoch=epoch, resource_version=resource_version,
+                epoch=epoch, resourceVersion=resource_version,
             )
             applied.append("UpdateStatus")
         elif isinstance(action, Reject):
