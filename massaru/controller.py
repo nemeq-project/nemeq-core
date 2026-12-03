@@ -35,7 +35,8 @@ class Controller:
     cursor: int = 1
 
     def _reconcile_item(self, item: dict[str, Any]) -> ReconcilePlan:
-        name = item.get("id") or item.get("name")
+        # watch-изменения несут epishu_id, снапшот list — id.
+        name = item.get("id") or item.get("epishu_id") or item.get("name")
         if not isinstance(name, str) or not name:
             raise ControllerError("invalid epishu id")
         generation = item.get("generation")
