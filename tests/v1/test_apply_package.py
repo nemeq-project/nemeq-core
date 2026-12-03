@@ -117,8 +117,16 @@ def test_cli_apply_new_digest_on_active_is_rejected(
 def test_cli_apply_new_digest_on_stopped_bumps_revision(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import nqctl.commands as commands
+
     manifest, root, digest = package(tmp_path)
     monkeypatch.setenv("NEMEQ_STAGING_ROOT", str(tmp_path / "staging"))
+    revisions = []
+    original = commands.materialize_package
+    def wrapped(*args, **kwargs):
+        revisions.append(kwargs.get("package_revision"))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(commands, "materialize_package", wrapped)
     client = ConflictClient("Done")
     code, _ = cmd_apply(
         client, manifest.read_text(encoding="utf-8"),
@@ -127,6 +135,7 @@ def test_cli_apply_new_digest_on_stopped_bumps_revision(
     assert code == 200
     assert client.replaced["spec"]["packageRevision"] == 2
     assert client.replaced["spec"]["packageDigest"] == digest
+    assert revisions[-1] == 2
 
 
 def test_cmd_apply_uses_materialized_tree(
