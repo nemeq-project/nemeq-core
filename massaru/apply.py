@@ -21,7 +21,8 @@ class ApplyResult:
 
 
 def apply_plan(name: str, plan: ReconcilePlan, client: StatusClient, *,
-               epoch: int = 0, resource_version: int = 0) -> ApplyResult:
+               epoch: int = 0, resource_version: int = 0,
+               generation: int | None = None) -> ApplyResult:
     """Apply status actions; return filesystem actions for the executor.
 
     No side effects other than ``set_observed``; layout/materialization are
@@ -32,9 +33,13 @@ def apply_plan(name: str, plan: ReconcilePlan, client: StatusClient, *,
     for action in plan.actions:
         if isinstance(action, UpdateStatus):
             status = asdict(action.status)
+            observed = action.status.observed_generation
+            # Ready: мы реально наблюдали это поколение spec.
+            if generation is not None and status["phase"] == "Ready":
+                observed = generation
             client.set_observed(
                 name, phase=status["phase"],
-                observed_generation=action.status.observed_generation,
+                observed_generation=observed,
                 epoch=epoch, resourceVersion=resource_version,
             )
             applied.append("UpdateStatus")
