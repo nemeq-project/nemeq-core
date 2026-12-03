@@ -5,8 +5,11 @@
   - клиент из nemeq-core (massaru.mcp_client.McpDataClient)
 
 Запуск:
-    PYTHONPATH=/opt/nemeq-proto/nemeq-core:/root/nemeq-harness/src \
+    PYTHONPATH=$(pwd):$NEMEQ_HARNESS_SRC \
       pytest tests/integration/test_epishu_e2e.py -v
+
+    Где NEMEQ_HARNESS_SRC — путь к nemeq-harness/src (дефолт: ../nemeq-harness/src
+    от __file__).
 
 Критерий: если сломать 410-путь в сервере — тест краснеет.
 """
@@ -15,26 +18,49 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
+from pathlib import Path
 
 import pytest
 
-# Убедимся, что оба репозитория в PYTHONPATH
-sys.path.insert(0, "/opt/nemeq-proto/nemeq-core")
-sys.path.insert(0, "/root/nemeq-harness/src")
+# ── Путь к harness: env > relative to __file__ > skip ────────────────────────
+
+_HARNESS_SRC = os.environ.get(
+    "NEMEQ_HARNESS_SRC",
+    str(Path(__file__).resolve().parents[1] / "nemeq-harness" / "src"),
+)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))  # core root
+
+# Проверка: harness доступен?
+try:
+    # Проверяем через importlib, не бросая ImportError
+    import importlib.util
+    _spec = importlib.util.find_spec("nemeq_harness", [_HARNESS_SRC])
+    _harness_found = _spec is not None
+except (ImportError, ModuleNotFoundError):
+    _harness_found = False
+
+pytestmark = pytest.mark.skipif(
+    not _harness_found,
+    reason=f"harness not found: NEMEQ_HARNESS_SRC={_HARNESS_SRC}",
+)
+
+# Добавляем harness в path если найден
+if _harness_found:
+    sys.path.insert(0, _HARNESS_SRC)
 
 # Клиент из CORE
 from massaru.mcp_client import McpDataClient, MCPClientError
 
-# Handlers из HARNESS
-from nemeq_harness.epishu import EpishuStore, EpishuStaleGenerationError
-from nemeq_harness.mcp_server import (
-    MCPUnixServer,
-    MCPHandler,
-    epishu_store_set,
-    _UID_TO_ACTOR,
-    ALLOWED_UIDS,
-)
+# Handlers из HARNESS (загружаем лениво — после pytestmark)
+if _harness_found:
+    from nemeq_harness.epishu import EpishuStore, EpishuStaleGenerationError
+    from nemeq_harness.mcp_server import (
+        MCPUnixServer,
+        MCPHandler,
+        epishu_store_set,
+        _UID_TO_ACTOR,
+        ALLOWED_UIDS,
+    )
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
