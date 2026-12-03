@@ -315,15 +315,18 @@ def materialize_package(
     dest: Path,
     *,
     expected_digest: str | None = None,
-    package_revision: int | None = None,
+    package_revision: int = 1,
 ) -> str:
     """Copy verified package files to ``dest`` atomically; return digest."""
+    if not isinstance(package_revision, int) or isinstance(package_revision, bool) or package_revision < 1:
+        raise BadPackage("package_revision must be int >= 1")
     digest, validated = load_package(manifest, source, expected_digest=expected_digest)
     files = scan_package(source)
     dest = Path(dest)
     marker = dest.parent / f".{dest.name}.package-digest"
+    rev_marker = dest.parent / f".{dest.name}.package-revision"
     if dest.exists():
-        if not marker.is_file():
+        if not marker.is_file() or not rev_marker.is_file():
             # Crash between marker and directory rename, or an older layout:
             # rebuild instead of rejecting the unmarked directory.
             _remove_materialized(dest)
@@ -332,9 +335,11 @@ def materialize_package(
         else:
             try:
                 recorded = marker.read_text(encoding="utf-8").strip()
-            except OSError:
-                recorded = ""
-            if recorded == digest and _materialized_digest(dest, validated) == digest:
+                recorded_rev = int(rev_marker.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                recorded, recorded_rev = "", 0
+            if (recorded == digest and recorded_rev == package_revision
+                    and _materialized_digest(dest, validated) == digest):
                 return digest
             raise BadPackage(f"destination exists but does not verify: {dest}")
     parent = dest.parent
@@ -364,14 +369,18 @@ def materialize_package(
                 os.chmod(os.path.join(root, name), 0o755)
         os.chmod(tmp, 0o755)
         marker_tmp = dest.parent / f".{dest.name}.marker-{uuid.uuid4().hex}"
+        rev_tmp = dest.parent / f".{dest.name}.rev-{uuid.uuid4().hex}"
         marker_tmp.write_text(digest + "\n", encoding="utf-8")
+        rev_tmp.write_text(f"{package_revision}\n", encoding="utf-8")
         try:
-            # Marker first: a crash before the directory rename leaves no
-            # destination; a crash after it always sees the marker.
+            # Both markers first: a crash before the directory rename leaves
+            # no destination; a crash after it sees both markers.
             os.replace(marker_tmp, marker)
+            os.replace(rev_tmp, rev_marker)
             marker_published = True
         except Exception:
             marker_tmp.unlink(missing_ok=True)
+            rev_tmp.unlink(missing_ok=True)
             raise
         os.replace(tmp, dest)
         published = True
@@ -385,12 +394,14 @@ def materialize_package(
             _remove_materialized(dest)
             try:
                 marker.unlink()
+                rev_marker.unlink()
             except OSError:
                 pass
         elif marker_published:
             # Stale marker without a destination; the next call will rebuild.
             try:
                 marker.unlink()
+                rev_marker.unlink()
             except OSError:
                 pass
         for root, dirs, _files in os.walk(tmp):

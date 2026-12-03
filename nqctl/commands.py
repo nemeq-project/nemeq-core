@@ -132,7 +132,10 @@ def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
     holder = Path(tempfile.mkdtemp(prefix=".materialize-", dir=root))
     materialized = holder / "pkg"
     try:
-        actual = materialize_package(manifest, source, materialized)
+        actual = materialize_package(
+            manifest, source, materialized,
+            package_revision=int(validated.get("packageRevision", 1)),
+        )
         if actual != loaded_digest:
             raise PackageError("materialized digest differs from loaded package")
         # Staging consumes the verified materialization, not the mutable
