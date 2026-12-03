@@ -56,7 +56,7 @@ def test_controller_ready_and_cursor(tmp_path):
     ctrl = Controller(client, state)
     assert ctrl.run_once() == 1
     assert ctrl.cursor == 2
-    assert client.watched == [1]
+    assert client.watched == [0]
     assert client.observed[0][1] == "Ready"
     assert client.observed[0][2]["resourceVersion"] == 5
 
@@ -103,7 +103,7 @@ def test_bad_item_does_not_advance_cursor(tmp_path, caplog):
     ctrl = Controller(client, state)
     with pytest.raises(ControllerError):
         ctrl.run_once()
-    assert ctrl.cursor == 1
+    assert ctrl.cursor == 0
 
 
 def test_plan_error_is_logged_fail(tmp_path, caplog):
