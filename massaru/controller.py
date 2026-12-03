@@ -61,7 +61,8 @@ class Controller:
         rv = claimed.get("resourceVersion")
         if not isinstance(rv, int) or isinstance(rv, bool) or rv < 1:
             raise ControllerError(f"claim {name!r} has no valid resourceVersion")
-        apply_plan(name, plan, self.client, epoch=epoch, resource_version=rv)
+        apply_plan(name, plan, self.client, epoch=epoch, resource_version=rv,
+                   generation=generation)
         if plan.error:
             log.error("FAIL reconcile %s code=%s", name, plan.error)
         return plan

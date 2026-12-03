@@ -292,3 +292,35 @@ def test_controller_processes_real_watch_change(real_epishu_server, tmp_path):
     # Повтор не падает; watch inclusive, поэтому последнее изменение
     # может обрабатываться повторно (бэклог: cursor+1/exclusive).
     assert ctrl.run_once() >= 1
+
+
+def test_controller_ready_with_package_sets_observed_generation(
+        real_epishu_server, tmp_path):
+    """Package-backed объект: run_once → Ready и observed_generation=1.
+
+    Регрессия: observed_generation оставался 0, reconcile не считал
+    поколение наблюдённым и повторял план.
+    """
+    path, store = real_epishu_server
+    client = McpDataClient(path)
+
+    from massaru.awilu_package import load_package, materialize_package
+    from massaru.layout import epishu_dir
+
+    src = tmp_path / "src"; src.mkdir(); (src / "p.md").write_text("x")
+    manifest = {"schema_version": "1.0", "id": "pkg", "prompt": "p.md",
+                "tools": [], "limits": {"context": 10, "output": 10}}
+    digest, _ = load_package(manifest, src)
+    state = tmp_path / "state"
+    dest = epishu_dir(state, "pkg") / "materialized"
+    materialize_package(manifest, src, dest, package_revision=1)
+
+    client.create("pkg", {"packageRef": "pkg", "packageDigest": digest,
+                          "packageRevision": 1, "kind": "awilu", "readOnly": True})
+    from massaru.controller import Controller
+    ctrl = Controller(client, state)
+    assert ctrl.run_once() == 1
+
+    obj = store.get("pkg")
+    assert obj.status["phase"] == "Ready"
+    assert obj.status["observed_generation"] == 1
