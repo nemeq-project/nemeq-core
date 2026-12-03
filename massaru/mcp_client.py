@@ -95,12 +95,20 @@ class McpDataClient:
             raise McpError(f"MCP HTTP {response.status}")
         return _decode(raw)
 
-    def watch(self, *, from_rev: int = 0, limit: int = 100) -> list[dict[str, Any]]:
-        result = self.call("epishu.watch", {"fromRev": from_rev, "limit": limit})
-        items = result.get("items")
-        if not isinstance(items, list):
-            raise McpError("watch response missing items")
-        return items
+    def watch(self, *, revision: int = 1,
+              count: int = 100) -> tuple[list[dict[str, Any]], int]:
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+            raise McpError("revision must be int >= 1")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise McpError("count must be int >= 1")
+        result = self.call("epishu.watch", {"revision": revision, "count": count})
+        changes = result.get("changes")
+        new_rev = result.get("revision")
+        if not isinstance(changes, list):
+            raise McpError("watch response missing changes")
+        if not isinstance(new_rev, int) or isinstance(new_rev, bool) or new_rev < 0:
+            raise McpError("watch response missing revision")
+        return changes, new_rev
 
     def list(self) -> tuple[list[dict[str, Any]], int]:
         result = self.call("epishu.list", {})
@@ -112,29 +120,32 @@ class McpDataClient:
             raise McpError("list response missing revision")
         return items, revision
 
-    def claim(self, name: str, *, epoch: int, generation: int) -> dict[str, Any]:
-        key = (name, epoch, generation)
+    def claim(self, epishu: str, *, generation: int) -> dict[str, Any]:
+        key = (epishu, generation)
         if key in self._claims:
             return self._claims[key]
         result = self.call("epishu.claim", {
-            "name": name, "epoch": epoch, "generation": generation,
+            "epishu": epishu, "generation": generation,
         })
         self._claims[key] = result
         return result
 
-    def set_observed(self, name: str, status: dict[str, Any], *,
-                     observed_generation: int) -> dict[str, Any]:
+    def set_observed(self, epishu: str, *, phase: str,
+                     observed_generation: int, epoch: int,
+                     resource_version: int) -> dict[str, Any]:
         return self.call("epishu.set_observed", {
-            "name": name, "status": status,
-            "observedGeneration": observed_generation,
+            "epishu": epishu, "phase": phase,
+            "observed_generation": observed_generation,
+            "epoch": epoch, "resourceVersion": resource_version,
         })
 
 
-def watch_or_relist(client: McpDataClient, *, from_rev: int = 0,
-                    limit: int = 100) -> tuple[list[dict[str, Any]], int, bool]:
+def watch_or_relist(client: McpDataClient, *, revision: int = 1,
+                    count: int = 100) -> tuple[list[dict[str, Any]], int, bool]:
     """F15: 410 means unknown cursor -> full relist, never continue stale."""
     try:
-        return client.watch(from_rev=from_rev, limit=limit), from_rev, False
+        changes, new_rev = client.watch(revision=revision, count=count)
+        return changes, new_rev, False
     except StaleRevisionError:
         # watch() is incremental; a stale cursor requires a full snapshot/list
         # and its consistent revision, not cursor 0.

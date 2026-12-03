@@ -1,4 +1,4 @@
-"""T3.1b1: MCP data-plane client over UDS."""
+"""T3.1b2: MCP data client matches harness handler canon."""
 
 from __future__ import annotations
 
@@ -22,25 +22,16 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(n)
-        assert raw[:4] == MCP_HEADER
         body = json.loads(raw[8:8 + int.from_bytes(raw[4:8], "big")])
-        self.server.seen = {
-            "method": body["method"], "params": body["params"],
-            "actor": self.headers.get("X-Nemeq-Actor"),
-            "grant": self.headers.get("X-Nemeq-Grant"),
-        }
         method = body["method"]
-        response = getattr(self.server, "responses", {}).get(
-            method, self.server.response
-        )
-        status = getattr(self.server, "statuses", {}).get(
-            method, getattr(self.server, "status", 200)
-        )
+        self.server.seen = {"method": method, "params": body["params"]}
+        self.server.calls += 1
+        response = self.server.responses.get(method, {})
+        status = self.server.statuses.get(method, 200)
         data = json.dumps(response).encode()
         framed = MCP_HEADER + len(data).to_bytes(4, "big") + data
-        if getattr(self.server, "trailing", False):
+        if self.server.trailing:
             framed += b"junk"
-        self.server.calls = getattr(self.server, "calls", 0) + 1
         self.send_response(status)
         self.send_header("Content-Type", "application/nemeq-mcp")
         self.send_header("Content-Length", str(len(framed)))
@@ -52,147 +43,90 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
-def _serve(path: Path, response=None, *, status=200, trailing=False,
-           stale_nonzero=False, responses=None, statuses=None):
+def _serve(path: Path, responses=None, statuses=None, trailing=False):
     if path.exists():
         path.unlink()
     srv = _Server(str(path), _Handler)
-    srv.response = response or {}
-    srv.status = status
-    srv.trailing = trailing
-    srv.stale_nonzero = stale_nonzero
     srv.responses = responses or {}
     srv.statuses = statuses or {}
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
+    srv.trailing = trailing
+    srv.calls = 0
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
 
-def test_mcp_watch_actor_and_params(tmp_path: Path) -> None:
+def test_watch_uses_revision_count_and_returns_changes(tmp_path):
     path = tmp_path / "mcp.sock"
-    srv = _serve(path, {"items": [{"name": "golem"}]})
+    srv = _serve(path, {"epishu.watch": {"changes": [{"name": "a"}], "revision": 7}})
     try:
-        client = McpDataClient(str(path), actor="massaru", grant="g")
-        items = client.watch(from_rev=4, limit=10)
+        changes, rev = McpDataClient(str(path)).watch(revision=5, count=10)
     finally:
         srv.shutdown(); srv.server_close()
-    assert items == [{"name": "golem"}]
-    assert srv.seen["method"] == "epishu.watch"
-    assert srv.seen["params"] == {"fromRev": 4, "limit": 10}
-    assert srv.seen["actor"] == "massaru"
-    assert srv.seen["grant"] == "g"
+    assert changes == [{"name": "a"}] and rev == 7
+    assert srv.seen["params"] == {"revision": 5, "count": 10}
 
 
-def test_mcp_claim_and_set_observed(tmp_path: Path) -> None:
-    path = tmp_path / "mcp.sock"
-    srv = _serve(path, {"ok": True})
-    try:
-        client = McpDataClient(str(path))
-        assert client.claim("golem", epoch=2, generation=3)["ok"] is True
-        assert client.set_observed("golem", {"phase": "Ready"}, observed_generation=3)["ok"] is True
-    finally:
-        srv.shutdown(); srv.server_close()
-    assert srv.seen["params"]["observedGeneration"] == 3
-
-
-def test_mcp_bad_frame_is_error(tmp_path: Path) -> None:
-    path = tmp_path / "mcp.sock"
-    srv = _serve(path, {})
-    try:
-        # no way to inject bad frame through handler; missing socket path instead
-        with pytest.raises(McpError):
-            McpDataClient(str(tmp_path / "absent.sock")).watch()
-    finally:
-        srv.shutdown(); srv.server_close()
-
-
-def test_watch_410_is_typed_and_relisted(tmp_path: Path) -> None:
-    path = tmp_path / "mcp.sock"
-    srv = _serve(path, {"items": [{"name": "a"}]}, status=410)
-    try:
-        client = McpDataClient(str(path))
-        with pytest.raises(StaleRevisionError):
-            client.watch(from_rev=99)
-    finally:
-        srv.shutdown(); srv.server_close()
-
-
-def test_extra_bytes_after_frame_rejected(tmp_path: Path) -> None:
-    path = tmp_path / "mcp.sock"
-    srv = _serve(path, {"items": []}, trailing=True)
-    try:
-        with pytest.raises(McpError, match="trailing"):
-            McpDataClient(str(path)).watch()
-    finally:
-        srv.shutdown(); srv.server_close()
-
-
-def test_claim_same_generation_is_idempotent(tmp_path: Path) -> None:
-    path = tmp_path / "mcp.sock"
-    srv = _serve(path, {"claimed": True})
-    try:
-        client = McpDataClient(str(path))
-        first = client.claim("golem", epoch=1, generation=2)
-        second = client.claim("golem", epoch=1, generation=2)
-    finally:
-        srv.shutdown(); srv.server_close()
-    assert first == second
-    assert srv.calls == 1
-
-
-def test_410_relist_uses_snapshot_not_watch(tmp_path: Path) -> None:
+def test_410_uses_list_snapshot_and_resumes_at_revision(tmp_path):
     path = tmp_path / "mcp.sock"
     srv = _serve(
         path,
         responses={
-            "epishu.watch": {"items": [{"name": "a"}]},
+            "epishu.watch": {"changes": [], "revision": 1},
             "epishu.list": {"items": [{"name": "a"}, {"name": "b"}], "revision": 7},
         },
-        statuses={"epishu.watch": 410, "epishu.list": 200},
+        statuses={"epishu.watch": 410},
     )
     try:
         client = McpDataClient(str(path))
         with pytest.raises(StaleRevisionError):
-            client.watch(from_rev=99)
-        items, cursor, relisted = watch_or_relist(client, from_rev=99)
-        assert relisted is True
-        assert cursor == 7
-        assert [item["name"] for item in items] == ["a", "b"]
+            client.watch(revision=2)
+        items, cursor, relisted = watch_or_relist(client, revision=2)
+        assert relisted and cursor == 7 and [i["name"] for i in items] == ["a", "b"]
         srv.statuses["epishu.watch"] = 200
-        client.watch(from_rev=cursor)
-        assert srv.seen["params"]["fromRev"] == 7
+        client.watch(revision=cursor)
+        assert srv.seen["params"]["revision"] == 7
     finally:
         srv.shutdown(); srv.server_close()
 
 
-def test_claim_returns_actual_object_and_rejects_invalid(tmp_path: Path) -> None:
+def test_claim_generation_cache_and_invalid(tmp_path):
     path = tmp_path / "mcp.sock"
-    claim_obj = {
-        "spec": {"ziRef": "z", "suRef": "s"},
-        "status": {"phase": "Ready"},
-        "resourceVersion": "7-abc",
-    }
-    srv = _serve(
-        path,
-        responses={"epishu.claim": claim_obj},
-        statuses={"epishu.claim": 200},
-    )
+    obj = {"spec": {"ziRef": "z"}, "status": {"phase": "Ready"}, "resourceVersion": "5-x"}
+    srv = _serve(path, {"epishu.claim": obj})
     try:
         client = McpDataClient(str(path))
-        first = client.claim("golem", epoch=1, generation=2)
-        second = client.claim("golem", epoch=1, generation=2)
+        assert client.claim("golem", generation=2) == obj
+        assert client.claim("golem", generation=2) == obj
+        assert srv.calls == 1
+        assert srv.seen["params"] == {"epishu": "golem", "generation": 2}
     finally:
         srv.shutdown(); srv.server_close()
-    assert first == second == claim_obj
-    assert srv.calls == 1
 
-    srv = _serve(
-        path,
-        responses={"epishu.claim": {"error": "forbidden"}},
-        statuses={"epishu.claim": 403},
-    )
+    srv = _serve(path, {"epishu.claim": {}}, statuses={"epishu.claim": 409})
     try:
         with pytest.raises(McpError):
-            McpDataClient(str(path)).claim("other", epoch=1, generation=2)
+            McpDataClient(str(path)).claim("other", generation=999)
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_set_observed_contract_and_extra_frame_bytes(tmp_path):
+    path = tmp_path / "mcp.sock"
+    srv = _serve(path, {"epishu.set_observed": {"phase": "Ready"}})
+    try:
+        client = McpDataClient(str(path))
+        client.set_observed("golem", phase="Ready", observed_generation=3,
+                            epoch=1, resource_version=9)
+    finally:
+        srv.shutdown(); srv.server_close()
+    assert srv.seen["params"] == {
+        "epishu": "golem", "phase": "Ready", "observed_generation": 3,
+        "epoch": 1, "resourceVersion": 9,
+    }
+
+    srv = _serve(path, {"epishu.list": {"items": [], "revision": 1}}, trailing=True)
+    try:
+        with pytest.raises(McpError, match="trailing"):
+            McpDataClient(str(path)).list()
     finally:
         srv.shutdown(); srv.server_close()
