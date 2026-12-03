@@ -240,3 +240,30 @@ def test_set_observed_isolation(real_epishu_server):
     target_after = store.get("target")
     assert target_after.spec == {"type": "awilu", "model": "qwen", "custom": 42}
     assert target_after.generation == 1  # generation от update_spec, не от set_observed
+
+
+def test_create_then_watch_claim(real_epishu_server):
+    """Стык: create → watch → claim через core-клиент (живой T9.2 путь).
+
+    Проверяет, что data-plane create виден watch и пригоден для claim
+    с epoch; дубликат — 409.
+    """
+    path, store = real_epishu_server
+    client = McpDataClient(path)
+
+    obj = client.create(epishu="go", spec={"type": "awilu", "model": "m"})
+    assert obj["generation"] == 1
+    assert obj["status"]["epoch"] == 1
+    assert obj["resourceVersion"] == 1
+
+    page = client.watch(revision=1)
+    assert [c["epishu_id"] for c in page["changes"]] == ["go"]
+    assert page["revision"] == 1
+
+    claimed = client.claim(epishu="go", generation=1, epoch=3)
+    assert claimed["status"]["phase"] == "Claimed"
+    assert claimed["status"]["epoch"] == 3
+
+    with pytest.raises(MCPClientError) as exc_info:
+        client.create(epishu="go", spec={"type": "awilu"})
+    assert exc_info.value.status == 409

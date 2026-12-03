@@ -134,6 +134,15 @@ class McpDataClient:
         """Снимок всех epishu: {items: [...], revision: int}."""
         return self._request("epishu.list", {"actor": self.actor})
 
+    def create(self, epishu: str, spec: dict) -> dict:
+        """Создать epishu через data-plane: объект (generation=1, status.epoch=1).
+
+        Дубликат → MCPClientError 409.
+        """
+        return self._request("epishu.create", {
+            "actor": self.actor, "epishu": epishu, "spec": spec,
+        })
+
     def watch(self, revision: int = 1, count: int = 100) -> dict:
         """Потоковые изменения: {changes: [...], revision: int}."""
         return self._request("epishu.watch", {
