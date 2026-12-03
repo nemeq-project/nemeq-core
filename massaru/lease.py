@@ -143,6 +143,6 @@ def verify_lease(
             f"package revision {lease.package_revision} != {package_revision}"
         )
     current = time.time() if now is None else now
-    if current > lease.expiry:
+    if current >= lease.expiry:
         raise ExpiredLease("lease expired")
     return lease
