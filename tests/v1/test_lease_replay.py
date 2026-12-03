@@ -79,3 +79,44 @@ def test_stale_epoch_still_rejected(tmp_path):
     lease = _issue(svc)
     with pytest.raises(StaleEpoch):
         _verify(svc, lease, epoch=2)
+
+
+def test_concurrent_issue_same_request_id_single_lease(tmp_path):
+    """8 потоков с одним request_id → один и тот же лиз, одна запись issued."""
+    import threading
+    from massaru.lease import LeaseService, LeaseStore
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    service = LeaseService(LeaseStore(tmp_path / "leases"), Ed25519PrivateKey.generate())
+    out = []
+    lock = threading.Lock()
+
+    def worker():
+        lease = service.issue(actor="massaru", subject_key="golem", epishu="golem",
+                              session_id="s1", epoch=1, runtime_generation=1,
+                              package_revision=1, request_id="same-req")
+        with lock:
+            out.append(lease.signature)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(out) == 8
+    assert len(set(out)) == 1, "concurrent issue created different leases"
+    issued = [r for r in service.store.records() if r.get("type") == "issued"]
+    assert len(issued) == 1
+
+
+def test_records_skips_corrupted_line(tmp_path):
+    """Битая строка в журнале не роняет чтение (обрыв записи)."""
+    from massaru.lease import LeaseStore
+
+    store = LeaseStore(tmp_path / "leases")
+    store.revoke("r1", "test")
+    with store.path.open("a", encoding="utf-8") as fh:
+        fh.write('{"type": "revoked", "bad"\n')
+    recs = store.records()
+    assert any(r.get("request_id") == "r1" for r in recs)

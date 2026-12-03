@@ -9,7 +9,7 @@ import os
 import time
 from pathlib import Path
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -160,27 +160,60 @@ class LeaseStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "leases.jsonl"
 
-    def _append(self, record: dict[str, Any]) -> None:
-        line = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    # ── locking / io ────────────────────────────────────────────────────────
+    def _lock_fd(self) -> int:
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    @staticmethod
+    def _unlock_fd(fd: int) -> None:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            os.write(fd, (line + "\n").encode("utf-8"))
-            os.fsync(fd)
-        finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
             os.close(fd)
+
+    def _read_unlocked(self, fd: int) -> list[dict[str, Any]]:
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        out: list[dict[str, Any]] = []
+        for raw in b"".join(chunks).splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                # Битая/частичная строка (обрыв записи) — пропускаем,
+                # но журнал не роняем.
+                continue
+        return out
+
+    def _append_unlocked(self, fd: int, record: dict[str, Any]) -> None:
+        line = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        os.write(fd, (line + "\n").encode("utf-8"))
+        os.fsync(fd)
+
+    def _append(self, record: dict[str, Any]) -> None:
+        fd = self._lock_fd()
+        try:
+            self._append_unlocked(fd, record)
+        finally:
+            self._unlock_fd(fd)
 
     def records(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        out = []
-        with self.path.open(encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if line:
-                    out.append(json.loads(line))
-        return out
+        fd = self._lock_fd()
+        try:
+            return self._read_unlocked(fd)
+        finally:
+            self._unlock_fd(fd)
 
     def issued(self, request_id: str) -> Lease | None:
         for rec in self.records():
@@ -194,6 +227,28 @@ class LeaseStore:
 
     def revoke(self, request_id: str, reason: str = "sleep") -> None:
         self._append({"type": "revoked", "request_id": request_id, "reason": reason})
+
+    def issue(self, request_id: str, make: "Callable[[], Lease]") -> Lease:
+        """Атомарно: выдать лиз или вернуть существующий; отказ по revoked.
+
+        Вся проверка+запись под одним flock — два процесса с одним
+        request_id не создадут два разных лиза.
+        """
+        fd = self._lock_fd()
+        try:
+            recs = self._read_unlocked(fd)
+            for rec in recs:
+                if rec.get("type") == "revoked" and rec.get("request_id") == request_id:
+                    raise LeaseReplayError("request_id revoked")
+            for rec in recs:
+                if (rec.get("type") == "issued"
+                        and rec.get("lease", {}).get("request_id") == request_id):
+                    return _lease_from_dict(rec["lease"])
+            lease = make()
+            self._append_unlocked(fd, {"type": "issued", "lease": lease.to_dict()})
+            return lease
+        finally:
+            self._unlock_fd(fd)
 
 
 class LeaseReplayError(LeaseError):
@@ -210,14 +265,9 @@ class LeaseService:
         request_id = kwargs.get("request_id", "")
         if not isinstance(request_id, str) or not request_id:
             raise InvalidLease("request_id required")
-        if self.store.revoked(request_id):
-            raise LeaseReplayError("request_id revoked")
-        existing = self.store.issued(request_id)
-        if existing is not None:
-            return existing
-        lease = make_lease(self.private_key, **kwargs)
-        self.store._append({"type": "issued", "lease": lease.to_dict()})
-        return lease
+        return self.store.issue(
+            request_id, lambda: make_lease(self.private_key, **kwargs)
+        )
 
     def verify(self, lease: Lease, *, subject_key: str, epoch: int,
                runtime_generation: int, package_revision: int,
