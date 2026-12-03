@@ -315,6 +315,7 @@ def materialize_package(
     dest: Path,
     *,
     expected_digest: str | None = None,
+    package_revision: int | None = None,
 ) -> str:
     """Copy verified package files to ``dest`` atomically; return digest."""
     digest, validated = load_package(manifest, source, expected_digest=expected_digest)
