@@ -112,6 +112,12 @@ class McpDataClient:
             data = _decode(body)
             if data is None:
                 raise MCPClientError(500, "internal", "decode error")
+            if status >= 400:
+                code = data.get("code") or (
+                    "stale_revision" if status == 410 else "http_error"
+                )
+                message = data.get("error") or data.get("message") or f"HTTP {status}"
+                raise MCPClientError(status, str(code), str(message))
             if "error" in data:
                 raise MCPClientError(status, data.get("code", "unknown"), data["error"])
             return data.get("result", data)
