@@ -114,7 +114,8 @@ def _rmtree_writable(path: Path) -> None:
 
 
 def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
-                  package_dir: str | None, staging_root: str | None) -> dict:
+                  package_dir: str | None, staging_root: str | None,
+                  package_revision: int = 1) -> dict:
     try:
         manifest = load_manifest(manifest_text)
     except ManifestError as exc:
@@ -132,7 +133,10 @@ def _package_body(manifest_text: str, *, manifest_path: Path, digest: str,
     holder = Path(tempfile.mkdtemp(prefix=".materialize-", dir=root))
     materialized = holder / "pkg"
     try:
-        actual = materialize_package(manifest, source, materialized)
+        actual = materialize_package(
+            manifest, source, materialized,
+            package_revision=package_revision,
+        )
         if actual != loaded_digest:
             raise PackageError("materialized digest differs from loaded package")
         # Staging consumes the verified materialization, not the mutable
@@ -221,7 +225,17 @@ def cmd_apply(
                     old_rev = old_spec.get("packageRevision", 1)
                     if not isinstance(old_rev, int) or isinstance(old_rev, bool):
                         old_rev = 1
-                    body["spec"]["packageRevision"] = old_rev + 1
+                    target_rev = old_rev + 1
+                    if digest is not None and manifest_path is not None:
+                        body = _package_body(
+                            manifest,
+                            manifest_path=manifest_path,
+                            digest=digest,
+                            package_dir=package_dir,
+                            staging_root=staging_root,
+                            package_revision=target_rev,
+                        )
+                    body["spec"]["packageRevision"] = target_rev
                 rv = existing.get("metadata", {}).get("resourceVersion", "")
                 body["metadata"]["resourceVersion"] = rv
                 result = client.replace(plural, name, body)

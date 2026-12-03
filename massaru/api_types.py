@@ -123,6 +123,8 @@ class EpishuStatus:
     layout_path: str = ""
     zi_digest: str = ""
     su_digest: str = ""
+    package_digest: str = ""
+    package_revision: int = 0
     model: str = ""
 
 
