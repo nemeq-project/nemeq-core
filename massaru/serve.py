@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import SCHEMA
-from .controller import Controller
+from .controller import Controller, ControllerError
 from .mcp_client import MCPClientError, McpDataClient
 from .store import list_instances
 
@@ -44,44 +44,50 @@ def serve_loop(
         raise ValueError("interval must be a number")
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("interval must be finite and > 0")
-    if mcp_sock:
-        client = McpDataClient(mcp_sock)
-        controller = Controller(client, state_root)
-        if once:
-            try:
-                count = controller.run_once()
-            except (MCPClientError, ValueError) as exc:
-                log.error("serve --once failed: %s", exc)
-                return 2
-            print(json.dumps({"schema": SCHEMA, "served": True,
-                              "processed": count, "revision": controller.cursor},
-                             ensure_ascii=False, sort_keys=True), flush=True)
-            return 0
-        stop_event = stop or threading.Event()
-        while not stop_event.is_set():
-            try:
-                controller.run_once()
-            except (MCPClientError, ValueError) as exc:
-                log.error("serve loop failed: %s", exc)
-                return 2
-            stop_event.wait(interval)
-        return 0
-
-    if once:
-        print(json.dumps(snapshot(state_root), ensure_ascii=False, sort_keys=True), flush=True)
-        return 0
     stop_event = stop or threading.Event()
 
     def _term(_signum, _frame):
         stop_event.set()
 
-    old_term = signal.signal(signal.SIGTERM, _term)
-    old_int = signal.signal(signal.SIGINT, _term)
+    # SIGTERM/SIGINT должны работать в любом режиме (loop mcp и snapshot),
+    # иначе systemd stop ждёт таймаут и делает SIGKILL.
     try:
+        old_term = signal.signal(signal.SIGTERM, _term)
+        old_int = signal.signal(signal.SIGINT, _term)
+    except ValueError:  # не главный поток — обработчики не ставим
+        old_term = old_int = None
+    try:
+        if mcp_sock:
+            client = McpDataClient(mcp_sock)
+            controller = Controller(client, state_root)
+            if once:
+                try:
+                    count = controller.run_once()
+                except (MCPClientError, ValueError, ControllerError) as exc:
+                    log.error("serve --once failed: %s", exc)
+                    return 2
+                print(json.dumps({"schema": SCHEMA, "served": True,
+                                  "processed": count, "revision": controller.cursor},
+                                 ensure_ascii=False, sort_keys=True), flush=True)
+                return 0
+            while not stop_event.is_set():
+                try:
+                    controller.run_once()
+                except (MCPClientError, ValueError, ControllerError) as exc:
+                    log.error("serve loop failed: %s", exc)
+                    return 2
+                stop_event.wait(interval)
+            return 0
+
+        if once:
+            print(json.dumps(snapshot(state_root), ensure_ascii=False, sort_keys=True), flush=True)
+            return 0
         while not stop_event.is_set():
             print(json.dumps(snapshot(state_root), ensure_ascii=False, sort_keys=True), flush=True)
             stop_event.wait(interval)
+        return 0
     finally:
-        signal.signal(signal.SIGTERM, old_term)
-        signal.signal(signal.SIGINT, old_int)
-    return 0
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
+        if old_int is not None:
+            signal.signal(signal.SIGINT, old_int)

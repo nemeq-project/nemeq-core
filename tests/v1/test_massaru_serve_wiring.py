@@ -8,6 +8,7 @@ from massaru.api_types import EpishuSpec
 from massaru.awilu_package import load_package, materialize_package
 from massaru.layout import epishu_dir
 from massaru import serve
+from massaru.controller import ControllerError
 
 
 def _state(tmp_path: Path):
@@ -53,3 +54,27 @@ def test_serve_without_mcp_is_snapshot(tmp_path, capsys):
     state, _ = _state(tmp_path)
     assert serve.serve_loop(state, once=True) == 0
     assert '"served": true' in capsys.readouterr().out
+
+
+class FailingClaimClient(FakeClient):
+    def claim(self, epishu, generation, epoch=1):
+        raise ControllerError("boom in claim")
+
+
+def test_serve_once_controller_error_exits_2(tmp_path, monkeypatch):
+    """Ошибка controller (не MCPClientError) → exit 2, не трейсбек."""
+    state, spec = _state(tmp_path)
+    fake = FailingClaimClient(); fake.spec = spec
+    monkeypatch.setattr(serve, "McpDataClient", lambda _sock: fake)
+    assert serve.serve_loop(state, once=True, mcp_sock="/tmp/fake.sock") == 2
+
+
+def test_serve_loop_stops_on_stop_event(tmp_path, monkeypatch):
+    """Loop-режим завершается по stop event без единой итерации."""
+    import threading
+    state, spec = _state(tmp_path)
+    fake = FakeClient(); fake.spec = spec
+    monkeypatch.setattr(serve, "McpDataClient", lambda _sock: fake)
+    ev = threading.Event(); ev.set()
+    assert serve.serve_loop(state, interval=0.01, stop=ev, mcp_sock="/tmp/fake.sock") == 0
+    assert fake.claimed == []
