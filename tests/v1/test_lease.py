@@ -66,3 +66,22 @@ def test_expiry_and_bad_ttl():
                      runtime_generation=2, package_revision=1, now=1002.0)
     with pytest.raises(InvalidLease):
         _lease(priv, ttl_s=0)
+
+
+def test_wrong_public_key_rejected():
+    """Подпись чужим ключом → InvalidLease (не путать с tamper тела)."""
+    priv, _ = _key()
+    _, other_pub = _key()
+    lease = _lease(priv)
+    with pytest.raises(InvalidLease):
+        verify_lease(lease, other_pub, subject_key="golem", epoch=3,
+                     runtime_generation=2, package_revision=1, now=1001.0)
+
+
+def test_expiry_boundary_is_exclusive():
+    """В момент expiry лиз истёк (строгая граница)."""
+    priv, pub = _key()
+    lease = _lease(priv, ttl_s=1, now=1000.0)
+    with pytest.raises(ExpiredLease):
+        verify_lease(lease, pub, subject_key="golem", epoch=3,
+                     runtime_generation=2, package_revision=1, now=1001.0)
