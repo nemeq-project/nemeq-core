@@ -222,7 +222,7 @@ def test_materialize_crash_before_dest_rename_recovers(
 
     def fail_dest_replace(src, dst):
         calls["n"] += 1
-        if calls["n"] == 2:  # marker rename succeeded; kill before dest
+        if calls["n"] == 3:  # both markers succeeded; kill before dest
             raise OSError("injected kill")
         return real_replace(src, dst)
 
@@ -231,6 +231,7 @@ def test_materialize_crash_before_dest_rename_recovers(
         pkg.materialize_package(manifest(), root, dest)
     assert not dest.exists()
     assert not (tmp_path / f".{dest.name}.package-digest").exists()
+    assert not (tmp_path / f".{dest.name}.package-revision").exists()
 
     monkeypatch.setattr(pkg.os, "replace", real_replace)
     assert pkg.materialize_package(manifest(), root, dest).startswith("sha256:")
