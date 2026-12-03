@@ -1,0 +1,102 @@
+"""Massaru controller loop: watch → claim → observe → reconcile → apply (T3.1b2b)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from .api_types import EpishuSpec, EpishuStatus
+from .apply import ApplyResult, apply_plan
+from .mcp_client import MCPClientError, McpDataClient
+from .observe import observe_package
+from .reconcile import ObservedEpishu, ReconcilePlan, reconcile
+
+
+class ControllerClient(Protocol):
+    def watch(self, revision: int = 1, count: int = 100) -> dict[str, Any]: ...
+    def list(self) -> dict[str, Any]: ...
+    def claim(self, epishu: str, generation: int) -> dict[str, Any]: ...
+    def set_observed(self, epishu: str, phase: str, **kwargs: int) -> dict[str, Any]: ...
+
+
+@dataclass
+class Controller:
+    client: ControllerClient
+    state_root: Path
+    cursor: int = 1
+
+    def _reconcile_item(self, item: dict[str, Any]) -> ReconcilePlan | None:
+        name = item.get("id") or item.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        generation = item.get("generation")
+        if not isinstance(generation, int) or generation < 1:
+            return None
+        claimed = self.client.claim(name, generation)
+        spec_data = claimed.get("spec")
+        if not isinstance(spec_data, dict):
+            return None
+        spec = _spec_from_dict(spec_data)
+        status_data = claimed.get("status") if isinstance(claimed.get("status"), dict) else {}
+        status = _status_from_dict(status_data)
+        observed = ObservedEpishu(
+            layout_exists=True,
+            package=observe_package(self.state_root, name, spec),
+        )
+        plan = reconcile(name, spec, status, observed=observed,
+                         state_root=self.state_root)
+        epoch = status_data.get("epoch", 0)
+        if not isinstance(epoch, int):
+            epoch = 0
+        rv = claimed.get("resourceVersion", 0)
+        if not isinstance(rv, int):
+            rv = 0
+        apply_plan(name, plan, self.client, epoch=epoch, resource_version=rv)
+        return plan
+
+    def run_once(self) -> int:
+        try:
+            page = self.client.watch(revision=self.cursor, count=100)
+        except MCPClientError as exc:
+            if exc.status != 410:
+                raise
+            page = self.client.list()
+        changes = page.get("changes", page.get("items", []))
+        new_rev = page.get("revision", self.cursor)
+        if not isinstance(changes, list) or not isinstance(new_rev, int):
+            raise MCPClientError(500, "protocol", "bad watch/list page")
+        for item in changes:
+            if isinstance(item, dict):
+                self._reconcile_item(item)
+        self.cursor = new_rev
+        return len(changes)
+
+
+def _spec_from_dict(data: dict[str, Any]) -> EpishuSpec:
+    """Accept control-plane camelCase or model snake_case spec."""
+    return EpishuSpec(
+        zi_ref=str(data.get("ziRef", data.get("zi_ref", "")) or ""),
+        su_ref=str(data.get("suRef", data.get("su_ref", "")) or ""),
+        model=str(data.get("model", "") or ""),
+        quotas=data.get("quotas") if isinstance(data.get("quotas"), dict) else {},
+        kind=str(data.get("kind", "awilu") or "awilu"),
+        read_only=bool(data.get("readOnly", data.get("read_only", True))),
+        package_ref=str(data.get("packageRef", data.get("package_ref", "")) or ""),
+        package_digest=str(data.get("packageDigest", data.get("package_digest", "")) or ""),
+        package_revision=int(data.get("packageRevision", data.get("package_revision", 1)) or 1),
+    )
+
+
+def _status_from_dict(data: dict[str, Any]) -> EpishuStatus:
+    return EpishuStatus(
+        phase=str(data.get("phase", "Pending") or "Pending"),
+        node=str(data.get("node", "") or ""),
+        session_ref=data.get("session_ref") if isinstance(data.get("session_ref"), str) else data.get("sessionRef"),
+        conditions=data.get("conditions") if isinstance(data.get("conditions"), list) else [],
+        observed_generation=int(data.get("observed_generation", 0) or 0),
+        layout_path=str(data.get("layout_path", "") or ""),
+        package_digest=str(data.get("package_digest", "") or ""),
+        package_revision=int(data.get("package_revision", 0) or 0),
+        model=str(data.get("model", "") or ""),
+    )

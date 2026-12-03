@@ -1,0 +1,81 @@
+"""T3.1b2b: controller watch→claim→observe→reconcile→apply."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from massaru.api_types import EpishuSpec
+from massaru.awilu_package import load_package, materialize_package
+from massaru.controller import Controller
+from massaru.mcp_client import MCPClientError
+from massaru.layout import epishu_dir
+
+
+def _manifest():
+    return {"schema_version": "1.0", "id": "golem", "prompt": "p.md",
+            "tools": [], "limits": {"context": 10, "output": 10}}
+
+
+def _state(tmp_path: Path):
+    src = tmp_path / "src"; src.mkdir(); (src / "p.md").write_text("x")
+    manifest = _manifest(); digest, _ = load_package(manifest, src)
+    state = tmp_path / "state"
+    dest = epishu_dir(state, "golem") / "materialized"
+    materialize_package(manifest, src, dest, package_revision=1)
+    spec = {"packageRef": "golem", "packageDigest": digest, "packageRevision": 1,
+            "kind": "awilu", "readOnly": True}
+    return state, spec
+
+
+class Client:
+    def __init__(self, page, claim):
+        self.page = page; self.claim_obj = claim; self.watched = []; self.observed = []
+
+    def watch(self, revision=1, count=100):
+        self.watched.append(revision)
+        return self.page
+
+    def list(self):
+        return self.page
+
+    def claim(self, epishu, generation):
+        return self.claim_obj
+
+    def set_observed(self, epishu, phase, **kwargs):
+        self.observed.append((epishu, phase, kwargs))
+        return {}
+
+
+def test_controller_ready_and_cursor(tmp_path):
+    state, spec = _state(tmp_path)
+    page = {"changes": [{"id": "golem", "generation": 1}], "revision": 2}
+    claim = {"spec": spec, "status": {"phase": "Pending"}, "resourceVersion": 5}
+    client = Client(page, claim)
+    ctrl = Controller(client, state)
+    assert ctrl.run_once() == 1
+    assert ctrl.cursor == 2
+    assert client.watched == [1]
+    assert client.observed[0][1] == "Ready"
+    assert client.observed[0][2]["resourceVersion"] == 5
+
+
+def test_controller_410_uses_list(tmp_path):
+    state, spec = _state(tmp_path)
+    class Gone(Client):
+        def watch(self, revision=1, count=100):
+            raise MCPClientError(410, "gone", "stale")
+    page = {"items": [{"id": "golem", "generation": 1}], "revision": 7}
+    claim = {"spec": spec, "status": {}, "resourceVersion": 8}
+    client = Gone(page, claim)
+    ctrl = Controller(client, state)
+    assert ctrl.run_once() == 1
+    assert ctrl.cursor == 7
+
+
+def test_controller_bad_page_is_error(tmp_path):
+    state, _ = _state(tmp_path)
+    client = Client({"changes": "nope", "revision": 2}, {})
+    with pytest.raises(MCPClientError):
+        Controller(client, state).run_once()
