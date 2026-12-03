@@ -98,6 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument("--once", action="store_true")
     serve_parser.add_argument("--interval", type=positive_interval, default=5.0)
+    serve_parser.add_argument(
+        "--mcp-sock",
+        default=None,
+        help="MCP data-plane UDS; enables controller loop",
+    )
 
     bind_parser = subparsers.add_parser(
         "bind_model",
@@ -152,7 +157,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         from .serve import serve_loop
-        return serve_loop(state_root, once=args.once, interval=args.interval)
+        return serve_loop(
+            state_root, once=args.once, interval=args.interval,
+            mcp_sock=args.mcp_sock,
+        )
 
     if args.command in LIFECYCLE_COMMANDS:
         emit(
