@@ -24,13 +24,14 @@ def test_validate_name_rejects_bad(name):
 
 def test_validate_spec_requires_fields():
     for kind, fields in {"Zi": ("image", "digest"), "Su": ("image", "digest"),
-                         "Epishu": ("ziRef", "suRef"), "Session": ("epishuRef", "principal"),
+                         "Session": ("epishuRef", "principal"),
                          "Grant": ("subject", "role", "scope", "verbs"), "Quota": ("scope",),
                          "Model": ("provider", "modelId")}.items():
         with pytest.raises(Reject) as exc:
             validate_spec(kind, {})
         assert exc.value.status == 422
     validate_spec("Epishu", {"ziRef": "z", "suRef": "s"})
+    validate_spec("Epishu", {"packageRef": "golem", "packageDigest": "sha256:" + "a" * 64})
 
 
 def test_defaults_epishu():
@@ -82,7 +83,8 @@ def test_admit_success_returns_defaults():
     assert d.allowed is True
     assert d.status == 200
     assert d.spec.get("readOnly") is True
-    assert d.audit is None
+    assert d.audit is not None
+    assert d.audit["result"] == "allow"
 
 
 def test_admit_rejects_rbac():

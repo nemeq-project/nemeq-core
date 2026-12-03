@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -27,6 +29,12 @@ def test_soak_requires_store():
 
 
 def test_soak_rejects_tmpfs(tmp_path: Path):
+    fs = subprocess.run(
+        ["stat", "-f", "-c", "%T", "/tmp"],
+        capture_output=True, text=True, check=False,
+    )
+    if fs.returncode != 0 or fs.stdout.strip() != "tmpfs":
+        pytest.skip(f"/tmp is {fs.stdout.strip() or 'unknown'}, not tmpfs")
     result = run(
         "--profile", "A", "--duration", "1", "--store", "/tmp/soak-forbidden"
     )

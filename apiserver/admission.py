@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .resources import Reject, defaults as apply_defaults, validate_object
-from .rbac import authorize, scope_for, denies_leader_change
+from .rbac import authorize, scope_for, denies_leader_change, check_self_grant, is_model_kind, check_self_grant_all
 
 WRITE_CAPABILITIES: frozenset[str] = frozenset({"exec", "write", "shell", "mount", "network", "sink"})
 FORBIDDEN_KINDS: frozenset[str] = frozenset({"effect", "effects", "Effect"})
@@ -65,10 +65,10 @@ def check_quota(kind: str, spec: dict[str, Any], quotas: list[dict[str, Any]]) -
     return None
 
 
-# ── digest pin (T4.1) ─────────────────────────────────────────────────────────
+# ── digest pin (T4.1: enforced in admit) ─────────────────────────────────────
 
 def check_digest_pin(kind: str, spec: dict[str, Any]) -> str | None:
-    """Pакеты Zi/Su обязаны содержать digest вида <algo>:<hex>.
+    """Пакеты Zi/Su обязаны содержать digest вида <algo>:<hex>.
 
     T4.1 контракт §11.14: digest pin для пакетов.
     """
@@ -82,57 +82,14 @@ def check_digest_pin(kind: str, spec: dict[str, Any]) -> str | None:
     return None
 
 
-# ── self-grant ban (T4.1) ─────────────────────────────────────────────────────
-
-def check_self_grant(kind: str, spec: dict[str, Any], prev: dict[str, Any] | None) -> str | None:
-    """Package-объект не может self-grant себе роль.
-
-    T4.1: grant на tools выдаёт controller (не admission);
-    package-объект не может grant себе роль выше текущей.
-    """
-    if kind not in ("Zi", "Su", "Epishu", "Session"):
-        return None
-    subject = spec.get("subject")
-    if not subject:
-        return None
-    if prev is None:
-        return None
-    prev_subject = prev.get("spec", {}).get("subject")
-    if prev_subject != subject:
-        return None
-    # subject тот же — не может повышать роль (leader change already checked)
-    return None
-
-
-# ── model grant ban (T4.1) ────────────────────────────────────────────────────
-
-FORBIDDEN_GRANT_KINDS: frozenset[str] = frozenset({"Model"})
-
-
-def check_model_grant(kind: str, grants: list[dict[str, Any]],
-                      verb: str, scope: str, actor: str) -> str | None:
-    """Grant'ы не могут выдавать доступ к Model kind.
-
-    T4.1: grant на tools выдаёт controller (не admission).
-    """
-    if kind not in FORBIDDEN_GRANT_KINDS:
-        return None
-    return f"kind {kind!r} not accessible via grant"
-
-
 # ── legacy spec support (T4.1) ───────────────────────────────────────────────
 
 def _coerce_legacy(obj: object) -> dict[str, Any]:
-    """Привести legacy spec (без apiVersion/kind envelope) к нормальному виду.
-
-    T4.1: admission package/legacy spec.
-    """
+    """Привести legacy spec (без metadata envelope) к нормальному виду."""
     if not isinstance(obj, dict):
         return obj
-    # legacy: spec directly (no metadata envelope)
     if "spec" in obj and "name" in obj:
         return obj
-    # legacy: flat {name, kind, spec} — strip kind/apiVersion
     if "kind" in obj and "spec" in obj and "name" in obj:
         return {"name": obj["name"], "spec": obj["spec"]}
     return obj
@@ -141,7 +98,6 @@ def _coerce_legacy(obj: object) -> dict[str, Any]:
 # ── audit helpers (T4.1) ─────────────────────────────────────────────────────
 
 def _extract_epishu(name: str, spec: dict[str, Any], kind: str) -> str:
-    """Извлечь epishu-ref из spec или name."""
     if kind == "Epishu":
         return spec.get("_name", spec.get("name", name))
     if kind == "Session":
@@ -150,17 +106,18 @@ def _extract_epishu(name: str, spec: dict[str, Any], kind: str) -> str:
 
 
 def _extract_digest(spec: dict[str, Any], kind: str) -> str:
-    """Извлечь digest из spec для пакетов."""
     if kind in ("Zi", "Su"):
         return spec.get("digest", "")
     return ""
 
 
 def _extract_epoch(resource_version: str | None) -> str:
-    """Извлечь epoch из resourceVersion."""
+    """Извлечь epoch из resourceVersion формата 'rev-uid'."""
     if not resource_version:
         return ""
-    # resourceVersion может быть числом или строкой
+    # resourceVersion имеет вид "5-f53ba485" → epoch = "5"
+    if "-" in resource_version:
+        resource_version = resource_version.split("-")[0]
     try:
         return str(int(resource_version))
     except (ValueError, TypeError):
@@ -172,10 +129,7 @@ def _build_audit(kind: str, name: str, verb: str, actor: str,
                  spec: dict[str, Any], prev: dict[str, Any] | None,
                  resource_version: str | None = None,
                  *, include_legacy_keys: bool = False) -> dict[str, Any]:
-    """Построить audit-хэш (T4.1: actor, epishu, digest, epoch, action, result).
-    
-    include_legacy_keys=True добавляет 'verb' (совместимость) и не включает epishu/digest/epoch.
-    """
+    """Построить audit-хэш (T4.1: actor, epishu, digest, epoch, action, result)."""
     epishu = _extract_epishu(name, spec, kind)
     digest = _extract_digest(spec, kind)
     epoch = _extract_epoch(resource_version)
@@ -202,14 +156,13 @@ def deny_audit(kind: str, name: str, verb: str, actor: str, status: int,
                spec: dict[str, Any] | None = None,
                prev: dict[str, Any] | None = None,
                resource_version: str | None = None) -> dict[str, Any]:
-    """Упрощённый audit (обратная совместимость: verb+kind+name) или полный (T4.1)."""
     if spec is None:
         spec = {}
     return _build_audit(kind, name, verb, actor, status, reason, detail,
                         spec, prev, resource_version, include_legacy_keys=True)
 
 
-# ── main admit function ───────────────────────────────────────────────────────
+# ── main admit function (T4.1: checks enforced here) ─────────────────────────
 
 def admit(
     kind: str,
@@ -268,6 +221,38 @@ def admit(
                                       spec=spec),
         )
 
+    # T4.1: self-grant ban — package не может grant'ить себя
+    # Для пакетов (Zi/Su/Epishu/Session): проверяем grants текущего actor'а
+    sg_reason = None
+    if kind in ("Zi", "Su", "Epishu", "Session"):
+        sg_reason = check_self_grant_all(grants, kind, name, actor)
+    # Для Grant kind: проверяем, что subject нового grant не совпадает с subject любого существующего grant
+    if kind == "Grant" and not sg_reason:
+        new_subject = spec.get("subject")
+        if new_subject:
+            for g in grants:
+                try:
+                    if g["spec"].get("subject") == new_subject:
+                        sg_reason = f"self-grant denied: {new_subject!r} cannot grant {kind!r}"
+                        break
+                except (KeyError, TypeError):
+                    pass
+    if sg_reason:
+        return Decision(
+            allowed=False, status=403, reason="Forbidden", detail=sg_reason,
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", sg_reason,
+                                      spec=spec),
+        )
+
+    # T4.1: model grant ban — Model kind нельзя grant'ить
+    if is_model_kind(kind):
+        return Decision(
+            allowed=False, status=403, reason="Forbidden",
+            detail=f"kind {kind!r} not accessible via grant",
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden",
+                                      f"model kind denied", spec=spec),
+        )
+
     if kind == "Grant" and prev is not None:
         if denies_leader_change(prev, validated):
             return Decision(
@@ -280,5 +265,5 @@ def admit(
     spec.pop("_name", None)
     return Decision(
         allowed=True, status=200, reason="OK", detail="", spec=spec,
-        audit=None,  # backward compat: success has no audit
+        audit=_build_audit(kind, name, verb, actor, 200, "OK", "", spec, prev),
     )

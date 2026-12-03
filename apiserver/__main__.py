@@ -128,7 +128,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     store_path = resolve_store(args)
     store = Store(store_path)
-    api = Api(store, lambda: store.list("grants/")[0])
+    from massaru.staging import resolve_staging_root
+
+    staging_root = resolve_staging_root()
+    api = Api(
+        store,
+        lambda: store.list("grants/")[0],
+        staging_root=staging_root,
+    )
     identity, status = identity_snapshot()
     try:
         serve(api, host=args.host, port=args.port, openapi=build_openapi(),

@@ -48,7 +48,7 @@ def test_viewer_cannot_write(server):
     call(s, "POST", f"{API}/epishus",
          body={"name": "e1", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     status, _ = call(s, "PUT", f"{API}/epishus/e1/status",
-                     body={"status": {"phase": "Ready"}}, actor="v")
+                     body={"status": {"observedGeneration": 1}}, actor="v")
     assert status == 403
 
 
@@ -82,13 +82,15 @@ def test_ops_cannot_set_status_without_status_verb(server):
     grant(server[1], "o", "o", "ops", "epishu/one",
           verbs=["get", "list", "watch", "create", "update", "delete"])
     s = server[0]
-    call(s, "POST", f"{API}/epishus",
-         body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
+    _, created = call(s, "POST", f"{API}/epishus",
+                      body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
+    rv = created["metadata"]["resourceVersion"]
     status, _ = call(s, "PUT", f"{API}/epishus/one",
-                     body={"name": "one", "spec": {"ziRef": "z2", "suRef": "s"}}, actor="o")
+                     body={"name": "one", "metadata": {"resourceVersion": rv},
+                           "spec": {"ziRef": "z2", "suRef": "s"}}, actor="o")
     assert status == 200
     status, _ = call(s, "PUT", f"{API}/epishus/one/status",
-                     body={"status": {"phase": "Ready"}}, actor="o")
+                     body={"status": {"observedGeneration": 1}}, actor="o")
     assert status == 403
 
 
@@ -98,8 +100,8 @@ def test_status_verb_grant_allows_status(server):
     call(s, "POST", f"{API}/epishus",
          body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     status, body = call(s, "PUT", f"{API}/epishus/one/status",
-                        body={"status": {"phase": "Ready"}}, actor="s")
-    assert status == 200 and body["status"]["phase"] == "Ready"
+                        body={"status": {"observedGeneration": 1}}, actor="s")
+    assert status == 200 and body["status"]["observedGeneration"] == 1
 
 
 def test_watch_filtered_by_scope(server):
@@ -123,8 +125,8 @@ def test_denied_operation_creates_audit(server):
          body={"name": "one", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     call(s, "DELETE", f"{API}/epishus/one", actor="v")
     audits, _ = server[1].list("audits/")
-    last = sorted(audits, key=lambda x: list(x.keys()))[-1]
-    deny = last["auditDeny"]
+    deny_entries = [a for a in audits if "auditDeny" in a]
+    deny = deny_entries[-1]["auditDeny"]
     assert deny["verb"] == "delete" and deny["status"] == 403 and deny["actor"] == "v"
 
 
@@ -135,7 +137,8 @@ def test_audit_does_not_leak_name_out_of_scope(server):
          body={"name": "secret", "spec": {"ziRef": "z", "suRef": "s"}}, actor="root")
     call(s, "GET", f"{API}/epishus/secret", actor="v")
     audits, _ = server[1].list("audits/")
-    text = json.dumps(audits)
+    deny_entries = [a for a in audits if "auditDeny" in a]
+    text = json.dumps(deny_entries)
     assert "secret" not in text
 
 

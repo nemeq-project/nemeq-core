@@ -102,12 +102,15 @@ class Su(APIObject):
 
 @dataclass
 class EpishuSpec:
-    zi_ref: str
-    su_ref: str
+    zi_ref: str = ""
+    su_ref: str = ""
     model: str = ""
     quotas: dict[str, Any] = field(default_factory=dict)
     kind: str = "awilu"
     read_only: bool = True
+    package_ref: str = ""
+    package_digest: str = ""
+    package_revision: int = 1
 
 
 @dataclass

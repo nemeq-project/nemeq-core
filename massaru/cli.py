@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from typing import Any
 
@@ -35,6 +36,16 @@ def emit(payload: dict[str, Any]) -> None:
         json.dumps(payload, ensure_ascii=False, sort_keys=True),
         flush=True,
     )
+
+
+def positive_interval(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("interval must be a number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("interval must be finite and > 0")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,6 +90,14 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"{name} epishu (skeleton: not implemented)",
         )
         command_parser.add_argument("epishu_id")
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        parents=[common],
+        help="run massaru controller loop (T3.1)",
+    )
+    serve_parser.add_argument("--once", action="store_true")
+    serve_parser.add_argument("--interval", type=positive_interval, default=5.0)
 
     bind_parser = subparsers.add_parser(
         "bind_model",
@@ -130,6 +149,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         emit({"schema": SCHEMA, **payload})
         return 0
+
+    if args.command == "serve":
+        from .serve import serve_loop
+        return serve_loop(state_root, once=args.once, interval=args.interval)
 
     if args.command in LIFECYCLE_COMMANDS:
         emit(

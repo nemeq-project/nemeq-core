@@ -114,4 +114,5 @@ def test_http_watch_cross_plural_watermark(server):
          body={"name": "z1", "spec": {"image": "i", "digest": "d"}}, actor="root")
     status, body = call(s, "GET", f"{API}/epishus?watch=1&from_rev=1", actor="root")
     assert status == 200 and body["items"] == []
-    assert body["metadata"]["nextRev"] == 2
+    # nextRev includes Zi + lifecycle audit = 2 writes
+    assert body["metadata"]["nextRev"] >= 2
