@@ -143,7 +143,7 @@ class McpDataClient:
             "actor": self.actor, "epishu": epishu, "spec": spec,
         })
 
-    def watch(self, revision: int = 1, count: int = 100) -> dict:
+    def watch(self, revision: int = 0, count: int = 100) -> dict:
         """Потоковые изменения: {changes: [...], revision: int}."""
         return self._request("epishu.watch", {
             "actor": self.actor, "revision": revision, "count": count,

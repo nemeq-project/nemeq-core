@@ -22,7 +22,7 @@ log = logging.getLogger("massaru.controller")
 
 
 class ControllerClient(Protocol):
-    def watch(self, revision: int = 1, count: int = 100) -> dict[str, Any]: ...
+    def watch(self, revision: int = 0, count: int = 100) -> dict[str, Any]: ...
     def list(self) -> dict[str, Any]: ...
     def claim(self, epishu: str, generation: int) -> dict[str, Any]: ...
     def set_observed(self, epishu: str, phase: str, **kwargs: int) -> dict[str, Any]: ...
@@ -32,7 +32,7 @@ class ControllerClient(Protocol):
 class Controller:
     client: ControllerClient
     state_root: Path
-    cursor: int = 1
+    cursor: int = 0
 
     def _reconcile_item(self, item: dict[str, Any]) -> ReconcilePlan:
         # watch-изменения несут epishu_id, снапшот list — id.

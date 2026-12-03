@@ -70,12 +70,21 @@ def serve_loop(
                                   "processed": count, "revision": controller.cursor},
                                  ensure_ascii=False, sort_keys=True), flush=True)
                 return 0
+            attempt = 0
             while not stop_event.is_set():
                 try:
                     controller.run_once()
+                    attempt = 0
                 except (MCPClientError, ValueError, ControllerError) as exc:
-                    log.error("serve loop failed: %s", exc)
-                    return 2
+                    status = getattr(exc, "status", 500)
+                    if 400 <= status < 500 and status != 410:
+                        log.error("serve loop fatal: %s", exc)
+                        return 2
+                    delay = min(30.0, 1.0 * (2 ** min(attempt, 5)))
+                    log.warning("serve loop transient: %s; retry in %.1fs", exc, delay)
+                    stop_event.wait(delay)
+                    attempt += 1
+                    continue
                 stop_event.wait(interval)
             return 0
 
