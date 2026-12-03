@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -11,6 +12,13 @@ from .apply import ApplyResult, apply_plan
 from .mcp_client import MCPClientError, McpDataClient
 from .observe import observe_package
 from .reconcile import ObservedEpishu, ReconcilePlan, reconcile
+
+
+class ControllerError(Exception):
+    pass
+
+
+log = logging.getLogger("massaru.controller")
 
 
 class ControllerClient(Protocol):
@@ -26,17 +34,17 @@ class Controller:
     state_root: Path
     cursor: int = 1
 
-    def _reconcile_item(self, item: dict[str, Any]) -> ReconcilePlan | None:
+    def _reconcile_item(self, item: dict[str, Any]) -> ReconcilePlan:
         name = item.get("id") or item.get("name")
         if not isinstance(name, str) or not name:
-            return None
+            raise ControllerError("invalid epishu id")
         generation = item.get("generation")
-        if not isinstance(generation, int) or generation < 1:
-            return None
+        if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
+            raise ControllerError(f"invalid generation for {name!r}")
         claimed = self.client.claim(name, generation)
         spec_data = claimed.get("spec")
         if not isinstance(spec_data, dict):
-            return None
+            raise ControllerError(f"claim {name!r} has no spec")
         spec = _spec_from_dict(spec_data)
         status_data = claimed.get("status") if isinstance(claimed.get("status"), dict) else {}
         status = _status_from_dict(status_data)
@@ -46,13 +54,15 @@ class Controller:
         )
         plan = reconcile(name, spec, status, observed=observed,
                          state_root=self.state_root)
-        epoch = status_data.get("epoch", 0)
-        if not isinstance(epoch, int):
-            epoch = 0
-        rv = claimed.get("resourceVersion", 0)
-        if not isinstance(rv, int):
-            rv = 0
+        epoch = status_data.get("epoch")
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+            raise ControllerError(f"claim {name!r} has no valid epoch")
+        rv = claimed.get("resourceVersion")
+        if not isinstance(rv, int) or isinstance(rv, bool) or rv < 1:
+            raise ControllerError(f"claim {name!r} has no valid resourceVersion")
         apply_plan(name, plan, self.client, epoch=epoch, resource_version=rv)
+        if plan.error:
+            log.error("FAIL reconcile %s code=%s", name, plan.error)
         return plan
 
     def run_once(self) -> int:
@@ -67,8 +77,9 @@ class Controller:
         if not isinstance(changes, list) or not isinstance(new_rev, int):
             raise MCPClientError(500, "protocol", "bad watch/list page")
         for item in changes:
-            if isinstance(item, dict):
-                self._reconcile_item(item)
+            if not isinstance(item, dict):
+                raise ControllerError("watch item is not an object")
+            self._reconcile_item(item)
         self.cursor = new_rev
         return len(changes)
 

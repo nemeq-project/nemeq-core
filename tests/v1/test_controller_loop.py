@@ -8,7 +8,7 @@ import pytest
 
 from massaru.api_types import EpishuSpec
 from massaru.awilu_package import load_package, materialize_package
-from massaru.controller import Controller
+from massaru.controller import Controller, ControllerError
 from massaru.mcp_client import MCPClientError
 from massaru.layout import epishu_dir
 
@@ -51,7 +51,7 @@ class Client:
 def test_controller_ready_and_cursor(tmp_path):
     state, spec = _state(tmp_path)
     page = {"changes": [{"id": "golem", "generation": 1}], "revision": 2}
-    claim = {"spec": spec, "status": {"phase": "Pending"}, "resourceVersion": 5}
+    claim = {"spec": spec, "status": {"phase": "Pending", "epoch": 1}, "resourceVersion": 5}
     client = Client(page, claim)
     ctrl = Controller(client, state)
     assert ctrl.run_once() == 1
@@ -67,7 +67,7 @@ def test_controller_410_uses_list(tmp_path):
         def watch(self, revision=1, count=100):
             raise MCPClientError(410, "gone", "stale")
     page = {"items": [{"id": "golem", "generation": 1}], "revision": 7}
-    claim = {"spec": spec, "status": {}, "resourceVersion": 8}
+    claim = {"spec": spec, "status": {"epoch": 1}, "resourceVersion": 8}
     client = Gone(page, claim)
     ctrl = Controller(client, state)
     assert ctrl.run_once() == 1
@@ -79,3 +79,41 @@ def test_controller_bad_page_is_error(tmp_path):
     client = Client({"changes": "nope", "revision": 2}, {})
     with pytest.raises(MCPClientError):
         Controller(client, state).run_once()
+
+
+def test_missing_epoch_or_rv_fails_before_apply(tmp_path):
+    state, spec = _state(tmp_path)
+    page = {"changes": [{"id": "golem", "generation": 1}], "revision": 2}
+    for claim in (
+        {"spec": spec, "status": {}, "resourceVersion": 5},
+        {"spec": spec, "status": {"epoch": 1}},
+    ):
+        client = Client(page, claim)
+        with pytest.raises(ControllerError):
+            Controller(client, state).run_once()
+        assert client.observed == []
+
+
+def test_bad_item_does_not_advance_cursor(tmp_path, caplog):
+    state, spec = _state(tmp_path)
+    page = {"changes": [{"id": "golem", "generation": 1},
+                        {"id": "", "generation": 1}], "revision": 9}
+    claim = {"spec": spec, "status": {"epoch": 1}, "resourceVersion": 5}
+    client = Client(page, claim)
+    ctrl = Controller(client, state)
+    with pytest.raises(ControllerError):
+        ctrl.run_once()
+    assert ctrl.cursor == 1
+
+
+def test_plan_error_is_logged_fail(tmp_path, caplog):
+    import logging
+    state, spec = _state(tmp_path)
+    spec = dict(spec, packageDigest="sha256:" + "a" * 64)
+    page = {"changes": [{"id": "golem", "generation": 1}], "revision": 2}
+    claim = {"spec": spec, "status": {"epoch": 1}, "resourceVersion": 5}
+    client = Client(page, claim)
+    with caplog.at_level(logging.ERROR, logger="massaru.controller"):
+        Controller(client, state).run_once()
+    assert "FAIL reconcile" in caplog.text
+    assert "digest_mismatch" in caplog.text
