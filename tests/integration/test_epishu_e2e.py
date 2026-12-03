@@ -267,3 +267,28 @@ def test_create_then_watch_claim(real_epishu_server):
     with pytest.raises(MCPClientError) as exc_info:
         client.create(epishu="go", spec={"type": "awilu"})
     assert exc_info.value.status == 409
+
+
+def test_controller_processes_real_watch_change(real_epishu_server, tmp_path):
+    """Полный живой путь: create → watch → Controller.run_once → set_observed.
+
+    Регрессия: watch-изменение несёт epishu_id/generation, не id; контроллер
+    раньше падал invalid epishu id и уходил в рестарт-цикл.
+    """
+    path, store = real_epishu_server
+    client = McpDataClient(path)
+    client.create(epishu="go", spec={"kind": "awilu"})
+
+    from massaru.controller import Controller
+    ctrl = Controller(client, tmp_path / "state")
+    assert ctrl.run_once() == 1
+
+    obj = store.get("go")
+    # Без установленного zi-образа reconcile fail-closed: Failed/zi_missing.
+    # Главное — контроллер обработал изменение, а не упал на invalid id.
+    assert obj.status.get("phase") == "Failed"
+    assert obj.status.get("claim", {}).get("generation") == 1
+    assert ctrl.cursor >= 1
+    # Повтор не падает; watch inclusive, поэтому последнее изменение
+    # может обрабатываться повторно (бэклог: cursor+1/exclusive).
+    assert ctrl.run_once() >= 1
