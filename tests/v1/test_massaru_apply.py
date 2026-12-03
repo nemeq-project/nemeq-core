@@ -11,8 +11,8 @@ class Client:
     def __init__(self):
         self.calls = []
 
-    def set_observed(self, name, status, *, observed_generation):
-        self.calls.append((name, status, observed_generation))
+    def set_observed(self, epishu, *, phase, observed_generation, epoch, resource_version):
+        self.calls.append((epishu, phase, observed_generation, epoch, resource_version))
         return {}
 
 
@@ -23,9 +23,7 @@ def test_apply_status_only() -> None:
     result = apply_plan("golem", plan, client)
     assert result.applied == ("UpdateStatus",)
     assert result.deferred == ()
-    assert client.calls[0][0] == "golem"
-    assert client.calls[0][1]["phase"] == "Ready"
-    assert client.calls[0][2] == 7
+    assert client.calls[0] == ("golem", "Ready", 7, 0, 0)
 
 
 def test_apply_defers_layout_and_skips_reject() -> None:
