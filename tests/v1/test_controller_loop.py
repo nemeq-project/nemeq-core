@@ -117,3 +117,13 @@ def test_plan_error_is_logged_fail(tmp_path, caplog):
         Controller(client, state).run_once()
     assert "FAIL reconcile" in caplog.text
     assert "digest_mismatch" in caplog.text
+
+
+def test_epoch_zero_is_not_valid(tmp_path):
+    state, spec = _state(tmp_path)
+    page = {"changes": [{"id": "golem", "generation": 1}], "revision": 2}
+    claim = {"spec": spec, "status": {"epoch": 0}, "resourceVersion": 5}
+    client = Client(page, claim)
+    with pytest.raises(ControllerError):
+        Controller(client, state).run_once()
+    assert client.observed == []

@@ -55,7 +55,7 @@ class Controller:
         plan = reconcile(name, spec, status, observed=observed,
                          state_root=self.state_root)
         epoch = status_data.get("epoch")
-        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch <= 0:
             raise ControllerError(f"claim {name!r} has no valid epoch")
         rv = claimed.get("resourceVersion")
         if not isinstance(rv, int) or isinstance(rv, bool) or rv < 1:
