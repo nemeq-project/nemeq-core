@@ -39,11 +39,20 @@ class ImageObservation:
 
 
 @dataclass(frozen=True)
+class PackageObservation:
+    layout_ok: bool = False
+    digest: str = ""
+    revision: int = 0
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class ObservedEpishu:
     layout_exists: bool = False
     materialized: dict[str, Any] | None = None
     zi: ImageObservation | None = None
     su: ImageObservation | None = None
+    package: PackageObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +136,10 @@ def materialize_instance(
     }
 
 
+def desired_needs_update(current: EpishuStatus, desired: EpishuStatus) -> bool:
+    return desired != current
+
+
 def _failed(
     spec: EpishuSpec, code: str, message: str
 ) -> ReconcilePlan:
@@ -180,6 +193,46 @@ def reconcile(
         path = str(epishu_dir(state_root, name))
     except ValueError as exc:
         return _failed(spec, "invalid_name", str(exc))
+
+    if spec.package_ref or spec.package_digest:
+        pkg = seen.package
+        if pkg is None:
+            return _failed(spec, "package_missing", "package observation missing")
+        if pkg.error:
+            return _failed(spec, "package_error", pkg.error)
+        if not pkg.layout_ok:
+            return _failed(spec, "layout_missing", "package layout/materialized missing")
+        if pkg.digest != spec.package_digest:
+            return _failed(
+                spec, "digest_mismatch",
+                f"package digest mismatch: expected={spec.package_digest} "
+                f"actual={pkg.digest}",
+            )
+        if pkg.revision != spec.package_revision:
+            return _failed(
+                spec, "revision_mismatch",
+                f"package revision mismatch: expected={spec.package_revision} "
+                f"actual={pkg.revision}",
+            )
+        status = EpishuStatus(
+            phase="Ready",
+            node=current.node,
+            session_ref=current.session_ref,
+            conditions=[],
+            observed_generation=current.observed_generation,
+            layout_path=path,
+            package_digest=pkg.digest,
+            package_revision=pkg.revision,
+            model=spec.model,
+        )
+        actions: list[Action] = []
+        if not seen.layout_exists:
+            actions.append(EnsureLayout(name=name, path=path,
+                                        directories=tuple(STANDARD_DIRS),
+                                        files=tuple(STANDARD_FILES)))
+        if desired_needs_update(current, status):
+            actions.append(UpdateStatus(status))
+        return ReconcilePlan(actions=tuple(actions), status=status)
 
     for kind, observation in (("zi", seen.zi), ("su", seen.su)):
         if observation is None:
@@ -236,6 +289,6 @@ def reconcile(
         su_digest=seen.su.expected_digest,
         model=spec.model,
     )
-    if desired != current:
+    if desired_needs_update(current, desired):
         actions.append(UpdateStatus(desired))
     return ReconcilePlan(actions=tuple(actions), status=desired)

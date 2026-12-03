@@ -112,6 +112,12 @@ class McpDataClient:
             data = _decode(body)
             if data is None:
                 raise MCPClientError(500, "internal", "decode error")
+            if status >= 400:
+                code = data.get("code") or (
+                    "stale_revision" if status == 410 else "http_error"
+                )
+                message = data.get("error") or data.get("message") or f"HTTP {status}"
+                raise MCPClientError(status, str(code), str(message))
             if "error" in data:
                 raise MCPClientError(status, data.get("code", "unknown"), data["error"])
             return data.get("result", data)
@@ -128,16 +134,30 @@ class McpDataClient:
         """Снимок всех epishu: {items: [...], revision: int}."""
         return self._request("epishu.list", {"actor": self.actor})
 
-    def watch(self, revision: int = 1, count: int = 100) -> dict:
+    def create(self, epishu: str, spec: dict) -> dict:
+        """Создать epishu через data-plane: объект (generation=1, status.epoch=1).
+
+        Дубликат → MCPClientError 409.
+        """
+        return self._request("epishu.create", {
+            "actor": self.actor, "epishu": epishu, "spec": spec,
+        })
+
+    def watch(self, revision: int = 0, count: int = 100) -> dict:
         """Потоковые изменения: {changes: [...], revision: int}."""
         return self._request("epishu.watch", {
             "actor": self.actor, "revision": revision, "count": count,
         })
 
-    def claim(self, epishu: str, generation: int) -> dict:
-        """Взять epishu под reconcile: {status: {...}, spec: {...}}."""
+    def claim(self, epishu: str, generation: int, epoch: int = 1) -> dict:
+        """Взять epishu под reconcile: {status: {...}, spec: {...}}.
+
+        epoch (int >= 1) фиксируется в status.epoch на стороне harness;
+        контроллер проверяет его сразу после claim (T3.1b2b).
+        """
         return self._request("epishu.claim", {
             "actor": self.actor, "epishu": epishu, "generation": generation,
+            "epoch": epoch,
         })
 
     def set_observed(
