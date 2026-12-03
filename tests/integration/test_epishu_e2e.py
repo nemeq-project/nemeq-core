@@ -112,7 +112,7 @@ def real_epishu_server(tmp_path):
 def test_relist_after_410(real_epishu_server):
     """F15 relist-after-410 flow (core#42).
 
-    1. watch(revision=1) → получает изменения alpha
+    1. watch(revision=0) → получает изменения alpha
     2. 5×create → revision 1 prunes (max_history=3)
     3. watch(1) → 410 Gone
     4. list → snapshot всех объектов, revision=R
@@ -124,7 +124,7 @@ def test_relist_after_410(real_epishu_server):
 
     # 1. Создаём первый объект и watch
     store.create("alpha", {"type": "awilu", "model": "qwen"})
-    result = client.watch(revision=1)
+    result = client.watch(revision=0)
     assert len(result["changes"]) == 1
     assert result["changes"][0]["action"] == "create"
     assert result["changes"][0]["epishu_id"] == "alpha"
@@ -256,7 +256,7 @@ def test_create_then_watch_claim(real_epishu_server):
     assert obj["status"]["epoch"] == 1
     assert obj["resourceVersion"] == 1
 
-    page = client.watch(revision=1)
+    page = client.watch(revision=0)
     assert [c["epishu_id"] for c in page["changes"]] == ["go"]
     assert page["revision"] == 1
 
