@@ -79,7 +79,9 @@ class McpDataClient:
         headers = {"Content-Type": "application/nemeq-mcp", "X-Nemeq-Actor": self.actor}
         if self.grant:
             headers["X-Nemeq-Grant"] = self.grant
-        body = _encode({"method": method, "params": params or {}})
+        call_params = dict(params or {})
+        call_params["actor"] = self.actor
+        body = _encode({"method": method, "params": call_params})
         conn = _UnixHTTPConnection(self.sock, self.timeout)
         try:
             conn.request("POST", "/", body=body, headers=headers)
@@ -93,7 +95,11 @@ class McpDataClient:
             raise StaleRevisionError(f"MCP HTTP 410 for {method}")
         if response.status != 200:
             raise McpError(f"MCP HTTP {response.status}")
-        return _decode(raw)
+        payload = _decode(raw)
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise McpError("MCP response missing result object")
+        return result
 
     def watch(self, *, revision: int = 1,
               count: int = 100) -> tuple[list[dict[str, Any]], int]:

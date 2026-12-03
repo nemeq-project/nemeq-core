@@ -28,7 +28,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.calls += 1
         response = self.server.responses.get(method, {})
         status = self.server.statuses.get(method, 200)
-        data = json.dumps(response).encode()
+        data = json.dumps({"result": response} if getattr(self.server, "wrap", True) else response).encode()
         framed = MCP_HEADER + len(data).to_bytes(4, "big") + data
         if self.server.trailing:
             framed += b"junk"
@@ -43,7 +43,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
-def _serve(path: Path, responses=None, statuses=None, trailing=False):
+def _serve(path: Path, responses=None, statuses=None, trailing=False, wrap=True):
     if path.exists():
         path.unlink()
     srv = _Server(str(path), _Handler)
@@ -51,6 +51,7 @@ def _serve(path: Path, responses=None, statuses=None, trailing=False):
     srv.statuses = statuses or {}
     srv.trailing = trailing
     srv.calls = 0
+    srv.wrap = wrap
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
@@ -63,7 +64,7 @@ def test_watch_uses_revision_count_and_returns_changes(tmp_path):
     finally:
         srv.shutdown(); srv.server_close()
     assert changes == [{"name": "a"}] and rev == 7
-    assert srv.seen["params"] == {"revision": 5, "count": 10}
+    assert srv.seen["params"] == {"revision": 5, "count": 10, "actor": "massaru"}
 
 
 def test_410_uses_list_snapshot_and_resumes_at_revision(tmp_path):
@@ -98,7 +99,9 @@ def test_claim_generation_cache_and_invalid(tmp_path):
         assert client.claim("golem", generation=2) == obj
         assert client.claim("golem", generation=2) == obj
         assert srv.calls == 1
-        assert srv.seen["params"] == {"epishu": "golem", "generation": 2}
+        assert srv.seen["params"] == {
+            "epishu": "golem", "generation": 2, "actor": "massaru",
+        }
     finally:
         srv.shutdown(); srv.server_close()
 
@@ -121,12 +124,22 @@ def test_set_observed_contract_and_extra_frame_bytes(tmp_path):
         srv.shutdown(); srv.server_close()
     assert srv.seen["params"] == {
         "epishu": "golem", "phase": "Ready", "observed_generation": 3,
-        "epoch": 1, "resourceVersion": 9,
+        "epoch": 1, "resourceVersion": 9, "actor": "massaru",
     }
 
     srv = _serve(path, {"epishu.list": {"items": [], "revision": 1}}, trailing=True)
     try:
         with pytest.raises(McpError, match="trailing"):
+            McpDataClient(str(path)).list()
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_missing_result_envelope_is_protocol_error(tmp_path):
+    path = tmp_path / "mcp.sock"
+    srv = _serve(path, {"epishu.list": {"items": [], "revision": 1}}, wrap=False)
+    try:
+        with pytest.raises(McpError, match="result"):
             McpDataClient(str(path)).list()
     finally:
         srv.shutdown(); srv.server_close()
