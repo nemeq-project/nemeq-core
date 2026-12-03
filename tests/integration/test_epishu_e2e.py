@@ -182,6 +182,27 @@ def test_claim_stale_generation(real_epishu_server):
     assert result["status"]["claim"]["generation"] == 2
 
 
+def test_claim_returns_status_epoch(real_epishu_server):
+    """Стык: claim через core-клиент несёт status.epoch (T3.1b2b).
+
+    Контроллер сразу после claim требует status.epoch >= 1, иначе
+    ControllerError. Проверяем: create даёт epoch=1, claim с epoch=7
+    фиксирует 7, повторный claim с epoch=9 не перетирает зафиксированный.
+    """
+    path, store = real_epishu_server
+    client = McpDataClient(path)
+
+    store.create("ep-epoch", {"type": "awilu"})
+    assert store.get("ep-epoch").status.get("epoch") == 1
+
+    first = client.claim(epishu="ep-epoch", generation=1, epoch=7)
+    assert first["status"]["phase"] == "Claimed"
+    assert first["status"]["epoch"] == 7
+
+    repeat = client.claim(epishu="ep-epoch", generation=1, epoch=9)
+    assert repeat["status"]["epoch"] == 7
+
+
 def test_set_observed_isolation(real_epishu_server):
     """set_observed: phase меняется, spec не меняется, ДРУГОЙ объект не тронут.
 

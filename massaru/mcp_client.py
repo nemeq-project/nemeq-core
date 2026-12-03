@@ -140,10 +140,15 @@ class McpDataClient:
             "actor": self.actor, "revision": revision, "count": count,
         })
 
-    def claim(self, epishu: str, generation: int) -> dict:
-        """Взять epishu под reconcile: {status: {...}, spec: {...}}."""
+    def claim(self, epishu: str, generation: int, epoch: int = 1) -> dict:
+        """Взять epishu под reconcile: {status: {...}, spec: {...}}.
+
+        epoch (int >= 1) фиксируется в status.epoch на стороне harness;
+        контроллер проверяет его сразу после claim (T3.1b2b).
+        """
         return self._request("epishu.claim", {
             "actor": self.actor, "epishu": epishu, "generation": generation,
+            "epoch": epoch,
         })
 
     def set_observed(
