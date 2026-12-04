@@ -120,3 +120,25 @@ def test_records_skips_corrupted_line(tmp_path):
         fh.write('{"type": "revoked", "bad"\n')
     recs = store.records()
     assert any(r.get("request_id") == "r1" for r in recs)
+
+
+def test_derive_ed25519_key_deterministic():
+    from massaru.lease import _derive_ed25519_key
+    a = _derive_ed25519_key("seed")
+    assert len(a) == 32 and a == _derive_ed25519_key("seed")
+    assert a != _derive_ed25519_key("other")
+
+
+def test_revoked_lease_raises_revoked_lease(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from massaru.lease import LeaseService, LeaseStore, RevokedLease
+    import pytest as _pytest
+
+    svc = LeaseService(LeaseStore(tmp_path / "l"), Ed25519PrivateKey.generate())
+    lease = svc.issue(actor="massaru", subject_key="golem", epishu="golem",
+                      session_id="s1", epoch=1, runtime_generation=1,
+                      package_revision=1, request_id="rv-1")
+    svc.revoke("rv-1", "sleep")
+    with _pytest.raises(RevokedLease):
+        svc.verify(lease, subject_key="golem", epoch=1,
+                   runtime_generation=1, package_revision=1)

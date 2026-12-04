@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -44,6 +45,11 @@ class ExpiredLease(LeaseError):
     pass
 
 
+class RevokedLease(InvalidLease):
+    """Лиз отозван (durable journal)."""
+    pass
+
+
 @dataclass(frozen=True)
 class Lease:
     actor: str
@@ -76,6 +82,13 @@ class Lease:
         payload = self.body()
         payload["signature"] = base64.b64encode(self.signature).decode()
         return payload
+
+
+def _derive_ed25519_key(seed_text: str) -> bytes:
+    """Детерминированный 32-байтный seed из строки (тесты/деплой)."""
+    if not isinstance(seed_text, str) or not seed_text:
+        raise InvalidLease("seed must be non-empty string")
+    return hashlib.sha256(seed_text.encode("utf-8")).digest()
 
 
 def make_lease(
@@ -276,7 +289,7 @@ class LeaseService:
                      runtime_generation=runtime_generation,
                      package_revision=package_revision, now=now)
         if self.store.revoked(lease.request_id):
-            raise InvalidLease("lease revoked")
+            raise RevokedLease("lease revoked")
         if self.store.issued(lease.request_id) is None:
             raise InvalidLease("unknown request_id")
         return lease
