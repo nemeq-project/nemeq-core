@@ -226,15 +226,18 @@ class LeaseService:
 
     Args:
         store: LeaseStore (durable, восстанавливается из файлов)
-        seed: 32-байтовый Ed25519 private key bytes
+        key: Ed25519PrivateKey object (или 32-байтовый seed для конвертации)
     """
 
-    def __init__(self, store: LeaseStore, seed: bytes) -> None:
-        if not seed or len(seed) != 32:
-            raise LeaseKeyError("Ed25519 key must be 32 bytes")
+    def __init__(self, store: LeaseStore, key: bytes | Ed25519PrivateKey) -> None:
         self.store = store
         if _HAS_CRYPTO:
-            self._key = Ed25519PrivateKey.from_private_bytes(seed)
+            if isinstance(key, Ed25519PrivateKey):
+                self._key = key
+            elif len(key) == 32:
+                self._key = Ed25519PrivateKey.from_private_bytes(key)
+            else:
+                raise LeaseKeyError("Ed25519 key must be Ed25519PrivateKey or 32 bytes")
         else:
             self._key = None
 
