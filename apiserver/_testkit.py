@@ -40,6 +40,7 @@ def call(
     body: dict | None = None,
     actor: str = "root",
     raw: bytes | None = None,
+    headers_extra: dict[str, str] | None = None,
 ) -> tuple[int, dict]:
     target = srv[0] if isinstance(srv, tuple) else srv
     url = f"http://127.0.0.1:{target.server_address[1]}{path}"
@@ -51,7 +52,8 @@ def call(
         data = None
     req = urllib.request.Request(
         url, data=data, method=method,
-        headers={"Content-Type": "application/json", "X-Nemeq-Actor": actor},
+        headers={"Content-Type": "application/json", "X-Nemeq-Actor": actor,
+                 **(headers_extra or {})},
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:

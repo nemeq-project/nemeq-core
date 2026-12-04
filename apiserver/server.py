@@ -10,6 +10,7 @@ from urllib.parse import parse_qs
 from .errors import Problem, problem, from_store_error, CONTENT_TYPE
 from .routes import parse_request, Route
 from .handlers import Api
+from .bff_auth import AuthError, TokenStore, authenticate
 
 
 DEFAULT_PORT: int = 8448
@@ -105,6 +106,15 @@ class Handler(BaseHTTPRequestHandler):
         except Problem as p:
             return self._send_problem(p)
         actor = self.headers.get("X-Nemeq-Actor", "")
+        if self.server.bff_auth is not None:
+            try:
+                rec = authenticate(
+                    dict(self.headers.items()), self.server.bff_auth,
+                    kalam_id=self.server.bff_kalam_id, actor=actor,
+                )
+                actor = rec.actor
+            except AuthError as exc:
+                return self._send_problem(problem(exc.status, exc.detail or exc.reason, exc.reason))
         body: dict = {}
         if method in ("POST", "PUT"):
             length = int(self.headers.get("Content-Length", 0))
@@ -229,13 +239,17 @@ class Server(ThreadingHTTPServer):
     # Функция живого состояния стора: `rev`/`last_hash` меняются при каждой
     # записи, поэтому их нельзя кэшировать на старте (§9.3).
     store_status_fn: object = None
+    bff_auth: TokenStore | None = None
+    bff_kalam_id: str = ""
 
 
 def make_server(api: Api, host: str = "127.0.0.1", port: int | None = None,
                 openapi: dict | None = None, *,
                 identity: dict | None = None,
                 store_status: dict | None = None,
-                store_status_fn=None) -> Server:
+                store_status_fn=None,
+                bff_auth: TokenStore | None = None,
+                bff_kalam_id: str = "") -> Server:
     """Создать сервер; port=None -> DEFAULT_PORT, port=0 -> эфемерный порт.
 
     `identity`/`store_status` — снимок идентичности и состояния стора,
@@ -248,6 +262,8 @@ def make_server(api: Api, host: str = "127.0.0.1", port: int | None = None,
     srv.identity = identity or {}
     srv.store_status = store_status or {}
     srv.store_status_fn = store_status_fn
+    srv.bff_auth = bff_auth
+    srv.bff_kalam_id = bff_kalam_id
     Handler.api = api
     Handler.metrics = Metrics()
     return srv
@@ -257,11 +273,14 @@ def serve(api: Api, host: str | None = None, port: int | None = None,
           openapi: dict | None = None, *,
           identity: dict | None = None,
           store_status: dict | None = None,
-          store_status_fn=None) -> None:
+          store_status_fn=None,
+          bff_auth: TokenStore | None = None,
+          bff_kalam_id: str = "") -> None:
     """Запустить блокирующий сервер на host/port (или NEMEQ_API_HOST/port_from_env)."""
     h = host or os.environ.get("NEMEQ_API_HOST", "127.0.0.1")
     p = port_from_env() if port is None else port
     srv = make_server(api, host=h, port=p, openapi=openapi,
+                      bff_auth=bff_auth, bff_kalam_id=bff_kalam_id,
                       identity=identity, store_status=store_status,
                       store_status_fn=store_status_fn)
     print(f"listening on http://{h}:{p}", flush=True)
