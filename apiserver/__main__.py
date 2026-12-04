@@ -145,10 +145,18 @@ def main(argv: list[str] | None = None) -> int:
         lease_root=lease_root,
     )
     identity, status = identity_snapshot()
+    bff_auth = None
+    bff_kalam_id = os.environ.get("NEMEQ_BFF_KALAM_ID", "")
+    token_path = os.environ.get("NEMEQ_BFF_TOKENS", "")
+    if token_path:
+        if not bff_kalam_id:
+            raise SystemExit("NEMEQ_BFF_KALAM_ID is required with NEMEQ_BFF_TOKENS")
+        bff_auth = TokenStore.from_file(token_path)
     try:
         serve(api, host=args.host, port=args.port, openapi=build_openapi(),
               identity=identity, store_status=status,
-              store_status_fn=store_status)
+              store_status_fn=store_status,
+              bff_auth=bff_auth, bff_kalam_id=bff_kalam_id)
     finally:
         store.close()
     return 0
