@@ -8,7 +8,7 @@ ADMIN = {"name": "admin", "spec": {"subject": "root", "role": "admin", "scope": 
 
 
 def test_resources_registry():
-    assert len(RESOURCES) == 7
+    assert len(RESOURCES) == 8
     assert PLURALS == {v: k for k, v in RESOURCES.items()}
     assert STATUS_SUBRESOURCE == frozenset({"epishus", "sessions", "quotas"})
     assert key_for("epishus", "Octavia") == "epishus/octavia"

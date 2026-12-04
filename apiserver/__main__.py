@@ -130,11 +130,19 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(store_path)
     from massaru.staging import resolve_staging_root
 
+    # T4.2: lease API требует ключ; без него — fail-fast (не генерировать на лету).
+    if not os.environ.get("NEMEQ_LEASE_KEY"):
+        print("apiserver: NEMEQ_LEASE_KEY is not set (lease API requires key)",
+              file=sys.stderr, flush=True)
+        store.close()
+        return 2
+    lease_root = os.environ.get("NEMEQ_LEASE_ROOT") or str(store_path.parent)
     staging_root = resolve_staging_root()
     api = Api(
         store,
         lambda: store.list("grants/")[0],
         staging_root=staging_root,
+        lease_root=lease_root,
     )
     identity, status = identity_snapshot()
     try:

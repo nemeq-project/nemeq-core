@@ -14,6 +14,7 @@ RESOURCES: dict[str, str] = {
     "grants": "Grant",
     "quotas": "Quota",
     "models": "Model",
+    "leases": "Lease",
 }
 
 PLURALS: dict[str, str] = {v: k for k, v in RESOURCES.items()}
@@ -27,6 +28,7 @@ REQUIRED_SPEC: dict[str, tuple[str, ...]] = {
     "Grant": ("subject", "role", "scope", "verbs"),
     "Quota": ("scope",),
     "Model": ("provider", "modelId"),
+    "Lease": ("actor", "subject_key", "epishu", "session_id"),
 }
 
 GRANT_ROLES: frozenset[str] = frozenset({"admin", "admin_epishu", "ops", "viewer"})
@@ -91,6 +93,24 @@ def validate_spec(kind: str, spec: object) -> dict[str, Any]:
             continue
         if not isinstance(value, str) or not value:
             raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
+
+    if kind == "Lease":
+        leases = {}
+        for field in ("actor", "subject_key", "epishu", "session_id"):
+            value = spec.get(field)
+            if not isinstance(value, str) or not value:
+                raise Reject(422, "Invalid", f"spec.{field} must be non-empty string")
+            leases[field] = value
+        for field in ("epoch", "runtime_generation", "package_revision"):
+            value = spec.get(field)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise Reject(422, "Invalid", f"spec.{field} must be int >= 1")
+            leases[field] = value
+        ttl = spec.get("ttl_s", 300.0)
+        if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or ttl <= 0:
+            raise Reject(422, "Invalid", "spec.ttl_s must be > 0")
+        leases["ttl_s"] = ttl
+        return leases
 
     if kind == "Epishu":
         legacy = bool(spec.get("ziRef")) and bool(spec.get("suRef"))
