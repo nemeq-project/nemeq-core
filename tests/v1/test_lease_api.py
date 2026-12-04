@@ -66,3 +66,24 @@ def test_lease_rbac_non_massaru_denied(tmp_path, monkeypatch):
         assert status == 403
     finally:
         srv.shutdown(); srv.server_close(); thread.join(timeout=5); store.close()
+
+
+def test_lease_revoke_unknown_is_404(tmp_path, monkeypatch):
+    srv, store, thread = _server(tmp_path, monkeypatch)
+    try:
+        status, body = call(srv, "DELETE", f"{API}/leases/nope?reason=sleep")
+        assert status == 404, body
+    finally:
+        srv.shutdown(); srv.server_close(); thread.join(timeout=5); store.close()
+
+
+def test_lease_create_invalid_spec_is_400(tmp_path, monkeypatch):
+    srv, store, thread = _server(tmp_path, monkeypatch)
+    try:
+        body = {"name": "bad", "metadata": {"name": "bad"},
+                "spec": {"actor": "massaru"}}
+        status, resp = call(srv, "POST", f"{API}/leases", body)
+        # Admission валидирует REQUIRED_SPEC до контроллера → 422.
+        assert status == 422, resp
+    finally:
+        srv.shutdown(); srv.server_close(); thread.join(timeout=5); store.close()

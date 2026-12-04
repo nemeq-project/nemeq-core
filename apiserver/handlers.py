@@ -198,10 +198,18 @@ class Api:
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
         if kind == "Lease":
+            required = ("actor", "subject_key", "epishu", "session_id", "epoch",
+                        "runtime_generation", "package_revision")
+            missing = [f for f in required if f not in decision.spec]
+            if missing:
+                raise Problem(400, "Invalid",
+                              f"lease spec missing: {', '.join(missing)}")
             try:
                 record = self._lease_controller().issue(name, decision.spec)
             except LeaseConfigError as exc:
                 raise Problem(503, "LeaseUnavailable", str(exc)) from exc
+            except (KeyError, TypeError, ValueError) as exc:
+                raise Problem(400, "Invalid", f"invalid lease spec: {exc}") from exc
             stored = self.store.put(key_for(plural, name), record, expected_rev=0)
             self._store_audit_lifecycle(plural, name, "create", actor, decision.spec)
             return to_envelope(kind, stored)
@@ -331,6 +339,8 @@ class Api:
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
         if kind == "Lease":
+            if old is None:
+                raise Problem(404, "NotFound", f"{kind}/{name} not found")
             record = self._lease_controller().revoke(name, "sleep")
             record["status"]["resourceVersion"] = (old or {}).get("resourceVersion", "1")
             stored = self.store.put(key_for(plural, name), record,
