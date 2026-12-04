@@ -21,6 +21,7 @@ from .authz import (
 from .pagination import page_list
 from .watchpage import page_events
 from massaru.staging import ACTIVE_PHASES, STOPPED_PHASES, staged_package_present, staging_lock
+from .leases import LeaseConfigError, LeaseController
 
 
 def _resource_version(body: dict) -> str | None:
@@ -43,11 +44,24 @@ class Api:
         store: Any,
         grants_provider: Any,
         staging_root: str | Path | None = None,
+        lease_root: str | Path | None = None,
     ) -> None:
         self.store = store
         self.grants_provider = grants_provider
         self.staging_root = Path(staging_root) if staging_root else None
+        self.lease_root = Path(lease_root) if lease_root else self.staging_root
+        self._lease_ctl: LeaseController | None = None
         self._deny_seq: int = 0
+
+    def _lease_controller(self) -> LeaseController:
+        if self.lease_root is None:
+            raise Problem(503, "LeaseUnavailable", "lease storage is not configured")
+        if self._lease_ctl is None:
+            try:
+                self._lease_ctl = LeaseController(self.store, self.lease_root)
+            except LeaseConfigError as exc:
+                raise Problem(503, "LeaseUnavailable", str(exc)) from exc
+        return self._lease_ctl
 
     def _staging_guard(self):
         """Server-side lock shared with ``nqctl staging remove/gc``.
@@ -183,6 +197,14 @@ class Api:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
             raise Problem(decision.status, decision.reason, decision.detail)
+        if kind == "Lease":
+            try:
+                record = self._lease_controller().issue(name, decision.spec)
+            except LeaseConfigError as exc:
+                raise Problem(503, "LeaseUnavailable", str(exc)) from exc
+            stored = self.store.put(key_for(plural, name), record, expected_rev=0)
+            self._store_audit_lifecycle(plural, name, "create", actor, decision.spec)
+            return to_envelope(kind, stored)
         if kind == "Epishu":
             if decision.spec.get("packageRevision", 1) != 1:
                 raise Problem(
@@ -308,6 +330,13 @@ class Api:
             self.audit_deny(plural, name, "delete", actor, 403, "Forbidden",
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
+        if kind == "Lease":
+            record = self._lease_controller().revoke(name, "sleep")
+            record["status"]["resourceVersion"] = (old or {}).get("resourceVersion", "1")
+            stored = self.store.put(key_for(plural, name), record,
+                                    expected_rev=(old or {}).get("resourceVersion"))
+            self._store_audit_lifecycle(plural, name, "delete", actor, spec)
+            return to_envelope(kind, stored)
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
