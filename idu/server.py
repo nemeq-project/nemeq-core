@@ -45,6 +45,27 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             providers = sorted(self.gateway.config.providers) if self.gateway else []
             return self._json(200, {"status": "ok", "providers": providers})
+        if self.path == "/v1/catalog":
+            # Каталог для Mudu: только разрешённые провайдеры и модели.
+            # health пока «unprobed» — активные пробы появятся отдельно;
+            # не выдавать это за подтверждённую доступность.
+            models = []
+            if self.gateway is not None:
+                for provider in self.gateway.config.providers.values():
+                    if not provider.default_model:
+                        continue
+                    models.append(
+                        {
+                            "provider": provider.name,
+                            "model": provider.default_model,
+                            "context_window": provider.context_window,
+                            "price_in_per_mtok": provider.price_input_per_mtok,
+                            "price_out_per_mtok": provider.price_output_per_mtok,
+                            "health": "unprobed",
+                            "tags": list(provider.tags),
+                        }
+                    )
+            return self._json(200, {"models": models})
         if self.path == "/metrics":
             body = (self.gateway.metrics.render() if self.gateway else "").encode()
             self.send_response(200)

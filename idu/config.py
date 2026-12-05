@@ -70,6 +70,9 @@ class ProviderConfig:
     # Цена в рублях за 1M токенов; None — стоимость не считается.
     price_input_per_mtok: float | None = None
     price_output_per_mtok: float | None = None
+    # Метаданные каталога для Mudu (health-пробы отдельны).
+    context_window: int = 0
+    tags: tuple[str, ...] = ()
 
     def __repr__(self) -> str:  # pragma: no cover - тривиально
         return f"ProviderConfig(name={self.name!r}, base_url={self.base_url!r})"
@@ -128,6 +131,8 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> G
             timeout_s=float(spec.get("timeout_s", gate.get("default_timeout_s", 300.0))),
             price_input_per_mtok=spec.get("price_input_per_mtok"),
             price_output_per_mtok=spec.get("price_output_per_mtok"),
+            context_window=int(spec.get("context_window", 0)),
+            tags=tuple(str(t) for t in spec.get("tags", ())),
         )
 
     return GatewayConfig(
