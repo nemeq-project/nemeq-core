@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import math
 import signal
 import sys
@@ -71,15 +72,26 @@ def serve_loop(
                                  ensure_ascii=False, sort_keys=True), flush=True)
                 return 0
             attempt = 0
+            deterministic = 0
+            max_deterministic = int(os.environ.get("NEMEQ_SERVE_MAX_DETERMINISTIC", "10"))
             while not stop_event.is_set():
                 try:
                     controller.run_once()
                     attempt = 0
+                    deterministic = 0
                 except (MCPClientError, ValueError, ControllerError) as exc:
                     status = getattr(exc, "status", 500)
                     if 400 <= status < 500 and status != 410:
                         log.error("serve loop fatal: %s", exc)
                         return 2
+                    # ControllerError — детерминированная ошибка данных: бесконечно
+                    # ретраить нельзя, иначе баг маскируется. transport/MCP — retry.
+                    if not isinstance(exc, MCPClientError):
+                        deterministic += 1
+                        if deterministic >= max_deterministic:
+                            log.error("serve loop giving up after %d deterministic "
+                                      "errors in a row: %s", deterministic, exc)
+                            return 2
                     delay = min(30.0, 1.0 * (2 ** min(attempt, 5)))
                     log.warning("serve loop transient: %s; retry in %.1fs", exc, delay)
                     stop_event.wait(delay)
