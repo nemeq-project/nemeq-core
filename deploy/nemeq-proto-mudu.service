@@ -1,0 +1,19 @@
+[Unit]
+Description=Nemeq Mudu intelligent model gateway (Subur)
+After=nemeq-proto-idu.service
+Wants=nemeq-proto-idu.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/nemeq-proto/nemeq-core
+ExecStart=/usr/bin/python3 -m mudu --config /etc/nemeq-proto/mudu.toml
+User=nemeq-proto
+Group=nemeq-proto
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

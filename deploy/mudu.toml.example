@@ -1,0 +1,48 @@
+# Mudu: интеллектуальный шлюз моделей (Subur).
+# Ключи провайдеров здесь НЕ хранятся — только Idu.
+
+[gateway]
+port = 8713
+host = "127.0.0.1"
+default_profile = "default"
+audit_path = "/var/lib/nemeq-proto/mudu-audit.jsonl"
+
+[gateway.idu]
+uds = "/run/nemeq-proto/idu.sock"
+agent = "mudu"
+timeout_s = 120
+
+[[models]]
+provider = "deepseek"
+model = "deepseek-chat"
+context_window = 64000
+price_in_per_mtok = 0.2
+price_out_per_mtok = 0.8
+tags = ["fast", "cheap"]
+enabled = true
+
+[[models]]
+provider = "routerai"
+model = "deepseek/deepseek-v4.1-flash"
+context_window = 1000000
+price_in_per_mtok = 1.0
+price_out_per_mtok = 3.0
+tags = ["fast", "cheap", "long"]
+enabled = false   # ключ RouterAI ещё не передан
+
+[[models]]
+provider = "polza"
+model = "gpt-6-luna-pro"
+context_window = 1000000
+price_in_per_mtok = 10.0
+price_out_per_mtok = 30.0
+tags = ["strong", "censor"]
+enabled = false   # ключ Polza ещё не передан
+
+[profiles.default]
+version = 1
+
+[[profiles.default.steps]]
+id = "generate"
+tags = ["cheap"]
+min_context = 8000
