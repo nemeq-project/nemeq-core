@@ -78,3 +78,12 @@ def test_serve_loop_stops_on_stop_event(tmp_path, monkeypatch):
     ev = threading.Event(); ev.set()
     assert serve.serve_loop(state, interval=0.01, stop=ev, mcp_sock="/tmp/fake.sock") == 0
     assert fake.claimed == []
+
+
+def test_serve_loop_caps_deterministic_errors(tmp_path, monkeypatch):
+    """ControllerError подряд → exit 2 после N (не маскировать баг)."""
+    state, spec = _state(tmp_path)
+    fake = FailingClaimClient(); fake.spec = spec
+    monkeypatch.setattr(serve, "McpDataClient", lambda _sock: fake)
+    monkeypatch.setenv("NEMEQ_SERVE_MAX_DETERMINISTIC", "2")
+    assert serve.serve_loop(state, interval=0.01, mcp_sock="/tmp/fake.sock") == 2
