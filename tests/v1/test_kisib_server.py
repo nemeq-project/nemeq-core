@@ -76,3 +76,22 @@ def test_socket_roundtrip_and_shred(tmp_path):
                 c.connect(str(sock_path))
         except OSError:
             pass
+
+
+def test_main_parses_flags(tmp_path, monkeypatch):
+    """systemd ExecStart: --uds/--uid-map/--epishu-root/--keys-root."""
+    import massaru.kisib_server as srv
+    captured: dict = {}
+
+    def fake_serve(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(srv, "serve", fake_serve)
+    code = srv.main(["--uds", str(tmp_path / "k.sock"),
+                     "--uid-map", "999:massaru",
+                     "--epishu-root", str(tmp_path / "e"),
+                     "--keys-root", str(tmp_path / "k")])
+    assert code == 0
+    assert captured["sock_path"] == str(tmp_path / "k.sock")
+    assert captured["uid_map"] == {999: "massaru"}
+    assert captured["epishu_root"] == str(tmp_path / "e")
