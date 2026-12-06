@@ -1,0 +1,179 @@
+"""kisib-сервис (Subur-срез): JSON по Unix-сокету с проверкой peer uid.
+
+Протокол (одна строка JSON → одна строка JSON):
+  {"method":"init"|"put"|"get"|"list"|"delete"|"shred", "epishu":"...", ...}
+
+Права: `NEMEQ_KISIB_UID_MAP` (`uid:actor,...`), fail-closed. Без записи для
+peer uid — отказ `Denied`. Ключи/данные не логируются.
+
+Сокет: `NEMEQ_KISIB_SOCK` (по умолчанию `/run/nemeq/kisib.sock`), 0600.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from .kisib import KisibError, KisibLocked, KisibTampered, KisibVault
+
+DEFAULT_SOCK = "/run/nemeq/kisib.sock"
+MAX_REQUEST = 4 * 1024 * 1024
+
+
+class KisibDenied(Exception):
+    pass
+
+
+def parse_uid_map(raw: str) -> dict[int, str]:
+    mapping: dict[int, str] = {}
+    for pair in (raw or "").split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        uid_s, _, actor = pair.partition(":")
+        try:
+            mapping[int(uid_s.strip())] = actor.strip()
+        except ValueError as exc:
+            raise SystemExit(f"NEMEQ_KISIB_UID_MAP: invalid uid in {pair!r}") from exc
+    return mapping
+
+
+def _vault(request: dict, epishu_root: Path, keys_root: Path) -> KisibVault:
+    epishu = request.get("epishu")
+    if not isinstance(epishu, str) or not epishu:
+        raise KisibError("missing epishu")
+    return KisibVault(epishu, epishu_root, keys_root)
+
+
+def dispatch(
+    request: Any,
+    *,
+    uid: int,
+    uid_map: dict[int, str],
+    epishu_root: Path,
+    keys_root: Path,
+) -> dict:
+    """Обработать один запрос. Возвращает ответ; исключения — наверх."""
+    if uid not in uid_map:
+        raise KisibDenied(f"uid {uid} has no grant")
+    if not isinstance(request, dict):
+        raise KisibError("request must be an object")
+    method = request.get("method")
+    vault = _vault(request, epishu_root, keys_root)
+    if method == "init":
+        vault.init()
+        return {"ok": True, "epishu": request["epishu"]}
+    if method == "put":
+        key = request.get("key")
+        if not isinstance(key, str) or not key:
+            raise KisibError("missing key")
+        data = base64.b64decode(request.get("data", ""), validate=True)
+        aad = base64.b64decode(request.get("aad", ""), validate=True)
+        out = vault.put(key, data, aad=aad)
+        return {"ok": True, **out}
+    if method == "get":
+        key = request.get("key")
+        if not isinstance(key, str) or not key:
+            raise KisibError("missing key")
+        return {"ok": True, "key": key,
+                "data": base64.b64encode(vault.get(key)).decode()}
+    if method == "list":
+        return {"ok": True, "keys": vault.list()}
+    if method == "delete":
+        key = request.get("key")
+        if not isinstance(key, str) or not key:
+            raise KisibError("missing key")
+        return {"ok": True, "deleted": vault.delete(key), "key": key}
+    if method == "shred":
+        vault.shred()
+        return {"ok": True, "shredded": True}
+    raise KisibError(f"unknown method: {method!r}")
+
+
+def _peer_uid(conn: socket.socket) -> int:
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                            struct.calcsize("3i"))
+    _pid, uid, _gid = struct.unpack("3i", creds)
+    return uid
+
+
+def _serve_one(conn: socket.socket, *, uid_map: dict[int, str],
+               epishu_root: Path, keys_root: Path) -> None:
+    try:
+        uid = _peer_uid(conn)
+        raw = b""
+        while b"\n" not in raw and len(raw) < MAX_REQUEST:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+        request = json.loads(raw.split(b"\n", 1)[0])
+        try:
+            response = dispatch(request, uid=uid, uid_map=uid_map,
+                                epishu_root=epishu_root, keys_root=keys_root)
+        except KisibDenied as exc:
+            response = {"ok": False, "code": "Denied", "detail": str(exc)}
+        except KisibLocked as exc:
+            response = {"ok": False, "code": "Locked", "detail": str(exc)}
+        except KisibTampered as exc:
+            response = {"ok": False, "code": "Tampered", "detail": str(exc)}
+        except (KisibError, ValueError, KeyError) as exc:
+            response = {"ok": False, "code": "BadRequest", "detail": str(exc)}
+        conn.sendall(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+    except Exception:  # noqa: BLE001 - сервис не должен падать от одного клиента
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None,
+          epishu_root: str | Path | None = None,
+          keys_root: str | Path | None = None,
+          stop: threading.Event | None = None) -> None:
+    sock = sock_path or os.environ.get("NEMEQ_KISIB_SOCK", DEFAULT_SOCK)
+    mapping = uid_map if uid_map is not None else parse_uid_map(
+        os.environ.get("NEMEQ_KISIB_UID_MAP", "0:root,999:nemeq"))
+    if not mapping:
+        raise SystemExit("NEMEQ_KISIB_UID_MAP is empty: fail-closed")
+    root = Path(epishu_root or os.environ.get("NEMEQ_KISIB_EPISHU_ROOT",
+                str(Path.home() / ".nemeq" / "epishu")))
+    keys = Path(keys_root or os.environ.get("NEMEQ_KISIB_KEYS_ROOT",
+                str(Path.home() / ".nemeq" / "keys")))
+    path = Path(sock)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    os.chmod(path, 0o600)
+    server.listen(8)
+    print(f"kisib: listening {path}", file=sys.stderr, flush=True)
+    try:
+        while stop is None or not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                break
+            _serve_one(conn, uid_map=mapping, epishu_root=root, keys_root=keys)
+    finally:
+        server.close()
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+if __name__ == "__main__":
+    serve()
