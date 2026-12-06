@@ -50,3 +50,13 @@ def test_revoke_epishu(tmp_path):
     assert caps.revoke_epishu("e1") == 2
     assert caps.verify(a["token"], "e1", "read") is False
     assert caps.verify(b["token"], "e1", "write") is False
+
+
+def test_revoke_by_other_instance_visible(tmp_path):
+    """Отзыв через другой экземпляр (CLI) виден сервису без рестарта."""
+    path = tmp_path / "caps.jsonl"
+    service = CapabilityStore(path)
+    issued = service.issue("e1", ["read"], ttl=60)
+    cli = CapabilityStore(path)
+    assert cli.revoke(issued["cap_id"]) is True
+    assert service.verify(issued["token"], "e1", "read") is False
