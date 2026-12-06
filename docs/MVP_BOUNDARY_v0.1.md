@@ -39,14 +39,19 @@
    | ui-api (LAN) | 8455 | 200 |
 
    Прочие пути (`/health`, `/v1/health`) — 404; мониторить только `/healthz`.
-3. **In-memory lease — ограничение MVP.**
-   - `data_gateway.py:69` (`LeaseService._leases: dict`) — lease живёт в памяти процесса и **не переживает рестарт**;
-   - durable-журнал `massaru/lease.py` (`LeaseStore`, append-only `leases.jsonl`) относится к massaru, не к data-gateway;
-   - то же для ui-api: сессии/очереди в памяти (`_hosts`, `_pair_count`), на диске остаются только checkpoints; после рестарта список сессий пуст.
+3. **Lease — durable; сессии ui-api — in-memory.**
+   - data-gateway: lease **durable** — `LeaseService(key, path)` пишет JSONL-журнал
+     `issue`/`revoke` (append + fsync) и восстанавливает его на старте
+     (`nemeq-harness` PR #76; live: рестарт сохраняет `created_at`/идемпотентность,
+     revoke переживает рестарт); путь — `NEMEQ_LEASE_PATH`, дефолт рядом с `awilus_root`;
+   - massaru: `LeaseStore` (append-only `leases.jsonl`) — durable, как и раньше;
+   - ui-api: сессии/очереди в памяти (`_hosts`, `_pair_count`), на диске — только
+     checkpoints; после рестарта список сессий пуст (ограничение сохраняется).
 
 ## 4. Ограничения, которые принимаем в MVP
 
-- рестарт `ui-api`/`data-gateway` сбрасывает активные сессии/leases (checkpoints сохраняются; лимит пары освобождается `DELETE /v1/sessions/{id}`);
+- рестарт `ui-api` сбрасывает активные сессии (checkpoints сохраняются; лимит пары
+  освобождается `DELETE /v1/sessions/{id}`); lease в data-gateway рестарт переживает;
 - лимит 100 сессий на пару `(kalam, epishu)` — при превышении 429 `SessionLimit`; освобождается удалением;
 - внешний доступ к UI — только через TLS-фронт (вне MVP-стенда).
 
