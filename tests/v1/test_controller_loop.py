@@ -163,3 +163,21 @@ def test_sync_applies_listed_items(tmp_path):
     assert ctrl.sync() == 1
     assert client.observed[0][1] == "Ready"
     assert ctrl.cursor == 7
+
+
+def test_revision_reset_triggers_relist(tmp_path):
+    """После рестарта store revision падает → контроллер делает list-синк."""
+    state, spec = _state(tmp_path)
+    claim = {"spec": spec, "status": {"phase": "Claimed", "epoch": 1}, "resourceVersion": 5}
+    page = {"changes": [], "revision": 1}
+
+    class Resetting(Client):
+        def list(self):
+            return {"items": [{"id": "golem", "generation": 1}], "revision": 11}
+
+    client = Resetting(page, claim)
+    ctrl = Controller(client, state)
+    ctrl.cursor = 42
+    assert ctrl.run_once() == 1
+    assert client.observed[0][1] == "Ready"
+    assert ctrl.cursor == 11
