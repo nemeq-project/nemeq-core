@@ -281,3 +281,26 @@ def test_mudu_to_idu_http(tmp_path):
         idu.shutdown(); idu.server_close()
     finally:
         pass
+
+
+def test_metrics_endpoint(tmp_path):
+    """P2 #79: /metrics Mudu — nq_mudu_* семейства."""
+    import urllib.request
+    from mudu.gateway import Mudu as _Mudu
+    from mudu.server import serve as serve_mudu
+
+    path = tmp_path / "m.toml"
+    path.write_text(TOML, encoding="utf-8")
+    mudu = _Mudu(load_config(path), FakeTransport())
+    server = serve_mudu(mudu, host="127.0.0.1", port=0, dry_run=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = "http://%s:%s" % server.server_address[:2]
+    try:
+        with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
+            body = resp.read().decode()
+        assert resp.status == 200
+        assert "nq_mudu_up 1" in body
+        assert "nq_mudu_models" in body
+    finally:
+        server.shutdown()
+        server.server_close()
