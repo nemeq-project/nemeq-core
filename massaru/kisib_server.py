@@ -23,8 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from .kisib import KisibError, KisibLocked, KisibTampered, KisibVault
+from .kisib_caps import CapabilityStore
 
 DEFAULT_SOCK = "/run/nemeq/kisib.sock"
+_METHOD_OP = {
+    "init": "write", "put": "write", "delete": "write",
+    "get": "read", "list": "read", "shred": "shred",
+}
 MAX_REQUEST = 4 * 1024 * 1024
 
 
@@ -60,6 +65,8 @@ def dispatch(
     uid_map: dict[int, str],
     epishu_root: Path,
     keys_root: Path,
+    caps: CapabilityStore | None = None,
+    audit_path: Path | None = None,
 ) -> dict:
     """Обработать один запрос. Возвращает ответ; исключения — наверх."""
     if uid not in uid_map:
@@ -67,6 +74,27 @@ def dispatch(
     if not isinstance(request, dict):
         raise KisibError("request must be an object")
     method = request.get("method")
+    epishu = request.get("epishu")
+    op = _METHOD_OP.get(str(method))
+
+    def _audit(allowed: bool, detail: str = "") -> None:
+        if audit_path is None:
+            return
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({
+            "ts": __import__("time").time(), "uid": uid, "actor": uid_map.get(uid, ""),
+            "epishu": epishu if isinstance(epishu, str) else "", "method": method,
+            "allowed": allowed, "detail": detail,
+        }, ensure_ascii=False)
+        with audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    if caps is not None:
+        token = request.get("cap", "")
+        if op is None or not caps.verify(str(token), str(epishu), op):
+            _audit(False, "capability")
+            raise KisibDenied(f"capability required for {epishu}/{op or method}")
+    _audit(True)
     vault = _vault(request, epishu_root, keys_root)
     if method == "init":
         vault.init()
@@ -106,7 +134,9 @@ def _peer_uid(conn: socket.socket) -> int:
 
 
 def _serve_one(conn: socket.socket, *, uid_map: dict[int, str],
-               epishu_root: Path, keys_root: Path) -> None:
+               epishu_root: Path, keys_root: Path,
+               caps: CapabilityStore | None = None,
+               audit_path: Path | None = None) -> None:
     try:
         uid = _peer_uid(conn)
         raw = b""
@@ -118,7 +148,8 @@ def _serve_one(conn: socket.socket, *, uid_map: dict[int, str],
         request = json.loads(raw.split(b"\n", 1)[0])
         try:
             response = dispatch(request, uid=uid, uid_map=uid_map,
-                                epishu_root=epishu_root, keys_root=keys_root)
+                                epishu_root=epishu_root, keys_root=keys_root,
+                                caps=caps, audit_path=audit_path)
         except KisibDenied as exc:
             response = {"ok": False, "code": "Denied", "detail": str(exc)}
         except KisibLocked as exc:
@@ -145,6 +176,10 @@ def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None
     if sock_mode not in (0o600, 0o660):
         raise SystemExit(f"invalid socket mode: {oct(sock_mode)} (0600|0660)")
     sock = sock_path or os.environ.get("NEMEQ_KISIB_SOCK", DEFAULT_SOCK)
+    caps_path = os.environ.get("NEMEQ_KISIB_CAPS_PATH")
+    caps = CapabilityStore(caps_path) if caps_path else None
+    audit_env = os.environ.get("NEMEQ_KISIB_AUDIT")
+    audit = Path(audit_env) if audit_env else None
     mapping = uid_map if uid_map is not None else parse_uid_map(
         os.environ.get("NEMEQ_KISIB_UID_MAP", ""))
     if not mapping:
@@ -181,7 +216,8 @@ def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None
                 conn, _ = server.accept()
             except OSError:
                 break
-            _serve_one(conn, uid_map=mapping, epishu_root=root, keys_root=keys)
+            _serve_one(conn, uid_map=mapping, epishu_root=root, keys_root=keys,
+               caps=caps, audit_path=audit)
     finally:
         server.close()
         try:
