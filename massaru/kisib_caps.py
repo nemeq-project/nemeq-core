@@ -31,6 +31,7 @@ class CapabilityStore:
     def __init__(self, path: str | Path | None = None) -> None:
         self._path = Path(path) if path else None
         self._caps: dict[str, dict] = {}
+        self._mtime: int = -1
         if self._path is not None:
             self._load()
 
@@ -38,6 +39,10 @@ class CapabilityStore:
         assert self._path is not None
         if not self._path.exists():
             return
+        try:
+            self._mtime = self._path.stat().st_mtime_ns
+        except OSError:
+            self._mtime = -1
         for line in self._path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -52,6 +57,18 @@ class CapabilityStore:
                 if rec is not None:
                     rec["revoked"] = True
 
+    def _refresh(self) -> None:
+        """Подхватить отзывы/выдачи, сделанные другим процессом (CLI)."""
+        if self._path is None:
+            return
+        try:
+            mtime = self._path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime != self._mtime:
+            self._caps.clear()
+            self._load()
+
     def _persist(self, item: dict) -> None:
         if self._path is None:
             return
@@ -60,6 +77,10 @@ class CapabilityStore:
             fh.write(json.dumps(item, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        try:
+            self._mtime = self._path.stat().st_mtime_ns
+        except OSError:
+            pass
 
     def issue(self, epishu: str, ops: list[str] | tuple[str, ...], ttl: int = 3600,
               actor: str = "") -> dict:
@@ -84,6 +105,7 @@ class CapabilityStore:
     def verify(self, token: str, epishu: str, op: str) -> bool:
         if not token:
             return False
+        self._refresh()
         digest = _hash(token)
         now = time.time()
         for rec in self._caps.values():
