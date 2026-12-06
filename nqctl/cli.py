@@ -122,12 +122,76 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
                      help="with remove --force: audit reason")
     stg.set_defaults(local_staging=True, action_name="staging")
 
+    kisib = sub.add_parser("kisib", help="kisib vault (zikru-su, encrypted at rest)")
+    kisib.add_argument("epishu")
+    kisib.add_argument("action", choices=("init", "put", "get", "list", "delete", "shred"))
+    kisib.add_argument("--key")
+    kisib.add_argument("--data", help="plaintext for put (UTF-8)")
+    kisib.add_argument("--aad", default="")
+    kisib.add_argument("--epishu-root")
+    kisib.add_argument("--keys-root")
+    kisib.set_defaults(local_kisib=True)
+
     watch = sub.add_parser("watch", help="watch objects")
     watch.add_argument("kind")
     watch.add_argument("--from-rev", type=int, default=0)
     watch.add_argument("--limit", type=int, default=100)
     watch.set_defaults(remote_api=True, action="watch")
     return parser
+
+
+def _kisib_roots(args: argparse.Namespace) -> tuple[Path, Path]:
+    from massaru.layout import resolve_all
+
+    epishu_root = Path(args.epishu_root) if args.epishu_root else Path(resolve_all().store).parent / "epishu"
+    keys_root = Path(args.keys_root) if args.keys_root else Path.home() / ".nemeq" / "keys"
+    return epishu_root, keys_root
+
+
+def _kisib(args: argparse.Namespace) -> int:
+    """kisib CLI: exit codes 40–49 (VAULT_v0.1 §7)."""
+    from massaru.kisib import KisibError, KisibLocked, KisibTampered, KisibVault
+
+    epishu_root, keys_root = _kisib_roots(args)
+    vault = KisibVault(args.epishu, epishu_root, keys_root)
+    try:
+        if args.action == "init":
+            vault.init()
+            print(json.dumps({"ok": True, "epishu": args.epishu, "vault": str(vault.root)}))
+        elif args.action == "put":
+            if not args.key:
+                print(json.dumps({"title": "Invalid", "detail": "--key is required"}))
+                return 40
+            data = args.data if args.data is not None else sys.stdin.buffer.read()
+            out = vault.put(args.key, data.encode("utf-8") if isinstance(data, str) else data,
+                            aad=args.aad.encode())
+            print(json.dumps(out, ensure_ascii=False))
+        elif args.action == "get":
+            if not args.key:
+                print(json.dumps({"title": "Invalid", "detail": "--key is required"}))
+                return 40
+            sys.stdout.buffer.write(vault.get(args.key))
+            sys.stdout.buffer.write(b"\n")
+        elif args.action == "list":
+            print(json.dumps(vault.list(), ensure_ascii=False))
+        elif args.action == "delete":
+            if not args.key:
+                print(json.dumps({"title": "Invalid", "detail": "--key is required"}))
+                return 40
+            print(json.dumps({"deleted": vault.delete(args.key), "key": args.key}))
+        elif args.action == "shred":
+            vault.shred()
+            print(json.dumps({"ok": True, "epishu": args.epishu, "shredded": True}))
+        return 0
+    except KisibLocked as exc:
+        print(json.dumps({"title": "Locked", "detail": str(exc)}))
+        return 41
+    except KisibTampered as exc:
+        print(json.dumps({"title": "Tampered", "detail": str(exc)}))
+        return 42
+    except KisibError as exc:
+        print(json.dumps({"title": "KisibError", "detail": str(exc)}))
+        return 40
 
 
 def _remote(args: argparse.Namespace) -> int:
@@ -191,6 +255,8 @@ def _all_epishus(client: Client) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
+    if getattr(args, "local_kisib", False):
+        return _kisib(args)
     if getattr(args, "local_staging", False):
         try:
             root = staging_mod.resolve_staging_root(args.root)
