@@ -4,12 +4,23 @@ from apiserver._testkit import API, call, server  # noqa: F401
 
 def test_cas_conflict(server):
     s = server[0]
-    status, _ = call(s, "POST", f"{API}/epishus",
-                     body={"name": "o", "spec": {"ziRef": "z", "suRef": "s"}})
+    status, created = call(s, "POST", f"{API}/epishus",
+                           body={"name": "o", "spec": {"ziRef": "z", "suRef": "s"}})
     assert status == 201
+    # неразборчивый rv — конфликт
     status, body = call(s, "PUT", f"{API}/epishus/o",
                         body={"name": "o", "spec": {"ziRef": "z", "suRef": "s"},
                               "metadata": {"resourceVersion": "1-bogus"}})
+    assert status == 409 and body["reason"] == "Conflict"
+    # устаревший, но валидный rv — тоже конфликт (P6: expected_rev нельзя игнорировать)
+    stale = created["metadata"]["resourceVersion"]
+    status, updated = call(s, "PUT", f"{API}/epishus/o",
+                           body={"name": "o", "spec": {"ziRef": "z2", "suRef": "s"},
+                                 "metadata": {"resourceVersion": stale}})
+    assert status == 200
+    status, body = call(s, "PUT", f"{API}/epishus/o",
+                        body={"name": "o", "spec": {"ziRef": "z3", "suRef": "s"},
+                              "metadata": {"resourceVersion": stale}})
     assert status == 409 and body["reason"] == "Conflict"
 
 

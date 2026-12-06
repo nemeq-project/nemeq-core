@@ -19,7 +19,8 @@ def _run_pytest(root: Path, test: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
-        [sys.executable, "-m", "pytest", test, "-q", "-x", "--no-header"],
+        [sys.executable, "-m", "pytest", test, "-q", "-x", "--no-header",
+         "--basetemp=/tmp/pt-mut"],
         cwd=str(root), capture_output=True, text=True,
         timeout=180, env=env, check=False,
     )
@@ -65,7 +66,7 @@ MUTANTS: list[tuple[str, str, str, str, str, str]] = [
      "        self.store.put(key, payload)", "        return None"),
     ("P6", "cas_expected_rev_ignored", "apiserver/handlers.py",
      "tests/p0/test_api_cas.py::test_cas_conflict",
-     "                                expected_rev=_resource_version(body))", "                                expected_rev=None)"),
+     "                                        expected_rev=rv)", "                                        expected_rev=None)"),
     ("P7", "status_subresource_unchecked", "apiserver/handlers.py",
      "tests/p0/test_api_cas.py::test_status_subresource",
      "        if plural not in STATUS_SUBRESOURCE:", "        if False:"),
