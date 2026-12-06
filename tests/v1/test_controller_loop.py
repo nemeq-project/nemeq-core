@@ -127,3 +127,39 @@ def test_epoch_zero_is_not_valid(tmp_path):
     with pytest.raises(ControllerError):
         Controller(client, state).run_once()
     assert client.observed == []
+
+
+def test_delete_change_is_skipped(tmp_path):
+    state, spec = _state(tmp_path)
+    page = {"changes": [{"id": "golem", "generation": 1, "action": "delete"}], "revision": 2}
+    claim = {"spec": spec, "status": {"phase": "Ready", "epoch": 1}, "resourceVersion": 5}
+    client = Client(page, claim)
+    ctrl = Controller(client, state)
+    assert ctrl.run_once() == 1  # change обработан (пропущен), курсор сдвинут
+    assert client.observed == []
+    assert ctrl.cursor == 2
+
+
+def test_claim_404_is_skipped(tmp_path):
+    state, spec = _state(tmp_path)
+    page = {"changes": [{"id": "gone", "generation": 1}], "revision": 3}
+
+    class Gone(Client):
+        def claim(self, epishu, generation):
+            raise MCPClientError(404, "not_found", "epishu gone")
+
+    client = Gone(page, {})
+    ctrl = Controller(client, state)
+    assert ctrl.run_once() == 1
+    assert ctrl.cursor == 3
+
+
+def test_sync_applies_listed_items(tmp_path):
+    state, spec = _state(tmp_path)
+    page = {"items": [{"id": "golem", "generation": 1}], "revision": 7}
+    claim = {"spec": spec, "status": {"phase": "Claimed", "epoch": 1}, "resourceVersion": 5}
+    client = Client(page, claim)
+    ctrl = Controller(client, state)
+    assert ctrl.sync() == 1
+    assert client.observed[0][1] == "Ready"
+    assert ctrl.cursor == 7

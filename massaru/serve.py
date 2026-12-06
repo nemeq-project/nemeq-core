@@ -61,6 +61,12 @@ def serve_loop(
         if mcp_sock:
             client = McpDataClient(mcp_sock)
             controller = Controller(client, state_root)
+            # Начальная синхронизация: после рестарта watch-история пуста, а
+            # объекты уже на диске — приводим их к Ready через list.
+            try:
+                controller.sync()
+            except (MCPClientError, ValueError, ControllerError) as exc:
+                log.error("initial sync failed: %s", exc)
             if once:
                 try:
                     count = controller.run_once()
