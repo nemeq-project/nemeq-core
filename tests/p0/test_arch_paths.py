@@ -46,7 +46,9 @@ ALLOWED_FILES = {
 # Каталоги, которые не сканируются: документация описывает пути по смыслу,
 # фикстуры их специально содержат.
 SKIP_DIRS = {".git", "__pycache__", "docs", "harness/tasks",
-             "tests/fixtures", "node_modules", ".pytest_cache", "run"}
+             "tests/fixtures", "node_modules", ".pytest_cache", "run",
+             # локальное окружение разработчика/CI: чужой код, не исходники
+             ".venv", "venv", "site-packages"}
 
 # tests/p0 больше НЕ исключается целиком: это была слепая зона — нарушения
 # в самих тестах не видел никто. Вместо каталога — поимённый allow-list
@@ -142,6 +144,8 @@ def scan_ast(root: Path) -> list[str]:
     for path in root.rglob("*.py"):
         rel = str(path.relative_to(root))
         if _is_artifact(rel):
+            continue
+        if any(part in rel.split("/") for part in (".venv", "venv", "site-packages")):
             continue
         if rel in ALLOWED_FILES:
             continue
@@ -443,7 +447,7 @@ def scan_mount_usage(root: Path) -> list[str]:
         rel = str(path.relative_to(root))
         if rel in ALLOWED_FILES or "/tests/fixtures/" in rel:
             continue
-        if any(part in rel.split("/") for part in (".git", "__pycache__")):
+        if any(part in rel.split("/") for part in (".git", "__pycache__", ".venv", "venv", "site-packages")):
             continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))

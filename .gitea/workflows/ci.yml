@@ -32,6 +32,7 @@ jobs:
             --cov=nqctl \
             --cov=apiserver \
             --cov-fail-under=70 \
+            --basetemp=/tmp/pt \
             -q
 
       - name: Kernel mutants (32/32)
