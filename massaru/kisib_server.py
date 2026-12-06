@@ -7,13 +7,21 @@
 peer uid — отказ `Denied`. Ключи/данные не логируются.
 
 Сокет: `NEMEQ_KISIB_SOCK` (по умолчанию `/run/nemeq/kisib.sock`), 0600.
+
+Entrypoint (CLI):
+  python -m massaru.kisib_server \\
+      --uds /run/nemeq-proto/kisib.sock \\
+      --uid-map 999:massaru \\
+      [--mode 0660]
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -139,10 +147,14 @@ def _serve_one(conn: socket.socket, *, uid_map: dict[int, str],
 def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None,
           epishu_root: str | Path | None = None,
           keys_root: str | Path | None = None,
-          stop: threading.Event | None = None) -> None:
+          stop: threading.Event | None = None,
+          sock_mode: int = 0o600,
+          _server_ref: list | None = None) -> None:
+    if sock_mode not in (0o600, 0o660):
+        raise SystemExit(f"invalid socket mode: {oct(sock_mode)} (0600|0660)")
     sock = sock_path or os.environ.get("NEMEQ_KISIB_SOCK", DEFAULT_SOCK)
     mapping = uid_map if uid_map is not None else parse_uid_map(
-        os.environ.get("NEMEQ_KISIB_UID_MAP", "0:root,999:nemeq"))
+        os.environ.get("NEMEQ_KISIB_UID_MAP", ""))
     if not mapping:
         raise SystemExit("NEMEQ_KISIB_UID_MAP is empty: fail-closed")
     root = Path(epishu_root or os.environ.get("NEMEQ_KISIB_EPISHU_ROOT",
@@ -157,9 +169,21 @@ def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None
         pass
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path))
-    os.chmod(path, 0o600)
+    os.chmod(path, sock_mode)
     server.listen(8)
     print(f"kisib: listening {path}", file=sys.stderr, flush=True)
+
+    # External reference for graceful _shutdown() from outside
+    if _server_ref is not None:
+        _server_ref[0] = server
+
+    if stop is None:
+        stop = threading.Event()
+        def _term(_signum, _frame):
+            stop.set()
+            _shutdown(server)
+        signal.signal(signal.SIGTERM, _term)
+        signal.signal(signal.SIGINT, _term)
     try:
         while stop is None or not stop.is_set():
             try:
@@ -175,8 +199,44 @@ def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None
             pass
 
 
+def _shutdown(sock: socket.socket | None) -> None:
+    """Разбудить blocking accept() — EINTR через shutdown."""
+    try:
+        sock.shutdown(socket.SHUT_RD)
+    except OSError:
+        pass
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m massaru.kisib_server",
+        description="kisib-сервис: JSON по Unix-сокету с проверкой peer uid",
+    )
+    parser.add_argument(
+        "--uds", default=None,
+        help="путь Unix-сокета (default: env NEMEQ_KISIB_SOCK or /run/nemeq/kisib.sock)",
+    )
+    parser.add_argument(
+        "--uid-map", default=None,
+        help="allowlist uid:actor,... (required, fail-closed)",
+    )
+    parser.add_argument(
+        "--mode", default="0600",
+        help="права сокета (default: 0600, разрешено 0660)",
+    )
+    parser.add_argument(
+        "--epishu-root", default=None,
+        help="корень epishu-каталогов (default: env или ~/.nemeq/epishu)",
+    )
+    parser.add_argument(
+        "--keys-root", default=None,
+        help="корень KEK-ключей (default: env или ~/.nemeq/keys)",
+    )
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI-обёртка для systemd: --uds/--uid-map/--epishu-root/--keys-root."""
+    """CLI-обёртка для systemd: --uds/--uid-map/--epishu-root/--keys-root/--mode."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="kisib-server")
@@ -186,15 +246,60 @@ def main(argv: list[str] | None = None) -> int:
                         help="uid:actor,... (default NEMEQ_KISIB_UID_MAP)")
     parser.add_argument("--epishu-root", default=None)
     parser.add_argument("--keys-root", default=None)
+    parser.add_argument("--mode", default="0600",
+                        help="права сокета: 0600 (default) или 0660")
     args = parser.parse_args(argv)
+    try:
+        sock_mode = int(args.mode, 8)
+    except ValueError as exc:
+        raise SystemExit(f"--mode must be octal: {args.mode!r}") from exc
     serve(
         sock_path=args.sock,
         uid_map=parse_uid_map(args.uid_map) if args.uid_map else None,
         epishu_root=args.epishu_root,
         keys_root=args.keys_root,
+        sock_mode=sock_mode,
     )
     return 0
 
 
+def main_cli() -> None:
+    """Enhanced CLI entrypoint: --uds/--uid-map/--mode, SIGTERM graceful, fail-closed."""
+    parser = _build_parser()
+    args = parser.parse_args()
+
+    # Fail-closed: --uid-map обязателен
+    uid_map_raw = args.uid_map
+    if not uid_map_raw:
+        uid_map_raw = os.environ.get("NEMEQ_KISIB_UID_MAP")
+    if not uid_map_raw:
+        parser.error("--uid-map is required (fail-closed)")
+
+    uid_map = parse_uid_map(uid_map_raw)
+    try:
+        sock_mode = int(args.mode, 8)
+    except ValueError as exc:
+        sys.exit(f"--mode: invalid octal: {args.mode!r}")
+
+    stop = threading.Event()
+    server_ref: list[socket.socket | None] = [None]
+
+    def _sigterm(_signum: int, _frame: Any) -> None:
+        stop.set()
+        _shutdown(server_ref[0])
+
+    signal.signal(signal.SIGTERM, _sigterm)
+
+    serve(
+        sock_path=args.uds,
+        uid_map=uid_map,
+        epishu_root=args.epishu_root,
+        keys_root=args.keys_root,
+        stop=stop,
+        sock_mode=sock_mode,
+        _server_ref=server_ref,
+    )
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main_cli()
