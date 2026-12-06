@@ -110,3 +110,41 @@ def test_main_rejects_bad_mode(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         srv.main(["--uds", str(tmp_path / "k.sock"), "--uid-map", "0:root",
                   "--mode", "zz"])
+
+
+def test_dispatch_requires_capability(tmp_path):
+    """При включённых грантах: без cap — Denied; read-грант не даёт write."""
+    from massaru.kisib_caps import CapabilityStore
+    caps = CapabilityStore(tmp_path / "caps.jsonl")
+    issued = caps.issue("e1", ["read"], ttl=60)
+    req = {"method": "put", "epishu": "e1", "key": "k",
+           "data": base64.b64encode(b"x").decode()}
+    with pytest.raises(srv.KisibDenied):
+        srv.dispatch(req, uid=0, uid_map=_map(),
+                     epishu_root=tmp_path / "epishu", keys_root=tmp_path / "keys", caps=caps)
+    req_ok = {**req, "cap": issued["token"]}
+    # read-грант недостаточен для put
+    with pytest.raises(srv.KisibDenied):
+        srv.dispatch(req_ok, uid=0, uid_map=_map(),
+                     epishu_root=tmp_path / "epishu", keys_root=tmp_path / "keys", caps=caps)
+
+    write = caps.issue("e1", ["write"], ttl=60)
+    out = srv.dispatch({**req, "cap": write["token"]}, uid=0, uid_map=_map(),
+                       epishu_root=tmp_path / "epishu", keys_root=tmp_path / "keys", caps=caps)
+    assert out["ok"] is True
+    got = srv.dispatch({"method": "get", "epishu": "e1", "key": "k", "cap": issued["token"]},
+                       uid=0, uid_map=_map(),
+                       epishu_root=tmp_path / "epishu", keys_root=tmp_path / "keys", caps=caps)
+    assert base64.b64decode(got["data"]) == b"x"
+
+
+def test_dispatch_audit_line(tmp_path):
+    audit = tmp_path / "audit.jsonl"
+    srv.dispatch({"method": "init", "epishu": "e1"}, uid=0, uid_map=_map(),
+                 epishu_root=tmp_path / "epishu", keys_root=tmp_path / "keys",
+                 audit_path=audit)
+    srv.dispatch({"method": "list", "epishu": "e1"}, uid=0, uid_map=_map(),
+                 epishu_root=tmp_path / "epishu", keys_root=tmp_path / "keys",
+                 audit_path=audit)
+    line = json.loads(audit.read_text().splitlines()[-1])
+    assert line["allowed"] is True and line["method"] == "list" and line["epishu"] == "e1"
