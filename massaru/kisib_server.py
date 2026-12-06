@@ -175,5 +175,26 @@ def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None
             pass
 
 
+def main(argv: list[str] | None = None) -> int:
+    """CLI-обёртка для systemd: --uds/--uid-map/--epishu-root/--keys-root."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="kisib-server")
+    parser.add_argument("--uds", "--sock", dest="sock", default=None,
+                        help="Unix-сокет (default NEMEQ_KISIB_SOCK)")
+    parser.add_argument("--uid-map", default=None,
+                        help="uid:actor,... (default NEMEQ_KISIB_UID_MAP)")
+    parser.add_argument("--epishu-root", default=None)
+    parser.add_argument("--keys-root", default=None)
+    args = parser.parse_args(argv)
+    serve(
+        sock_path=args.sock,
+        uid_map=parse_uid_map(args.uid_map) if args.uid_map else None,
+        epishu_root=args.epishu_root,
+        keys_root=args.keys_root,
+    )
+    return 0
+
+
 if __name__ == "__main__":
-    serve()
+    raise SystemExit(main())
