@@ -132,12 +132,68 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     kisib.add_argument("--keys-root")
     kisib.set_defaults(local_kisib=True)
 
+    cap = sub.add_parser("kisib-cap", help="kisib capability grants")
+    cap.add_argument("action", choices=("issue", "revoke", "list"))
+    cap.add_argument("--epishu")
+    cap.add_argument("--ops", default="read")
+    cap.add_argument("--ttl", type=int, default=3600)
+    cap.add_argument("--cap-id")
+    cap.add_argument("--caps-path")
+    cap.add_argument("--actor", default="")
+    cap.set_defaults(local_kisib_cap=True)
+
     watch = sub.add_parser("watch", help="watch objects")
     watch.add_argument("kind")
     watch.add_argument("--from-rev", type=int, default=0)
     watch.add_argument("--limit", type=int, default=100)
     watch.set_defaults(remote_api=True, action="watch")
     return parser
+
+
+def _kisib_cap_path(args: argparse.Namespace) -> Path:
+    if args.caps_path:
+        return Path(args.caps_path)
+    env = os.environ.get("NEMEQ_KISIB_CAPS_PATH")
+    if env:
+        return Path(env)
+    return Path.home() / ".nemeq" / "kisib" / "caps.jsonl"
+
+
+def _kisib_cap(args: argparse.Namespace) -> int:
+    """Гранты kisib. Exit 40 — ошибка входа/операции."""
+    from massaru.kisib_caps import CapError, CapabilityStore
+
+    store = CapabilityStore(_kisib_cap_path(args))
+    try:
+        if args.action == "issue":
+            if not args.epishu:
+                print(json.dumps({"title": "Invalid", "detail": "--epishu is required"}))
+                return 40
+            ops = [op.strip() for op in args.ops.split(",") if op.strip()]
+            out = store.issue(args.epishu, ops, ttl=args.ttl, actor=args.actor)
+            print(json.dumps(out, ensure_ascii=False))
+        elif args.action == "revoke":
+            if args.cap_id:
+                ok = store.revoke(args.cap_id)
+                print(json.dumps({"revoked": ok, "cap_id": args.cap_id}))
+            elif args.epishu:
+                count = store.revoke_epishu(args.epishu)
+                print(json.dumps({"revoked": count, "epishu": args.epishu}))
+            else:
+                print(json.dumps({"title": "Invalid", "detail": "--cap-id or --epishu required"}))
+                return 40
+        elif args.action == "list":
+            items = [
+                {"cap_id": rec["cap_id"], "epishu": rec.get("epishu"),
+                 "ops": rec.get("ops"), "expires_at": rec.get("expires_at"),
+                 "revoked": bool(rec.get("revoked"))}
+                for rec in store._caps.values()  # noqa: SLF001 - CLI-инспекция
+            ]
+            print(json.dumps(sorted(items, key=lambda x: str(x["cap_id"])), ensure_ascii=False))
+        return 0
+    except CapError as exc:
+        print(json.dumps({"title": "CapError", "detail": str(exc)}))
+        return 40
 
 
 def _kisib_roots(args: argparse.Namespace) -> tuple[Path, Path]:
@@ -257,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if getattr(args, "local_kisib", False):
         return _kisib(args)
+    if getattr(args, "local_kisib_cap", False):
+        return _kisib_cap(args)
     if getattr(args, "local_staging", False):
         try:
             root = staging_mod.resolve_staging_root(args.root)
