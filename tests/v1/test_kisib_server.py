@@ -95,3 +95,18 @@ def test_main_parses_flags(tmp_path, monkeypatch):
     assert captured["sock_path"] == str(tmp_path / "k.sock")
     assert captured["uid_map"] == {999: "massaru"}
     assert captured["epishu_root"] == str(tmp_path / "e")
+
+
+def test_serve_fail_closed_without_uid_map(monkeypatch, tmp_path):
+    import massaru.kisib_server as srv
+    monkeypatch.delenv("NEMEQ_KISIB_UID_MAP", raising=False)
+    with pytest.raises(SystemExit):
+        srv.serve(sock_path=str(tmp_path / "k.sock"),
+                  epishu_root=str(tmp_path / "e"), keys_root=str(tmp_path / "k"))
+
+
+def test_main_rejects_bad_mode(tmp_path, monkeypatch):
+    import massaru.kisib_server as srv
+    with pytest.raises(SystemExit):
+        srv.main(["--uds", str(tmp_path / "k.sock"), "--uid-map", "0:root",
+                  "--mode", "zz"])

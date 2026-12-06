@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -139,10 +140,13 @@ def _serve_one(conn: socket.socket, *, uid_map: dict[int, str],
 def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None,
           epishu_root: str | Path | None = None,
           keys_root: str | Path | None = None,
-          stop: threading.Event | None = None) -> None:
+          stop: threading.Event | None = None,
+          sock_mode: int = 0o600) -> None:
+    if sock_mode not in (0o600, 0o660):
+        raise SystemExit(f"invalid socket mode: {oct(sock_mode)} (0600|0660)")
     sock = sock_path or os.environ.get("NEMEQ_KISIB_SOCK", DEFAULT_SOCK)
     mapping = uid_map if uid_map is not None else parse_uid_map(
-        os.environ.get("NEMEQ_KISIB_UID_MAP", "0:root,999:nemeq"))
+        os.environ.get("NEMEQ_KISIB_UID_MAP", ""))
     if not mapping:
         raise SystemExit("NEMEQ_KISIB_UID_MAP is empty: fail-closed")
     root = Path(epishu_root or os.environ.get("NEMEQ_KISIB_EPISHU_ROOT",
@@ -157,9 +161,20 @@ def serve(*, sock_path: str | None = None, uid_map: dict[int, str] | None = None
         pass
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path))
-    os.chmod(path, 0o600)
+    os.chmod(path, sock_mode)
     server.listen(8)
     print(f"kisib: listening {path}", file=sys.stderr, flush=True)
+
+    if stop is None:
+        stop = threading.Event()
+        def _term(_signum, _frame):
+            stop.set()
+            try:
+                server.close()
+            except OSError:
+                pass
+        signal.signal(signal.SIGTERM, _term)
+        signal.signal(signal.SIGINT, _term)
     try:
         while stop is None or not stop.is_set():
             try:
@@ -186,12 +201,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="uid:actor,... (default NEMEQ_KISIB_UID_MAP)")
     parser.add_argument("--epishu-root", default=None)
     parser.add_argument("--keys-root", default=None)
+    parser.add_argument("--mode", default="0600",
+                        help="права сокета: 0600 (default) или 0660")
     args = parser.parse_args(argv)
+    try:
+        sock_mode = int(args.mode, 8)
+    except ValueError as exc:
+        raise SystemExit(f"--mode must be octal: {args.mode!r}") from exc
     serve(
         sock_path=args.sock,
         uid_map=parse_uid_map(args.uid_map) if args.uid_map else None,
         epishu_root=args.epishu_root,
         keys_root=args.keys_root,
+        sock_mode=sock_mode,
     )
     return 0
 
