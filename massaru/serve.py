@@ -20,6 +20,7 @@ from typing import Any
 from . import SCHEMA
 from .controller import Controller, ControllerError
 from .mcp_client import MCPClientError, McpDataClient
+from .status import StatusState, start_status_server
 from .store import list_instances
 
 log = logging.getLogger("massaru.serve")
@@ -61,6 +62,13 @@ def serve_loop(
         if mcp_sock:
             client = McpDataClient(mcp_sock)
             controller = Controller(client, state_root)
+            status_state = StatusState()
+            status_port = os.environ.get("NEMEQ_MASSARU_STATUS_PORT", "").strip()
+            if status_port:
+                try:
+                    start_status_server(int(status_port), status_state)
+                except (OSError, ValueError) as exc:
+                    log.error("status server disabled: %s", exc)
             # Начальная синхронизация: после рестарта watch-история пуста, а
             # объекты уже на диске — приводим их к Ready через list.
             try:
@@ -70,7 +78,9 @@ def serve_loop(
             if once:
                 try:
                     count = controller.run_once()
+                    status_state.ok(count, controller.cursor)
                 except (MCPClientError, ValueError, ControllerError) as exc:
+                    status_state.error()
                     log.error("serve --once failed: %s", exc)
                     return 2
                 print(json.dumps({"schema": SCHEMA, "served": True,
@@ -82,10 +92,12 @@ def serve_loop(
             max_deterministic = int(os.environ.get("NEMEQ_SERVE_MAX_DETERMINISTIC", "10"))
             while not stop_event.is_set():
                 try:
-                    controller.run_once()
+                    count = controller.run_once()
+                    status_state.ok(count, controller.cursor)
                     attempt = 0
                     deterministic = 0
                 except (MCPClientError, ValueError, ControllerError) as exc:
+                    status_state.error()
                     status = getattr(exc, "status", 500)
                     if 400 <= status < 500 and status != 410:
                         log.error("serve loop fatal: %s", exc)
