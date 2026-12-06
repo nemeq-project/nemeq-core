@@ -42,7 +42,16 @@ class Controller:
         generation = item.get("generation")
         if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
             raise ControllerError(f"invalid generation for {name!r}")
-        claimed = self.client.claim(name, generation)
+        if item.get("action") == "delete":
+            log.info("epishu %s delete-change; skip", name)
+            return None
+        try:
+            claimed = self.client.claim(name, generation)
+        except MCPClientError as exc:
+            if exc.status == 404:
+                log.info("epishu %s gone; skip", name)
+                return None
+            raise
         spec_data = claimed.get("spec")
         if not isinstance(spec_data, dict):
             raise ControllerError(f"claim {name!r} has no spec")
@@ -66,6 +75,27 @@ class Controller:
         if plan.error:
             log.error("FAIL reconcile %s code=%s", name, plan.error)
         return plan
+
+    def sync(self) -> int:
+        """Начальная синхронизация: list → reconcile всех объектов.
+
+        Нужна после рестарта: watch-история в памяти новая, а объекты уже есть
+        на диске и обязаны быть приведены к Ready (иначе висят в Claimed).
+        """
+        page = self.client.list()
+        items = page.get("items", [])
+        revision = page.get("revision", 0)
+        if not isinstance(items, list):
+            raise MCPClientError(500, "protocol", "bad list page")
+        processed = 0
+        for item in items:
+            if not isinstance(item, dict):
+                raise ControllerError("list item is not an object")
+            if self._reconcile_item(item) is not None:
+                processed += 1
+        if isinstance(revision, int):
+            self.cursor = revision
+        return processed
 
     def run_once(self) -> int:
         try:
