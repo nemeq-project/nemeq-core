@@ -108,6 +108,11 @@ class Controller:
         new_rev = page.get("revision", self.cursor)
         if not isinstance(changes, list) or not isinstance(new_rev, int):
             raise MCPClientError(500, "protocol", "bad watch/list page")
+        if new_rev < self.cursor:
+            # История сброшена (рестарт data-plane): перечитываем list,
+            # иначе persisted-объекты навсегда остаются в Claimed.
+            log.info("revision reset %s -> %s; relist", self.cursor, new_rev)
+            return self.sync()
         for item in changes:
             if not isinstance(item, dict):
                 raise ControllerError("watch item is not an object")
