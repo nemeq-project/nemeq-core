@@ -215,3 +215,17 @@ def test_create_package_revision_must_be_one(monkeypatch) -> None:
         }, actor="admin")
     assert exc.value.status == 422
     assert exc.value.reason == "PackageRevisionMustStartAtOne"
+
+
+def test_k8s_envelope_admitted_for_package_epishu() -> None:
+    """nqctl apply --digest шлёт {kind, metadata.name, spec} — admission обязан принять (core#94)."""
+    body = {
+        "apiVersion": "nemeq.io/v1alpha1",
+        "kind": "Epishu",
+        "metadata": {"name": "golem"},
+        "spec": {"packageRef": "golem", "packageDigest": DIGEST},
+    }
+    d = admit("Epishu", body, verb="create", grants=[ADMIN], quotas=[], actor="root")
+    assert d.allowed is True
+    assert d.spec["packageRef"] == "golem"
+    assert d.spec["packageDigest"] == DIGEST

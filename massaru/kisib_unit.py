@@ -26,11 +26,14 @@ def render_kisib_unit(
     sock_path: str | Path = "/run/nemeq/kisib.sock",
     uid_map: str = "0:root,999:nemeq",
     python: str | None = None,
+    pythonpath: str | None = None,
 ) -> str:
     python = python or sys.executable
     epishu_root = Path(epishu_root)
     keys_root = Path(keys_root)
     sock = Path(sock_path)
+    # PYTHONPATH не хардкодим: путь развёртывания передаёт вызывающий.
+    pythonpath_line = f"Environment=PYTHONPATH={pythonpath}\n" if pythonpath else ""
     unit = f"""[Unit]
 Description=kisib — encrypted vault (zikru-su)
 After=network.target
@@ -39,8 +42,7 @@ After=network.target
 Type=simple
 User={service_user}
 Group={service_user}
-Environment=PYTHONPATH=/opt/nemeq-proto/nemeq-core
-Environment=NEMEQ_KISIB_SOCK={sock}
+{pythonpath_line}Environment=NEMEQ_KISIB_SOCK={sock}
 Environment=NEMEQ_KISIB_EPISHU_ROOT={epishu_root}
 Environment=NEMEQ_KISIB_KEYS_ROOT={keys_root}
 Environment=NEMEQ_KISIB_UID_MAP={uid_map}
