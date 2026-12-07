@@ -85,11 +85,17 @@ def check_digest_pin(kind: str, spec: dict[str, Any]) -> str | None:
 # ── legacy spec support (T4.1) ───────────────────────────────────────────────
 
 def _coerce_legacy(obj: object) -> dict[str, Any]:
-    """Привести legacy spec (без metadata envelope) к нормальному виду."""
+    """Привести тело к виду {name, spec}: legacy и k8s-envelope (metadata.name)."""
     if not isinstance(obj, dict):
         return obj
     if "spec" in obj and "name" in obj:
         return obj
+    meta = obj.get("metadata")
+    if "spec" in obj and isinstance(meta, dict) and meta.get("name"):
+        # nqctl apply --digest отправляет k8s-конверт; без этого admission
+        # отвечал 422 «object must have name and spec» и установка пакетов
+        # через CLI была невозможна (core#94).
+        return {"name": meta["name"], "spec": obj["spec"]}
     if "kind" in obj and "spec" in obj and "name" in obj:
         return {"name": obj["name"], "spec": obj["spec"]}
     return obj
