@@ -94,16 +94,19 @@ def test_missing_epoch_or_rv_fails_before_apply(tmp_path):
         assert client.observed == []
 
 
-def test_bad_item_does_not_advance_cursor(tmp_path, caplog):
+def test_bad_item_is_skipped_and_cursor_advances(tmp_path, caplog):
+    """Битый элемент пропускается: контроллер не падает и не зацикливается."""
+    import logging
     state, spec = _state(tmp_path)
     page = {"changes": [{"id": "golem", "generation": 1},
                         {"id": "", "generation": 1}], "revision": 9}
     claim = {"spec": spec, "status": {"epoch": 1}, "resourceVersion": 5}
     client = Client(page, claim)
     ctrl = Controller(client, state)
-    with pytest.raises(ControllerError):
+    with caplog.at_level(logging.ERROR):
         ctrl.run_once()
-    assert ctrl.cursor == 0
+    assert ctrl.cursor == 9
+    assert any("skip epishu change" in r.message for r in caplog.records)
 
 
 def test_plan_error_is_logged_fail(tmp_path, caplog):

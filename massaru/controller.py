@@ -28,6 +28,10 @@ class ControllerClient(Protocol):
     def set_observed(self, epishu: str, phase: str, **kwargs: int) -> dict[str, Any]: ...
 
 
+class BadItemError(ControllerError):
+    """Некорректный элемент watch/list: пропускаем, не роняя цикл."""
+
+
 @dataclass
 class Controller:
     client: ControllerClient
@@ -38,10 +42,10 @@ class Controller:
         # watch-изменения несут epishu_id, снапшот list — id.
         name = item.get("id") or item.get("epishu_id") or item.get("name")
         if not isinstance(name, str) or not name:
-            raise ControllerError("invalid epishu id")
+            raise BadItemError("invalid epishu id")
         generation = item.get("generation")
         if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
-            raise ControllerError(f"invalid generation for {name!r}")
+            raise BadItemError(f"invalid generation for {name!r}")
         if item.get("action") == "delete":
             log.info("epishu %s delete-change; skip", name)
             return None
@@ -115,8 +119,16 @@ class Controller:
             return self.sync()
         for item in changes:
             if not isinstance(item, dict):
-                raise ControllerError("watch item is not an object")
-            self._reconcile_item(item)
+                log.error("skip watch item: not an object")
+                continue
+            try:
+                self._reconcile_item(item)
+            except BadItemError as exc:
+                # Один битый/гоночный элемент не должен ронять контроллер:
+                # 07.12 serve падал 3 раза на "invalid generation" после
+                # пересоздания epishu внешним агентом, а watch возвращал то же
+                # изменение (cursor не двигался) до выхода по лимиту.
+                log.error("skip epishu change: %s", exc)
         self.cursor = new_rev
         return len(changes)
 
