@@ -257,5 +257,64 @@ def cmd_watch(client: Client, kind: str, from_rev: int = 0, limit: int = 100) ->
         return 400, json.dumps({"title": "Invalid", "detail": str(exc)}, sort_keys=True)
 
 
+def cmd_init_personas(client: Client) -> Tuple[int, str]:
+    """Create the three Awilu personas (octavia, lira, ada) and set phase=Ready.
+
+    Returns (0, JSON) on success, or error code + JSON on failure.
+    """
+    from massaru.personas import (
+        PERSONAS,
+        create_epishu_body,
+        update_status,
+    )
+
+    results: list[dict] = []
+    created_names: list[str] = []
+
+    for name, spec_frag in PERSONAS:
+        body = create_epishu_body(name, spec_frag)
+        try:
+            result = client.create("epishus", body)
+            created_names.append(name)
+        except ApiError as exc:
+            # 409 — уже существует; пропускаем (идемпотентно)
+            if exc.status == 409:
+                results.append({
+                    "epishu": name,
+                    "phase": "already_exists",
+                    "status_code": exc.status,
+                })
+                continue
+            return exc.status, json.dumps(
+                {"title": "PersonaCreateFailed", "epishu": name, "detail": str(exc)},
+                sort_keys=True,
+            )
+        results.append({
+            "epishu": name,
+            "phase": "Pending",
+            "status_code": 201,
+        })
+
+    # Set phase=Ready for all created personas
+    for name in created_names:
+        try:
+            client.replace_status("epishus", name, update_status(name))
+            # Update the result entry
+            for r in results:
+                if r["epishu"] == name:
+                    r["phase"] = "Ready"
+                    r["status_code"] = 200
+        except ApiError as exc:
+            return exc.status, json.dumps(
+                {"title": "PersonaStatusFailed", "epishu": name, "detail": str(exc)},
+                sort_keys=True,
+            )
+
+    return 0, json.dumps(
+        {"ok": True, "personas": results},
+        sort_keys=True,
+    )
+
+
 def render_error(exc: ApiError) -> Tuple[int, str]:
     return (exc.status, json.dumps(exc.problem, sort_keys=True))

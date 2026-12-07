@@ -147,6 +147,12 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     watch.add_argument("--from-rev", type=int, default=0)
     watch.add_argument("--limit", type=int, default=100)
     watch.set_defaults(remote_api=True, action="watch")
+
+    init_personas = sub.add_parser(
+        "init-personas",
+        help="create 3 Awilu personas (octavia, lira, ada) and set Ready",
+    )
+    init_personas.set_defaults(remote_api=True, action="init_personas")
     return parser
 
 
@@ -281,6 +287,8 @@ def _remote(args: argparse.Namespace) -> int:
             code, out = commands.cmd_apply(client, manifest)
     elif action == "watch":
         code, out = commands.cmd_watch(client, args.kind, from_rev=args.from_rev, limit=args.limit)
+    elif action == "init_personas":
+        code, out = commands.cmd_init_personas(client)
     else:
         print(json.dumps({"title": "Invalid", "detail": "unknown action"}))
         return 2
