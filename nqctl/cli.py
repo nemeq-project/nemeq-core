@@ -152,6 +152,11 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
         "init-personas",
         help="create 3 Awilu personas (octavia, lira, ada) and set Ready",
     )
+    init_personas.add_argument(
+        "--bff-url",
+        default=None,
+        help="BFF URL (default: NEMEQ_BFF_URL or http://127.0.0.1:5003)",
+    )
     init_personas.set_defaults(remote_api=True, action="init_personas")
     return parser
 
@@ -288,7 +293,13 @@ def _remote(args: argparse.Namespace) -> int:
     elif action == "watch":
         code, out = commands.cmd_watch(client, args.kind, from_rev=args.from_rev, limit=args.limit)
     elif action == "init_personas":
-        code, out = commands.cmd_init_personas(client)
+        bff_url = getattr(args, "bff_url", None)
+        if not bff_url:
+            bff_url = os.environ.get("NEMEQ_BFF_URL")
+        if not bff_url:
+            bff_url = "http://127.0.0.1:5003"
+        bff_client = Client(bff_url.rstrip("/"), resolve_actor(args.actor, config))
+        code, out = commands.cmd_init_personas(bff_client)
     else:
         print(json.dumps({"title": "Invalid", "detail": "unknown action"}))
         return 2

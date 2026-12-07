@@ -133,8 +133,12 @@ class Client:
     def openapi(self) -> dict:
         return self.request("GET", "/openapi.json")
 
-    def health(self) -> dict:
-        return self.request("GET", "/healthz")
+    # ── BFF (ui-api /v1) ─────────────────────────────────────────────────
 
-    def openapi(self) -> dict:
-        return self.request("GET", "/openapi.json")
+    def bff_create_epishu(self, epishu: str, spec: dict) -> dict:
+        """POST /v1/epishus {epishu, spec} — через BFF в data-gateway."""
+        return self.request("POST", "/v1/epishus", body={"epishu": epishu, "spec": spec})
+
+    def bff_update_status(self, name: str, state: str) -> dict:
+        """PUT /v1/epishus/:name/status {state} — через BFF в data-gateway."""
+        return self.request("PUT", f"/v1/epishus/{name}/status", body={"state": state})

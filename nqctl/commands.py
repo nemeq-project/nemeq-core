@@ -258,14 +258,13 @@ def cmd_watch(client: Client, kind: str, from_rev: int = 0, limit: int = 100) ->
 
 
 def cmd_init_personas(client: Client) -> Tuple[int, str]:
-    """Create the three Awilu personas (octavia, lira, ada) and set phase=Ready.
+    """Create the three Awilu personas via BFF (POST /v1/epishus, PUT /v1/epishus/:name/status).
 
     Returns (0, JSON) on success, or error code + JSON on failure.
     """
     from massaru.personas import (
         PERSONAS,
         create_epishu_body,
-        update_status,
     )
 
     results: list[dict] = []
@@ -273,12 +272,28 @@ def cmd_init_personas(client: Client) -> Tuple[int, str]:
 
     for name, spec_frag in PERSONAS:
         body = create_epishu_body(name, spec_frag)
+        spec = body["spec"]
         try:
-            result = client.create("epishus", body)
+            result = client.bff_create_epishu(name, spec)
             created_names.append(name)
         except ApiError as exc:
-            # 409 — уже существует; пропускаем (идемпотентно)
             if exc.status == 409:
+                # Already exists — проверяем текущий статус
+                try:
+                    existing = client.list("epishus")
+                    for item in (existing.get("items") or []):
+                        if item.get("metadata", {}).get("name") == name:
+                            phase = (item.get("status") or {}).get("phase", "Pending")
+                            results.append({
+                                "epishu": name,
+                                "phase": phase,
+                                "status_code": 200,
+                                "idempotent": True,
+                            })
+                            break
+                    continue
+                except ApiError:
+                    pass
                 results.append({
                     "epishu": name,
                     "phase": "already_exists",
@@ -295,11 +310,10 @@ def cmd_init_personas(client: Client) -> Tuple[int, str]:
             "status_code": 201,
         })
 
-    # Set phase=Ready for all created personas
+    # Set phase=Ready for all created personas via BFF
     for name in created_names:
         try:
-            client.replace_status("epishus", name, update_status(name))
-            # Update the result entry
+            client.bff_update_status(name, "Ready")
             for r in results:
                 if r["epishu"] == name:
                     r["phase"] = "Ready"
