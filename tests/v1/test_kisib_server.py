@@ -15,10 +15,17 @@ from massaru.kisib import KisibLocked
 
 
 def _map() -> dict[int, str]:
-    """uid root и текущий uid (тест не должен требовать запуска от root)."""
+    """uid root и текущий uid (тест не должен требовать запуска от root).
+
+    Под root 0 остаётся "root": иначе {0: "local"} меняет actor в audit.
+    """
     import os
 
-    return {0: "root", os.geteuid(): "local"}
+    mapping = {0: "root"}
+    euid = os.geteuid()
+    if euid != 0:
+        mapping[euid] = "local"
+    return mapping
 
 
 def test_dispatch_roundtrip(tmp_path):
