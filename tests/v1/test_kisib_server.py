@@ -15,7 +15,10 @@ from massaru.kisib import KisibLocked
 
 
 def _map() -> dict[int, str]:
-    return {0: "root"}
+    """uid root и текущий uid (тест не должен требовать запуска от root)."""
+    import os
+
+    return {0: "root", os.geteuid(): "local"}
 
 
 def test_dispatch_roundtrip(tmp_path):
