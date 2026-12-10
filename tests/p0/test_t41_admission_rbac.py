@@ -402,14 +402,14 @@ class TestMutants:
     def test_mutant_no_actor(self):
         """Мутант: actor не обязателен → admit пропустит без actor.
 
-        Пустой actor без grants: единственный actor-зависимый фильтр — RBAC.
-        Мутант «actor опционален» + снятый grant-check → allow. Здесь фиксируем:
-        без actor и без grants — deny.
+        Изоляция: даём ADMIN-грант (иначе отказ мог бы прийти из RBAC).
+        Пустой actor с admin-грантом обязан быть 403; снятие проверки actor → 200.
         """
         d = admit("Zi", {"name": "z1", "spec": {"image": "x", "digest": "abc"}},
-                  verb="create", grants=[], quotas=[], actor="")
+                  verb="create", grants=[ADMIN], quotas=[], actor="")
         assert d.allowed is False
         assert d.status == 403
+        assert d.audit is not None and d.audit.get("result") == "deny"
 
 
 # ── T4.1.8: duplicate create → 409 ───────────────────────────────────────────

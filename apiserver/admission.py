@@ -211,6 +211,15 @@ def admit(
         )
 
     s = scope_for(kind, name, spec)
+    # T4.1: actor обязателен (контракт §11.14).
+    if not actor:
+        return Decision(
+            allowed=False, status=403, reason="Forbidden",
+            detail="actor required",
+            spec={}, audit=deny_audit(kind, name, verb, actor, 403, "Forbidden", "actor required",
+                                      spec=spec),
+        )
+
     if not authorize(grants, verb, s, subject=(actor or None)):
         return Decision(
             allowed=False, status=403, reason="Forbidden",
