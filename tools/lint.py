@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv", "run"}
-LOCAL_PACKAGES = {"kernel", "agents", "massaru", "nqctl", "apiserver", "tests", "tools", "idu", "conftest", "mudu"}
+LOCAL_PACKAGES = {"kernel", "agents", "massaru", "nqctl", "apiserver", "tests", "tools", "idu", "conftest", "mudu", "himem"}
 DEV_ALLOWED = {"pytest", "nemeq_harness"}
 # Optional runtime dependency: YAML manifests in nqctl apply.
 OPTIONAL_DEPENDENCIES = {"yaml"}
