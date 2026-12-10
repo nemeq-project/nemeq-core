@@ -388,3 +388,44 @@ class TestMutants:
                   verb="create", grants=[ADMIN], quotas=[], actor="root")
         assert d.audit is not None  # Если audit=None, тест сломается
         assert d.audit["result"] == "allow"
+
+    def test_mutant_no_grant_check(self):
+        """Мутант: убрать authorize() из admit() → grantless actor pass.
+
+        Actor без grants: RBAC обязан отказать. Снятие authorize → allow → тест краснеет.
+        """
+        d = admit("Zi", {"name": "z1", "spec": {"image": "x", "digest": "abc"}},
+                  verb="create", grants=[], quotas=[], actor="nobody")
+        assert d.allowed is False
+        assert d.status == 403
+
+    def test_mutant_no_actor(self):
+        """Мутант: actor не обязателен → admit пропустит без actor.
+
+        Пустой actor без grants: единственный actor-зависимый фильтр — RBAC.
+        Мутант «actor опционален» + снятый grant-check → allow. Здесь фиксируем:
+        без actor и без grants — deny.
+        """
+        d = admit("Zi", {"name": "z1", "spec": {"image": "x", "digest": "abc"}},
+                  verb="create", grants=[], quotas=[], actor="")
+        assert d.allowed is False
+        assert d.status == 403
+
+
+# ── T4.1.8: duplicate create → 409 ───────────────────────────────────────────
+
+class TestDuplicateConflict:
+    """Дубль имени → 409 Conflict (store CAS expected_rev=0)."""
+
+    def test_duplicate_create_409(self, server):
+        s = server[0]
+        status, _ = call(s, "POST", f"{API}/zis",
+                         body={"name": "dup", "spec": {"image": "i", "digest": "d"}},
+                         actor="root")
+        assert status == 201
+        status, body = call(s, "POST", f"{API}/zis",
+                            body={"name": "dup", "spec": {"image": "i", "digest": "d"}},
+                            actor="root")
+        assert status == 409
+        assert body["reason"] == "Conflict"
+        assert "already exists" in body.get("detail", "")
