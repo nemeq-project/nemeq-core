@@ -11,6 +11,8 @@ massaru lifecycle lands in later PRs.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import argparse
 import json
 import math
@@ -78,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_parser = subparsers.add_parser(
         "install",
         parents=[common],
-        help="install zi+su (skeleton: not implemented)",
+        help="install zi+su (digest-pinned images)",
     )
     install_parser.add_argument("zi")
     install_parser.add_argument("su")
@@ -113,6 +115,67 @@ def build_parser() -> argparse.ArgumentParser:
     bind_parser.add_argument("model")
 
     return parser
+
+
+INSTALL_MANIFEST = "INSTALL.json"
+
+
+def _cmd_install(args, state_root: str) -> int:
+    """Установить инстанс из образов zi/su (issue #105).
+
+    Digest проверяется по manifest.json образа (``images.verify_image``);
+    повторная установка тех же digest — 409 duplicate. В ``INSTALL.json``
+    рядом с layout-манифестом пишутся digest образов.
+    """
+    from . import install as install_mod
+    from .images import ImageError, verify_image
+    from .layout import PathError, lib_dir, resolve_all
+
+    try:
+        resolved = resolve_all(state_root=state_root, allow_outside_home=True)
+    except PathError as exc:
+        emit({"schema": SCHEMA, "status": 2, "error": str(exc)})
+        return 2
+
+    images: dict[str, str] = {}
+    for kind, path in (("zi", args.zi), ("su", args.su)):
+        try:
+            _manifest, digest = verify_image(Path(path), kind)
+        except ImageError as exc:
+            emit({"schema": SCHEMA, "status": 422, "error": str(exc)})
+            return 2
+        images[kind] = digest
+
+    existing = install_mod.read_manifest(resolved.home)
+    if existing.get("images"):
+        if existing["images"] == images:
+            emit({"schema": SCHEMA, "status": 409, "error": "already installed",
+                  "home": str(resolved.home), "images": images})
+            return 0
+        emit({"schema": SCHEMA, "status": 409,
+              "error": "different zi/su digest already installed",
+              "home": str(resolved.home), "installed": existing["images"],
+              "images": images})
+        return 0
+
+    try:
+        payload = install_mod.install(resolved)
+    except install_mod.InstallError as exc:
+        emit({"schema": SCHEMA, "status": exc.code, "error": exc.message,
+              "preflight": exc.details})
+        return exc.code
+
+    manifest = install_mod.read_manifest(resolved.home)
+    manifest["images"] = images
+    target = lib_dir(resolved.home) / INSTALL_MANIFEST
+    target.parent.mkdir(parents=True, exist_ok=True)
+    import json as _json
+
+    target.write_text(_json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                      encoding="utf-8")
+    emit({"schema": SCHEMA, "status": 201, "home": str(resolved.home),
+          "images": images, "manifest": str(target)})
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -154,6 +217,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         emit({"schema": SCHEMA, **payload})
         return 0
+
+    if args.command == "install":
+        return _cmd_install(args, state_root)
 
     if args.command == "serve":
         from .serve import serve_loop

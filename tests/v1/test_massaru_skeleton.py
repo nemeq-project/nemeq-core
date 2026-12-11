@@ -175,7 +175,6 @@ class TestInspect:
 
 
 STUB_CASES = [
-    ("install", ("zi", "su")),
     ("run", ("epishu-1",)),
     ("sleep", ("epishu-1",)),
     ("stop", ("epishu-1",)),
