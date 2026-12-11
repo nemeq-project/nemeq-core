@@ -315,6 +315,45 @@ MUTANTS: list[dict[str, str]] = [
         "new": """            if False:""",
     },
 
+    {
+        "id": "M29",
+        "name": "egress_no_lease_conflict",
+        "file": "massaru/egress.py",
+        "test": "test_lease_conflict_and_release",
+        "old": """            if held is not None:
+                _, lease = held
+                raise Conflict(""",
+        "new": """            if False:
+                _, lease = held
+                raise Conflict(""",
+    },
+    {
+        "id": "M30",
+        "name": "egress_no_reservation_rollback",
+        "file": "massaru/egress.py",
+        "test": "test_reservation_quota_and_cancel",
+        "old": '''            reservation.status = "cancelled"''',
+        "new": '''            reservation.status = "reserved"''',
+    },
+    {
+        "id": "M31",
+        "name": "egress_no_epoch_check",
+        "file": "massaru/egress.py",
+        "test": "test_stale_epoch_rejected",
+        "old": """        if int(epoch) != self.current_epoch:
+            raise StaleEpoch(
+                f"stale epoch {epoch}: current {self.current_epoch}")""",
+        "new": """        return""",
+    },
+    {
+        "id": "M32",
+        "name": "egress_ledger_with_text",
+        "file": "massaru/egress.py",
+        "test": "test_commit_ledger_and_dedupe",
+        "old": """        return {"effect_id": self.effect, "ts": self.ts, "awilu": self.awilu,""",
+        "new": """        return {"prompt_text": "", "effect_id": self.effect, "ts": self.ts,
+                "awilu": self.awilu,""",
+    },
 ]
 
 
