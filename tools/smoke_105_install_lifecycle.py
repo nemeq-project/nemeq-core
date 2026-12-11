@@ -7,7 +7,7 @@
 
 Пример:
     python3 tools/smoke_105_install_lifecycle.py \
-        --home /tmp/nemeq-smoke-105 --work /tmp/nemeq-smoke-105-work --system
+        --home <tmp>/nemeq-smoke-105 --work <tmp>/nemeq-smoke-105-work --system
 """
 from __future__ import annotations
 

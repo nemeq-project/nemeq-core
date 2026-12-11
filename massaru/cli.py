@@ -127,6 +127,22 @@ def build_parser() -> argparse.ArgumentParser:
 INSTALL_MANIFEST = "INSTALL.json"
 
 
+def _attach_images(payload: dict, state_root: str) -> None:
+    """Добавить digest zi/su из INSTALL.json (issue #105, list/inspect)."""
+    from . import install as install_mod
+    from .layout import PathError, resolve_all
+
+    try:
+        resolved = resolve_all(state_root=state_root, allow_outside_home=True)
+    except PathError:
+        return
+    manifest = install_mod.read_manifest(resolved.home)
+    if manifest.get("images"):
+        payload["images"] = manifest["images"]
+    if manifest.get("layout_version") is not None:
+        payload["layout_version"] = manifest["layout_version"]
+
+
 def _cmd_lifecycle(args, state_root: str) -> int:
     from . import lifecycle
     from .layout import PathError, resolve_all
@@ -215,12 +231,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.command == "list":
-        emit(
-            {
-                "schema": SCHEMA,
-                "epishu": list_instances(state_root),
-            }
-        )
+        payload = {
+            "schema": SCHEMA,
+            "epishu": list_instances(state_root),
+        }
+        _attach_images(payload, state_root)
+        emit(payload)
         return 0
 
     if args.command == "inspect":
@@ -244,7 +260,9 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             return 1
-        emit({"schema": SCHEMA, **payload})
+        data = {"schema": SCHEMA, **payload}
+        _attach_images(data, state_root)
+        emit(data)
         return 0
 
     if args.command == "install":

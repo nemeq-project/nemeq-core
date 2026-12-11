@@ -23,13 +23,16 @@ def _image(root: Path, kind: str) -> Path:
     return image
 
 
-def _run(home: Path, zi: Path, su: Path) -> tuple[int, dict]:
+def _run_argv(home: Path, argv: list[str]) -> tuple[int, dict]:
     env = dict(os.environ, NEMEQ_HOME=str(home))
-    proc = subprocess.run(
-        [sys.executable, "-m", "massaru", "install", str(zi), str(su)],
-        cwd=ROOT, env=env, capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, "-m", "massaru", *argv],
+                          cwd=ROOT, env=env, capture_output=True, text=True)
     out = [line for line in proc.stdout.splitlines() if line.strip()]
     return proc.returncode, json.loads(out[-1]) if out else {}
+
+
+def _run(home: Path, zi: Path, su: Path) -> tuple[int, dict]:
+    return _run_argv(home, ["install", str(zi), str(su)])
 
 
 def test_install_writes_digests_and_rejects_duplicate(tmp_path: Path) -> None:
@@ -42,6 +45,9 @@ def test_install_writes_digests_and_rejects_duplicate(tmp_path: Path) -> None:
     manifest = json.loads((home / "lib" / "INSTALL.json").read_text())
     assert manifest["images"] == {
         "zi": image_digest(zi), "su": image_digest(su)}
+    code, listing = _run_argv(home, ["list"])
+    assert code == 0 and listing["images"] == manifest["images"]
+    assert listing["layout_version"] == 6
     code, payload = _run(home, zi, su)
     assert code == 0
     assert payload["status"] == 409 and "already installed" in payload["error"]
