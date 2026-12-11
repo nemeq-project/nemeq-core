@@ -1,0 +1,30 @@
+[
+  {
+    "name": "C3B-M1_no_lease_check",
+    "file": "idu/gateway.py",
+    "old": "        lease = None\n        if self.lease is not None:\n            try:\n                lease = self.lease.acquire(\n                    request.agent, request.provider, request.model,\n                    ttl=self.config.lease_ttl_s,\n                )\n            except LeaseConflict as exc:\n                if reservation is not None:\n                    self._close_reservation(reservation)\n                return finish(exc, status=\"lease\")",
+    "new": "        lease = None\n        if False:\n            pass",
+    "test": "tests/idu/test_core3b.py::test_gateway_lease_conflict_is_409"
+  },
+  {
+    "name": "C3B-M2_no_reservation_rollback",
+    "file": "idu/quota.py",
+    "old": "            reservation = self._reservations.pop(reservation_id, None)\n            if reservation is None or reservation.state != \"reserved\":\n                raise ReservationUnknown(reservation_id)\n            if self.clock() >= reservation.expires_at:\n                raise ReservationExpired(reservation_id)\n            reservation.state = \"rolled_back\"\n            return reservation",
+    "new": "            reservation = self._reservations.get(reservation_id)\n            if reservation is None or reservation.state != \"reserved\":\n                raise ReservationUnknown(reservation_id)\n            return reservation",
+    "test": "tests/idu/test_core3b.py::test_reservation_rollback_frees_quota"
+  },
+  {
+    "name": "C3B-M3_no_epoch_check",
+    "file": "idu/epoch.py",
+    "old": "        if epoch < self.current(agent):\n            raise StaleEpoch(epoch)",
+    "new": "        if False:\n            raise StaleEpoch(epoch)",
+    "test": "tests/idu/test_core3b.py::test_stale_epoch_rejected"
+  },
+  {
+    "name": "C3B-M4_ledger_with_text",
+    "file": "idu/gateway.py",
+    "old": "                \"cost_rub\": cost,\n                \"lease_id\": lease_id,\n            }",
+    "new": "                \"cost_rub\": cost,\n                \"lease_id\": lease_id,\n                \"text\": request.messages,\n            }",
+    "test": "tests/idu/test_core3b.py::test_ledger_without_text_and_with_ids"
+  }
+]

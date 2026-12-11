@@ -83,6 +83,7 @@ class GatewayConfig:
     providers: dict[str, ProviderConfig]
     default_timeout_s: float = 300.0
     max_tokens_per_call: int = 131_072
+    lease_ttl_s: float = 30.0
     audit_path: Path | None = None
     ledger_path: Path | None = None
     capd_state_path: Path | None = None
@@ -139,6 +140,7 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> G
         providers=providers,
         default_timeout_s=float(gate.get("default_timeout_s", 300.0)),
         max_tokens_per_call=int(gate.get("max_tokens_per_call", 131_072)),
+        lease_ttl_s=float(gate.get("lease_ttl_s", 30.0)),
         audit_path=Path(gate["audit_path"]) if gate.get("audit_path") else None,
         ledger_path=Path(gate["ledger_path"]) if gate.get("ledger_path") else None,
         capd_state_path=Path(gate["capd_state_path"]) if gate.get("capd_state_path") else None,
