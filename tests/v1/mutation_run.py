@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Mutation run for the v1 massaru skeleton.
+"""Mutation run for the v1 massaru skeleton + lifecycle (#105).
 
 The v1 slice is read-only; these mutants prove that the skeleton tests can
 fail on the promises that matter now: path safety, no-write list, no-write
-stubs, and the 02b layout key set.
+stubs, and the 02b layout key set.  M19-M21 cover the #105 lifecycle:
+digest-pin enforcement, duplicate-install conflict, and the wait_down
+guard (pid dead AND cgroup empty).
 """
 
 from __future__ import annotations
@@ -213,6 +215,30 @@ MUTANTS: list[dict[str, str]] = [
         "old": """    if not report.errors and pending:""",
         "new": """    if False and not report.errors and pending:""",
     },
+    {
+        "id": "M19",
+        "name": "install_ignores_digest_mismatch",
+        "file": "massaru/lifecycle.py",
+        "test": "test_install_digest_mismatch_unprocessable",
+        "old": """        raise LifecycleError(EXIT_UNPROCESSABLE, str(exc), code="BadZiImage") from exc""",
+        "new": """        raise LifecycleError(EXIT_OK, str(exc), code="BadZiImage") from exc""",
+    },
+    {
+        "id": "M20",
+        "name": "install_ignores_duplicate",
+        "file": "massaru/lifecycle.py",
+        "test": "test_install_duplicate_conflict",
+        "old": """    if instance_file(state_root, name).is_file():""",
+        "new": """    if False:""",
+    },
+    {
+        "id": "M21",
+        "name": "wait_down_ignores_cgroup",
+        "file": "massaru/lifecycle.py",
+        "test": "test_wait_down_guard_pid_dead_but_cgroup_not_empty",
+        "old": """        if _cgroup_empty(cg) and not _pid_alive(pid):""",
+        "new": """        if not _pid_alive(pid):""",
+    },
 
 ]
 
@@ -277,6 +303,13 @@ def main() -> int:
                 ignore=shutil.ignore_patterns(
                     "__pycache__", "*.pyc", ".pytest_cache"
                 ),
+            )
+            # tests/v1 импортируют tools/ (mutation_run_t2, one_million);
+            # без него — ошибка коллекции и ложный «caught» (rc=2).
+            shutil.copytree(
+                ROOT / "tools",
+                root / "tools",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
             try:
                 _apply(root / mutant["file"], mutant["old"], mutant["new"])

@@ -1,12 +1,16 @@
-"""CLI for the Nemeq massaru v1 skeleton.
+"""CLI for the Nemeq massaru v1.
 
 Read-only commands:
     python -m massaru [--state-root DIR] list
     python -m massaru [--state-root DIR] inspect <epishu-id>
 
-Lifecycle commands are explicit skeletons and exit 20 without touching the
-filesystem.  This keeps the v1 read-only promise enforceable while the
-massaru lifecycle lands in later PRs.
+Lifecycle (nemeq-core#105):
+    python -m massaru [--state-root DIR] install [--id ID] <zi> <su>
+    python -m massaru [--state-root DIR] run [--cgroup-root DIR] <epishu-id>
+    python -m massaru [--state-root DIR] stop [--grace S] <epishu-id>
+
+Remaining lifecycle commands are explicit skeletons and exit 20 without
+touching the filesystem.
 """
 
 from __future__ import annotations
@@ -15,17 +19,21 @@ import argparse
 import json
 import math
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import NOT_IMPLEMENTED_EXIT, SCHEMA, VERSION
 from .layout import resolve_state_root
+from .lifecycle import (
+    LifecycleError,
+    install_epishu,
+    run_epishu,
+    stop_epishu,
+)
 from .store import inspect_instance, list_instances
 
 LIFECYCLE_COMMANDS = (
-    "install",
-    "run",
     "sleep",
-    "stop",
     "commit",
     "bind_model",
 )
@@ -78,12 +86,45 @@ def build_parser() -> argparse.ArgumentParser:
     install_parser = subparsers.add_parser(
         "install",
         parents=[common],
-        help="install zi+su (skeleton: not implemented)",
+        help="install zi+su (verify digest pins, lay out 02b)",
     )
     install_parser.add_argument("zi")
     install_parser.add_argument("su")
+    install_parser.add_argument(
+        "--id",
+        default=None,
+        help="epishu id (default: manifest.name of the zi image)",
+    )
 
-    for name in ("run", "sleep", "stop", "commit"):
+    run_parser = subparsers.add_parser(
+        "run",
+        parents=[common],
+        help="run epishu (worker in a dedicated cgroup)",
+    )
+    run_parser.add_argument("epishu_id")
+    run_parser.add_argument(
+        "--cgroup-root",
+        default=None,
+        help="cgroup v2 root (default: $NEMEQ_CG_ROOT or /sys/fs/cgroup/nemeq-epishu)",
+    )
+
+    stop_parser = subparsers.add_parser(
+        "stop",
+        parents=[common],
+        help="stop epishu (SIGTERM + wait_down)",
+    )
+    stop_parser.add_argument("epishu_id")
+    stop_parser.add_argument(
+        "--grace", type=float, default=5.0,
+        help="wait_down timeout in seconds (default: 5.0)",
+    )
+    stop_parser.add_argument(
+        "--cgroup-root",
+        default=None,
+        help="cgroup v2 root (default: $NEMEQ_CG_ROOT or /sys/fs/cgroup/nemeq-epishu)",
+    )
+
+    for name in ("sleep", "commit"):
         command_parser = subparsers.add_parser(
             name,
             parents=[common],
@@ -161,6 +202,67 @@ def main(argv: list[str] | None = None) -> int:
             state_root, once=args.once, interval=args.interval,
             mcp_sock=args.mcp_sock,
         )
+
+    if args.command == "install":
+        try:
+            payload = install_epishu(
+                state_root,
+                Path(args.zi),
+                Path(args.su),
+                epishu_id=args.id,
+            )
+        except LifecycleError as exc:
+            emit(
+                {
+                    "schema": SCHEMA,
+                    "command": "install",
+                    "status": "error",
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            return exc.status
+        emit({"schema": SCHEMA, "command": "install", **payload})
+        return 0
+
+    if args.command == "run":
+        try:
+            payload = run_epishu(
+                state_root, args.epishu_id, cgroup_root=args.cgroup_root,
+            )
+        except LifecycleError as exc:
+            emit(
+                {
+                    "schema": SCHEMA,
+                    "command": "run",
+                    "status": "error",
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            return exc.status
+        emit({"schema": SCHEMA, "command": "run", **payload})
+        return 0
+
+    if args.command == "stop":
+        try:
+            payload = stop_epishu(
+                state_root, args.epishu_id, grace=args.grace,
+                cgroup_root=args.cgroup_root,
+            )
+        except LifecycleError as exc:
+            emit(
+                {
+                    "schema": SCHEMA,
+                    "command": "stop",
+                    "status": "error",
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            return exc.status
+        emit({"schema": SCHEMA, "command": "stop", **payload})
+        return 0
 
     if args.command in LIFECYCLE_COMMANDS:
         emit(

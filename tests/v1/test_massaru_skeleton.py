@@ -174,11 +174,10 @@ class TestInspect:
 # ---------------------------------------------------------------------------
 
 
+# install/run/stop реализованы в #105 (test_massaru_lifecycle.py);
+# здесь остаются только не реализованные стuby.
 STUB_CASES = [
-    ("install", ("zi", "su")),
-    ("run", ("epishu-1",)),
     ("sleep", ("epishu-1",)),
-    ("stop", ("epishu-1",)),
     ("commit", ("epishu-1",)),
     ("bind_model", ("epishu-1", "model-1")),
 ]
