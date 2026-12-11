@@ -41,7 +41,7 @@ jobs:
       - name: Agents mutants (5/5)
         run: python agents/tests/mutation_run.py
 
-      - name: V1 skeleton mutants (18/18)
+      - name: V1 skeleton mutants (21/21)
         run: python tests/v1/mutation_run.py
 
       - name: P0 apiserver mutants (37/37)
