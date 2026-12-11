@@ -92,6 +92,13 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"{name} epishu (skeleton: not implemented)",
         )
         command_parser.add_argument("epishu_id")
+        command_parser.add_argument("--system", action="store_true")
+
+    wait_parser = subparsers.add_parser(
+        "wait_down", parents=[common], help="wait until the unit's cgroup is empty"
+    )
+    wait_parser.add_argument("--timeout", type=float, default=30.0)
+    wait_parser.add_argument("--system", action="store_true")
 
     serve_parser = subparsers.add_parser(
         "serve",
@@ -118,6 +125,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 INSTALL_MANIFEST = "INSTALL.json"
+
+
+def _cmd_lifecycle(args, state_root: str) -> int:
+    from . import lifecycle
+    from .layout import PathError, resolve_all
+
+    try:
+        resolved = resolve_all(state_root=state_root, allow_outside_home=True)
+    except PathError as exc:
+        emit({"schema": SCHEMA, "status": 2, "error": str(exc)})
+        return 2
+    unit = lifecycle.unit_name(resolved.instance)
+    if args.command == "wait_down":
+        result = lifecycle.wait_down(unit, system=args.system,
+                                     timeout=args.timeout)
+        emit({"schema": SCHEMA, **result})
+        return 0 if result["status"] == "down" else 1
+    result = lifecycle.control(unit, "start" if args.command == "run" else "stop",
+                               system=getattr(args, "system", False))
+    emit({"schema": SCHEMA, "status": "ok" if result["returncode"] == 0 else "failed",
+          "unit": unit, **result})
+    return 0 if result["returncode"] == 0 else 2
 
 
 def _cmd_install(args, state_root: str) -> int:
@@ -227,6 +256,9 @@ def main(argv: list[str] | None = None) -> int:
             state_root, once=args.once, interval=args.interval,
             mcp_sock=args.mcp_sock,
         )
+
+    if args.command in ("run", "stop", "wait_down"):
+        return _cmd_lifecycle(args, state_root)
 
     if args.command in LIFECYCLE_COMMANDS:
         emit(
