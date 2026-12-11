@@ -32,6 +32,7 @@ class CapabilityStore:
         self._path = Path(path) if path else None
         self._caps: dict[str, dict] = {}
         self._mtime: int = -1
+        self._size: int = -1
         if self._path is not None:
             self._load()
 
@@ -40,9 +41,12 @@ class CapabilityStore:
         if not self._path.exists():
             return
         try:
-            self._mtime = self._path.stat().st_mtime_ns
+            stat = self._path.stat()
+            self._mtime = stat.st_mtime_ns
+            self._size = stat.st_size
         except OSError:
             self._mtime = -1
+            self._size = -1
         for line in self._path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -58,14 +62,19 @@ class CapabilityStore:
                     rec["revoked"] = True
 
     def _refresh(self) -> None:
-        """Подхватить отзывы/выдачи, сделанные другим процессом (CLI)."""
+        """Подхватить отзывы/выдачи, сделанные другим процессом (CLI).
+
+        Сравниваем (mtime_ns, size): append в пределах одного тика
+        часов файловой системы не меняет mtime, но меняет размер — иначе
+        отзыв чужого экземпляра невиден до следующего тика.
+        """
         if self._path is None:
             return
         try:
-            mtime = self._path.stat().st_mtime_ns
+            stat = self._path.stat()
         except OSError:
             return
-        if mtime != self._mtime:
+        if (stat.st_mtime_ns, stat.st_size) != (self._mtime, self._size):
             self._caps.clear()
             self._load()
 
@@ -78,7 +87,9 @@ class CapabilityStore:
             fh.flush()
             os.fsync(fh.fileno())
         try:
-            self._mtime = self._path.stat().st_mtime_ns
+            stat = self._path.stat()
+            self._mtime = stat.st_mtime_ns
+            self._size = stat.st_size
         except OSError:
             pass
 

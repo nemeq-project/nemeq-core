@@ -1,14 +1,23 @@
-"""Жизненный цикл epishu в CLI massaru (nemeq-core#105).
+"""Жизненный цикл epishu в CLI massaru (nemeq-core#105, #109).
 
-Три команды, три эффекта:
+Срез v0.4 (SDD_nemeq_v0.4 §6, §7.3, §12):
 
 * ``install zi su`` — проверить digest-пины образов (``images.verify_image``),
   разложить 02b-раскладку ``<state-root>/epishu/<id>`` и записать
-  ``instance.toml`` (state=dormant). Дубликат → 409, digest mismatch → 422.
+  ``instance.toml`` (state=dormant; v0.4-поля kind/incarnation_id/
+  lease_ref). Дубликат → 409, digest mismatch → 422.
 * ``run <id>`` — запустить воркера (``massaru.worker``), перевести его в
-  выделенный cgroup v2, state=running + pid.
-* ``stop <id>`` — SIGTERM, затем ``wait_down``: pid мёртв **И** cgroup.procs
-  пуст **И** cgroup-каталог снят. Только тогда state=stopped.
+  выделенный cgroup v2, state=running + pid + generation+1.
+* ``sleep <id>`` — commit-запись в WAL + SIGTERM + wait_down;
+  state=sleeping, cgroup пуст (сон ≠ SIGSTOP).
+* ``stop <id>`` — SIGTERM + wait_down (park, без commit): pid мёртв **И**
+  cgroup.procs пуст **И** cgroup-каталог снят. Только тогда state=stopped.
+* ``commit <id>`` — явная commit-запись WAL ({seq,ts,op:"commit"} + fsync).
+* ``export <id>`` — tar.gz инстанса под <state-root>/exports/.
+
+Идемпотентность (SDD §12): ``--request-id`` → TTL-store
+``<state-root>/state/installation/dedupe.json``; повтор с тем же id
+возвращает закешированный результат без побочных эффектов.
 
 Формат артефакта Zi/Su (v1, ``massaru/images.py``): каталог с
 ``manifest.json`` = {kind, name, version, digest} + контент; digest
@@ -22,13 +31,17 @@ Cgroup: корень = ``--cgroup-root`` > ``NEMEQ_CG_ROOT`` >
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +71,109 @@ _POLL = 0.05
 # Ключи instance.toml, которые пишет сам lifecycle (не materialization).
 _STATE_KEY = "state"
 _PID_KEY = "pid"
+_GENERATION_KEY = "generation"
+
+# Состояния v0.4 (SDD §6): dormant → starting → running → sleeping → dead,
+# плюс failed, crashed; migrating — reserved. Этот срез покрывает переходы
+# run (dormant|stopped → running), sleep (running → sleeping),
+# stop (running → stopped; иначе not_running).
+_RUNNABLE_STATES = ("dormant", "stopped", "dead", "failed", "crashed")
+
+# Идемпотентность (SDD §12): request_id → TTL-store
+# <state-root>/state/installation/dedupe.json.
+_DEDUPE_TTL = 3600.0
+
+
+def _dedupe_path(state_root: Path) -> Path:
+    return state_root / "state" / "installation" / "dedupe.json"
+
+
+def _dedupe_lookup(state_root: Path, request_id: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(_dedupe_path(state_root).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(request_id)
+    if not isinstance(entry, dict):
+        return None
+    ts = entry.get("ts")
+    if not isinstance(ts, (int, float)) or time.time() - ts > _DEDUPE_TTL:
+        return None
+    result = entry.get("result")
+    return result if isinstance(result, dict) else None
+
+
+def _dedupe_store(state_root: Path, request_id: str, result: dict[str, Any]) -> None:
+    path = _dedupe_path(state_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    data: dict[str, Any] = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = {
+                key: value
+                for key, value in loaded.items()
+                if isinstance(value, dict)
+                and isinstance(value.get("ts"), (int, float))
+                and now - value["ts"] <= _DEDUPE_TTL
+            }
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    data[request_id] = {"ts": now, "result": result}
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _require_instance(
+    state_root: Path, epishu_id: str
+) -> tuple[Path, dict[str, Any]]:
+    path = instance_file(state_root, epishu_id)
+    instance = _read_instance(path)
+    if instance is None:
+        raise LifecycleError(
+            EXIT_NOT_INSTALLED,
+            f"epishu {epishu_id!r} is not installed",
+            code="NotInstalled",
+        )
+    return path, instance
+
+
+# ---------------------------------------------------------------------------
+# WAL commit-запись (SDD §7.3): {seq, ts, op:"commit", checksum, schema}
+# ---------------------------------------------------------------------------
+
+def _wal_commit(state_root: Path, epishu_id: str) -> int:
+    """Дописать commit-запись в <instance>/wal/<YYYYMMDD>.jsonl + fsync.
+
+    seq — счётчик строк в файле (последний seq + 1); возвращает seq.
+    """
+    wal_dir = epishu_dir(state_root, epishu_id) / "wal"
+    wal_dir.mkdir(parents=True, exist_ok=True)
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    path = wal_dir / f"{day}.jsonl"
+    seq = 1
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8").splitlines()
+        seq = len([line for line in lines if line.strip()]) + 1
+    ts = datetime.now(timezone.utc).isoformat()
+    body = json.dumps(
+        {"seq": seq, "ts": ts, "op": "commit"},
+        sort_keys=True, separators=(",", ":"),
+    )
+    checksum = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    record = json.dumps(
+        {"seq": seq, "ts": ts, "op": "commit", "checksum": checksum, "schema": 1},
+        sort_keys=True, separators=(",", ":"),
+    )
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(record + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return seq
 
 
 class LifecycleError(Exception):
@@ -166,6 +282,11 @@ def install_epishu(
         actual_digest=su_digest, manifest=su_manifest,
     )
     payload = materialize_instance(name, spec, zi_obs, su_obs)
+    # v0.4-поля instance.toml (SDD §4): kind, incarnation_id (UUID пары),
+    # lease_ref — заготовка под bind_model/assign_endpoint (следующий шаг).
+    payload["kind"] = "epishu"
+    payload["incarnation_id"] = str(uuid.uuid4())
+    payload["lease_ref"] = ""
 
     _write_instance(instance_file(state_root, name), payload)
     # Остальные STANDARD_FILES: tush.toml — заготовка инкарнации;
@@ -278,21 +399,29 @@ def run_epishu(
     epishu_id: str,
     *,
     cgroup_root: str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Запустить воркера в выделенном cgroup; state=running + pid."""
-    path = instance_file(state_root, epishu_id)
-    instance = _read_instance(path)
-    if instance is None:
-        raise LifecycleError(
-            EXIT_NOT_INSTALLED,
-            f"epishu {epishu_id!r} is not installed",
-            code="NotInstalled",
-        )
+    """Запустить воркера в выделенном cgroup; state=running + pid.
+
+    Переход v0.4: dormant|stopped|dead|failed|crashed → running;
+    generation (счётчик перезапусков, SDD §5) увеличивается на 1.
+    """
+    if request_id:
+        cached = _dedupe_lookup(state_root, request_id)
+        if cached is not None:
+            return cached
+    path, instance = _require_instance(state_root, epishu_id)
     if instance.get(_STATE_KEY) == "running":
         raise LifecycleError(
             EXIT_CONFLICT,
             f"epishu {epishu_id!r} is already running",
             code="AlreadyRunning",
+        )
+    if str(instance.get(_STATE_KEY, "")) not in _RUNNABLE_STATES:
+        raise LifecycleError(
+            EXIT_CONFLICT,
+            f"cannot run epishu {epishu_id!r} from state {instance.get(_STATE_KEY)!r}",
+            code="BadStateTransition",
         )
 
     process = _spawn_worker(epishu_id)
@@ -335,10 +464,22 @@ def run_epishu(
             code="CgroupUnavailable",
         )
 
+    generation = instance.get(_GENERATION_KEY)
+    instance[_GENERATION_KEY] = (
+        int(generation) + 1 if isinstance(generation, int) else 1
+    )
     instance[_STATE_KEY] = "running"
     instance[_PID_KEY] = pid
     _write_instance(path, instance)
-    return {"epishu_id": epishu_id, "state": "running", "pid": pid}
+    result = {
+        "epishu_id": epishu_id,
+        "state": "running",
+        "pid": pid,
+        "generation": instance[_GENERATION_KEY],
+    }
+    if request_id:
+        _dedupe_store(state_root, request_id, result)
+    return result
 
 
 def stop_epishu(
@@ -348,15 +489,9 @@ def stop_epishu(
     grace: float = DEFAULT_GRACE,
     cgroup_root: str | None = None,
 ) -> dict[str, Any]:
-    """SIGTERM + wait_down. Идемпотентен: не запущен → not_running, exit 0."""
-    path = instance_file(state_root, epishu_id)
-    instance = _read_instance(path)
-    if instance is None:
-        raise LifecycleError(
-            EXIT_NOT_INSTALLED,
-            f"epishu {epishu_id!r} is not installed",
-            code="NotInstalled",
-        )
+    """SIGTERM + wait_down (park, без commit). Идемпотентен:
+    не running → not_running, exit 0."""
+    path, instance = _require_instance(state_root, epishu_id)
     if instance.get(_STATE_KEY) != "running":
         return {"epishu_id": epishu_id, "status": "not_running"}
 
@@ -379,3 +514,114 @@ def stop_epishu(
     instance.pop(_PID_KEY, None)
     _write_instance(path, instance)
     return {"epishu_id": epishu_id, "status": "stopped"}
+
+
+# ---------------------------------------------------------------------------
+# sleep / commit / export (v0.4, SDD §6, §7.3, §12)
+# ---------------------------------------------------------------------------
+
+def sleep_epishu(
+    state_root: Path,
+    epishu_id: str,
+    *,
+    grace: float = DEFAULT_GRACE,
+    cgroup_root: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Сон = commit + остановка (не SIGSTOP): state=sleeping, cgroup пуст.
+
+    Требует state=running; иначе 409 BadStateTransition (wake — отдельный
+    шаг, перепроверяет qatum/lease/revoked).
+    """
+    if request_id:
+        cached = _dedupe_lookup(state_root, request_id)
+        if cached is not None:
+            return cached
+    path, instance = _require_instance(state_root, epishu_id)
+    if instance.get(_STATE_KEY) != "running":
+        raise LifecycleError(
+            EXIT_CONFLICT,
+            f"epishu {epishu_id!r} is not running; sleep requires running",
+            code="BadStateTransition",
+        )
+
+    seq = _wal_commit(state_root, epishu_id)
+
+    pid = instance.get(_PID_KEY)
+    cg = _cgroup_dir(_cgroup_root(cgroup_root), epishu_id)
+    if isinstance(pid, int):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    if not isinstance(pid, int) or not wait_down(pid, cg, timeout=grace):
+        raise LifecycleError(
+            EXIT_NOT_INSTALLED,
+            f"wait_down timed out for epishu {epishu_id!r}",
+            code="WaitDownTimeout",
+        )
+
+    instance[_STATE_KEY] = "sleeping"
+    instance.pop(_PID_KEY, None)
+    _write_instance(path, instance)
+    result = {
+        "epishu_id": epishu_id,
+        "status": "sleeping",
+        "state": "sleeping",
+        "commit_seq": seq,
+    }
+    if request_id:
+        _dedupe_store(state_root, request_id, result)
+    return result
+
+
+def commit_epishu(
+    state_root: Path,
+    epishu_id: str,
+    *,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Явная commit-запись в WAL ({seq, ts, op:"commit"} + fsync).
+
+    Состояние не меняет; идемпотентна по request_id (TTL-store).
+    """
+    _require_instance(state_root, epishu_id)
+    if request_id:
+        cached = _dedupe_lookup(state_root, request_id)
+        if cached is not None:
+            return cached
+    seq = _wal_commit(state_root, epishu_id)
+    result = {"epishu_id": epishu_id, "status": "committed", "commit_seq": seq}
+    if request_id:
+        _dedupe_store(state_root, request_id, result)
+    return result
+
+
+def export_epishu(state_root: Path, epishu_id: str) -> dict[str, Any]:
+    """Упаковать инстанс в tar.gz под <state-root>/exports/.
+
+    Возвращает путь, размер и digest артефакта.
+    """
+    base = epishu_dir(state_root, epishu_id)
+    if not instance_file(state_root, epishu_id).is_file():
+        raise LifecycleError(
+            EXIT_NOT_INSTALLED,
+            f"epishu {epishu_id!r} is not installed",
+            code="NotInstalled",
+        )
+    exports = state_root / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target = exports / f"{epishu_id}-{stamp}.tar.gz"
+    with tarfile.open(target, "w:gz") as archive:
+        archive.add(base, arcname=epishu_id)
+    raw = target.read_bytes()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    return {
+        "epishu_id": epishu_id,
+        "status": "exported",
+        "path": str(target),
+        "bytes": len(raw),
+        "digest": digest,
+    }

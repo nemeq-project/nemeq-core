@@ -1711,6 +1711,10 @@ def list_instances(state_root: Path) -> list[dict[str, Any]]:
                 "epishu_id": child.name,
                 "state": str(instance.get("state", "unknown")),
                 "path": str(child),
+                # v0.4-поля (SDD §4): kind, incarnation_id, generation.
+                "kind": str(instance.get("kind", "")),
+                "incarnation_id": str(instance.get("incarnation_id", "")),
+                "generation": instance.get("generation", 0),
             }
         )
     return result

@@ -10,6 +10,7 @@ run/stop идут через CLI-подпроцесс (как на стенде)
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import signal
@@ -282,3 +283,193 @@ def test_wait_down_guard_pid_dead_but_cgroup_not_empty(tmp_path):
     (cg / "cgroup.procs").write_text(f"{victim.pid}\n", encoding="utf-8")
 
     assert wait_down(victim.pid, cg, timeout=0.3) is False
+
+
+# ---------------------------------------------------------------------------
+# sleep / commit / export (v0.4, #109)
+# ---------------------------------------------------------------------------
+
+
+def wal_lines(state_root: Path, epishu_id: str) -> list[dict]:
+    pattern = str(state_root / "epishu" / epishu_id / "wal" / "*.jsonl")
+    lines: list[dict] = []
+    for path in sorted(glob.glob(pattern)):
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                lines.append(json.loads(line))
+    return lines
+
+
+def test_sleep_commit_stop_chain(tmp_path, cg_root):
+    """Критерий #109: run→sleep→stop→commit→export.
+
+    sleep = commit + остановка: state=sleeping, cgroup пуст, WAL-запись
+    есть. stop после sleep — идемпотентный not_running. commit добавляет
+    ещё одну запись. export пакует инстанс.
+    """
+    images = tmp_path / "images"
+    zi = make_image(images, "alpha-zi", "zi")
+    su = make_image(images, "alpha-su", "su")
+    state = tmp_path / "state"
+    assert install(state, zi, su).returncode == 0
+
+    started = run_massaru(
+        "run", "alpha", "--cgroup-root", str(cg_root), state_root=state
+    )
+    assert started.returncode == 0, started.stdout + started.stderr
+
+    slept = run_massaru(
+        "sleep", "alpha", "--cgroup-root", str(cg_root),
+        "--request-id", "sleep-1", state_root=state,
+    )
+    assert slept.returncode == 0, slept.stdout + slept.stderr
+    slept_payload = json.loads(slept.stdout)
+    assert slept_payload["status"] == "sleeping"
+    assert slept_payload["commit_seq"] == 1
+
+    # сон = остановка: cgroup-каталог снят (cgroup.procs пуст)
+    assert not (cg_root / "nemeq-alpha").exists()
+    assert listed(state)[0]["state"] == "sleeping"
+    records = wal_lines(state, "alpha")
+    assert len(records) == 1
+    assert records[0]["op"] == "commit"
+    assert records[0]["checksum"].startswith("sha256:")
+
+    # stop после sleep — идемпотентный not_running
+    stopped = run_massaru(
+        "stop", "alpha", "--cgroup-root", str(cg_root), state_root=state
+    )
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    assert json.loads(stopped.stdout)["status"] == "not_running"
+
+    # явный commit — вторая запись, seq=2
+    committed = run_massaru(
+        "commit", "alpha", "--request-id", "commit-1", state_root=state
+    )
+    assert committed.returncode == 0, committed.stdout + committed.stderr
+    assert json.loads(committed.stdout)["commit_seq"] == 2
+    records = wal_lines(state, "alpha")
+    assert [record["seq"] for record in records] == [1, 2]
+
+    # export: артефакт под <state-root>/exports/
+    exported = run_massaru("export", "alpha", state_root=state)
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    payload = json.loads(exported.stdout)
+    assert payload["status"] == "exported"
+    artifact = Path(payload["path"])
+    assert artifact.is_file() and artifact.stat().st_size > 0
+    assert payload["digest"].startswith("sha256:")
+
+
+def test_sleep_requires_running(tmp_path):
+    """sleep из dormant → 409 BadStateTransition (wake — отдельный шаг)."""
+    images = tmp_path / "images"
+    zi = make_image(images, "alpha-zi", "zi")
+    su = make_image(images, "alpha-su", "su")
+    state = tmp_path / "state"
+    assert install(state, zi, su).returncode == 0
+
+    assert call_main("sleep", "alpha", state_root=state) == 409
+    assert listed(state)[0]["state"] == "dormant"
+
+
+def test_commit_idempotent_request_id(tmp_path):
+    """Повторный commit с тем же request-id — без новой WAL-записи."""
+    images = tmp_path / "images"
+    zi = make_image(images, "alpha-zi", "zi")
+    su = make_image(images, "alpha-su", "su")
+    state = tmp_path / "state"
+    assert install(state, zi, su).returncode == 0
+
+    first = run_massaru(
+        "commit", "alpha", "--request-id", "c-1", state_root=state
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert json.loads(first.stdout)["commit_seq"] == 1
+
+    again = run_massaru(
+        "commit", "alpha", "--request-id", "c-1", state_root=state
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert json.loads(again.stdout)["commit_seq"] == 1  # кеш, не seq=2
+    assert len(wal_lines(state, "alpha")) == 1
+
+    other = run_massaru(
+        "commit", "alpha", "--request-id", "c-2", state_root=state
+    )
+    assert other.returncode == 0, other.stdout + other.stderr
+    assert json.loads(other.stdout)["commit_seq"] == 2
+    assert len(wal_lines(state, "alpha")) == 2
+
+
+def test_run_idempotent_request_id(tmp_path, cg_root):
+    """Повторный run с тем же request-id — кеш, второй воркер не стартует."""
+    images = tmp_path / "images"
+    zi = make_image(images, "alpha-zi", "zi")
+    su = make_image(images, "alpha-su", "su")
+    state = tmp_path / "state"
+    assert install(state, zi, su).returncode == 0
+
+    first = run_massaru(
+        "run", "alpha", "--cgroup-root", str(cg_root),
+        "--request-id", "r-1", state_root=state,
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    pid = json.loads(first.stdout)["pid"]
+
+    again = run_massaru(
+        "run", "alpha", "--cgroup-root", str(cg_root),
+        "--request-id", "r-1", state_root=state,
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert json.loads(again.stdout)["pid"] == pid
+
+    stopped = run_massaru(
+        "stop", "alpha", "--cgroup-root", str(cg_root), state_root=state
+    )
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+
+
+def test_generation_increments_on_run(tmp_path, cg_root):
+    """generation (счётчик перезапусков, SDD §5): run → +1 каждый раз."""
+    images = tmp_path / "images"
+    zi = make_image(images, "alpha-zi", "zi")
+    su = make_image(images, "alpha-su", "su")
+    state = tmp_path / "state"
+    assert install(state, zi, su).returncode == 0
+
+    def generation() -> int:
+        inspected = run_massaru("inspect", "alpha", state_root=state)
+        assert inspected.returncode == 0
+        return json.loads(inspected.stdout)["instance"]["generation"]
+
+    assert generation() == 0
+    for expected in (1, 2):
+        started = run_massaru(
+            "run", "alpha", "--cgroup-root", str(cg_root), state_root=state
+        )
+        assert started.returncode == 0, started.stdout + started.stderr
+        assert json.loads(started.stdout)["generation"] == expected
+        assert generation() == expected
+        stopped = run_massaru(
+            "stop", "alpha", "--cgroup-root", str(cg_root), state_root=state
+        )
+        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+
+
+def test_install_writes_v04_fields(tmp_path):
+    """instance.toml содержит kind/incarnation_id (SDD §4)."""
+    images = tmp_path / "images"
+    zi = make_image(images, "alpha-zi", "zi")
+    su = make_image(images, "alpha-su", "su")
+    state = tmp_path / "state"
+    assert install(state, zi, su).returncode == 0
+
+    inspected = run_massaru("inspect", "alpha", state_root=state)
+    instance = json.loads(inspected.stdout)["instance"]
+    assert instance["kind"] == "epishu"
+    assert len(instance["incarnation_id"]) == 36  # UUID
+
+    entries = listed(state)
+    assert entries[0]["kind"] == "epishu"
+    assert entries[0]["incarnation_id"] == instance["incarnation_id"]

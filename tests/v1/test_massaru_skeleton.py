@@ -174,12 +174,12 @@ class TestInspect:
 # ---------------------------------------------------------------------------
 
 
-# install/run/stop реализованы в #105 (test_massaru_lifecycle.py);
-# здесь остаются только не реализованные стuby.
+# install/run/stop реализованы в #105, sleep/commit/export — в #109
+# (test_massaru_lifecycle.py); здесь остаются только не реализованные
+# стабы (bind_model/assign_endpoint — следующий шаг).
 STUB_CASES = [
-    ("sleep", ("epishu-1",)),
-    ("commit", ("epishu-1",)),
     ("bind_model", ("epishu-1", "model-1")),
+    ("assign_endpoint", ("epishu-1", "ep-1")),
 ]
 
 

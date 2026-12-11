@@ -5,7 +5,8 @@ The v1 slice is read-only; these mutants prove that the skeleton tests can
 fail on the promises that matter now: path safety, no-write list, no-write
 stubs, and the 02b layout key set.  M19-M21 cover the #105 lifecycle:
 digest-pin enforcement, duplicate-install conflict, and the wait_down
-guard (pid dead AND cgroup empty).
+guard (pid dead AND cgroup empty).  M22-M24 cover the #109 v0.4 slice:
+sleep state transition, WAL commit record, and request_id dedupe.
 """
 
 from __future__ import annotations
@@ -238,6 +239,36 @@ MUTANTS: list[dict[str, str]] = [
         "test": "test_wait_down_guard_pid_dead_but_cgroup_not_empty",
         "old": """        if _cgroup_empty(cg) and not _pid_alive(pid):""",
         "new": """        if not _pid_alive(pid):""",
+    },
+    {
+        "id": "M22",
+        "name": "sleep_no_state_transition",
+        "file": "massaru/lifecycle.py",
+        "test": "test_sleep_commit_stop_chain",
+        "old": """    instance[_STATE_KEY] = "sleeping\"""",
+        "new": """    instance[_STATE_KEY] = "running\"""",
+    },
+    {
+        "id": "M23",
+        "name": "commit_no_wal_record",
+        "file": "massaru/lifecycle.py",
+        "test": "test_commit_idempotent_request_id",
+        "old": """    with path.open("a", encoding="utf-8") as handle:
+        handle.write(record + "\\n")
+        handle.flush()
+        os.fsync(handle.fileno())""",
+        "new": """    if record:
+        pass""",
+    },
+    {
+        "id": "M24",
+        "name": "dedupe_ignored",
+        "file": "massaru/lifecycle.py",
+        "test": "test_commit_idempotent_request_id",
+        "old": """    _require_instance(state_root, epishu_id)
+    if request_id:""",
+        "new": """    _require_instance(state_root, epishu_id)
+    if False:""",
     },
 
 ]

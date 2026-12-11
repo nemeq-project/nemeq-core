@@ -4,13 +4,16 @@ Read-only commands:
     python -m massaru [--state-root DIR] list
     python -m massaru [--state-root DIR] inspect <epishu-id>
 
-Lifecycle (nemeq-core#105):
+Lifecycle (nemeq-core#105, #109):
     python -m massaru [--state-root DIR] install [--id ID] <zi> <su>
-    python -m massaru [--state-root DIR] run [--cgroup-root DIR] <epishu-id>
+    python -m massaru [--state-root DIR] run [--cgroup-root DIR] [--request-id ID] <epishu-id>
+    python -m massaru [--state-root DIR] sleep [--cgroup-root DIR] [--request-id ID] <epishu-id>
     python -m massaru [--state-root DIR] stop [--grace S] <epishu-id>
+    python -m massaru [--state-root DIR] commit [--request-id ID] <epishu-id>
+    python -m massaru [--state-root DIR] export <epishu-id>
 
-Remaining lifecycle commands are explicit skeletons and exit 20 without
-touching the filesystem.
+bind_model/assign_endpoint remain explicit skeletons and exit 20 without
+touching the filesystem (следующий шаг, nemeq-core#110).
 """
 
 from __future__ import annotations
@@ -26,16 +29,18 @@ from . import NOT_IMPLEMENTED_EXIT, SCHEMA, VERSION
 from .layout import resolve_state_root
 from .lifecycle import (
     LifecycleError,
+    commit_epishu,
+    export_epishu,
     install_epishu,
     run_epishu,
+    sleep_epishu,
     stop_epishu,
 )
 from .store import inspect_instance, list_instances
 
 LIFECYCLE_COMMANDS = (
-    "sleep",
-    "commit",
     "bind_model",
+    "assign_endpoint",
 )
 
 
@@ -107,6 +112,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="cgroup v2 root (default: $NEMEQ_CG_ROOT or /sys/fs/cgroup/nemeq-epishu)",
     )
+    run_parser.add_argument(
+        "--request-id",
+        default=None,
+        help="idempotency key (TTL-store state/installation/dedupe.json)",
+    )
 
     stop_parser = subparsers.add_parser(
         "stop",
@@ -124,13 +134,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="cgroup v2 root (default: $NEMEQ_CG_ROOT or /sys/fs/cgroup/nemeq-epishu)",
     )
 
-    for name in ("sleep", "commit"):
-        command_parser = subparsers.add_parser(
-            name,
-            parents=[common],
-            help=f"{name} epishu (skeleton: not implemented)",
-        )
-        command_parser.add_argument("epishu_id")
+    sleep_parser = subparsers.add_parser(
+        "sleep",
+        parents=[common],
+        help="sleep epishu (WAL commit + stop; cgroup empty)",
+    )
+    sleep_parser.add_argument("epishu_id")
+    sleep_parser.add_argument(
+        "--grace", type=float, default=5.0,
+        help="wait_down timeout in seconds (default: 5.0)",
+    )
+    sleep_parser.add_argument(
+        "--cgroup-root",
+        default=None,
+        help="cgroup v2 root (default: $NEMEQ_CG_ROOT or /sys/fs/cgroup/nemeq-epishu)",
+    )
+    sleep_parser.add_argument(
+        "--request-id",
+        default=None,
+        help="idempotency key (TTL-store state/installation/dedupe.json)",
+    )
+
+    commit_parser = subparsers.add_parser(
+        "commit",
+        parents=[common],
+        help="append a WAL commit record (fsync before ack)",
+    )
+    commit_parser.add_argument("epishu_id")
+    commit_parser.add_argument(
+        "--request-id",
+        default=None,
+        help="idempotency key (TTL-store state/installation/dedupe.json)",
+    )
+
+    export_parser = subparsers.add_parser(
+        "export",
+        parents=[common],
+        help="pack the instance into <state-root>/exports/",
+    )
+    export_parser.add_argument("epishu_id")
 
     serve_parser = subparsers.add_parser(
         "serve",
@@ -152,6 +194,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bind_parser.add_argument("epishu_id")
     bind_parser.add_argument("model")
+
+    assign_parser = subparsers.add_parser(
+        "assign_endpoint",
+        parents=[common],
+        help="assign an endpoint to an epishu (skeleton: not implemented)",
+    )
+    assign_parser.add_argument("epishu_id")
+    assign_parser.add_argument("endpoint")
 
     return parser
 
@@ -229,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = run_epishu(
                 state_root, args.epishu_id, cgroup_root=args.cgroup_root,
+                request_id=args.request_id,
             )
         except LifecycleError as exc:
             emit(
@@ -262,6 +313,62 @@ def main(argv: list[str] | None = None) -> int:
             )
             return exc.status
         emit({"schema": SCHEMA, "command": "stop", **payload})
+        return 0
+
+    if args.command == "sleep":
+        try:
+            payload = sleep_epishu(
+                state_root, args.epishu_id, grace=args.grace,
+                cgroup_root=args.cgroup_root, request_id=args.request_id,
+            )
+        except LifecycleError as exc:
+            emit(
+                {
+                    "schema": SCHEMA,
+                    "command": "sleep",
+                    "status": "error",
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            return exc.status
+        emit({"schema": SCHEMA, "command": "sleep", **payload})
+        return 0
+
+    if args.command == "commit":
+        try:
+            payload = commit_epishu(
+                state_root, args.epishu_id, request_id=args.request_id,
+            )
+        except LifecycleError as exc:
+            emit(
+                {
+                    "schema": SCHEMA,
+                    "command": "commit",
+                    "status": "error",
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            return exc.status
+        emit({"schema": SCHEMA, "command": "commit", **payload})
+        return 0
+
+    if args.command == "export":
+        try:
+            payload = export_epishu(state_root, args.epishu_id)
+        except LifecycleError as exc:
+            emit(
+                {
+                    "schema": SCHEMA,
+                    "command": "export",
+                    "status": "error",
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            return exc.status
+        emit({"schema": SCHEMA, "command": "export", **payload})
         return 0
 
     if args.command in LIFECYCLE_COMMANDS:
