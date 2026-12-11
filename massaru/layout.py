@@ -63,6 +63,24 @@ STANDARD_FILES = (
     "settlement.jsonl",
 )
 
+# core#3c (02b): минимальный персистентный набор инстанса. Каждая директория
+# — режим 0700; ensure_core3c_dirs идемпотентна и годится для upgrade старых
+# установок (дописывает отсутствующие, выравнивает режим).
+CORE3C_DIRS = ("atoms", "index", "wal", "state", "logs", "exports")
+CORE3C_MODE = 0o700
+
+
+def ensure_core3c_dirs(target: Path) -> list[str]:
+    """Создать 02b-директории инстанса с режимом 0700; вернуть созданные."""
+    created: list[str] = []
+    for name in CORE3C_DIRS:
+        directory = target / name
+        if not directory.exists():
+            directory.mkdir(parents=True, exist_ok=True)
+            created.append(name)
+        os.chmod(directory, CORE3C_MODE)
+    return created
+
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 

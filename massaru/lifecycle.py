@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -50,6 +51,7 @@ from .images import ImageError, verify_image
 from .layout import (
     STANDARD_DIRS,
     STANDARD_FILES,
+    ensure_core3c_dirs,
     epishu_dir,
     instance_file,
     safe_epishu_id,
@@ -271,6 +273,8 @@ def install_epishu(
 
     for directory in STANDARD_DIRS:
         (target / directory).mkdir(parents=True, exist_ok=True)
+    # core#3c (02b): atoms/index/wal/state/logs/exports — 0700.
+    ensure_core3c_dirs(target)
 
     spec = EpishuSpec(zi_ref=str(zi), su_ref=str(su), model="")
     zi_obs = ImageObservation(
@@ -624,4 +628,222 @@ def export_epishu(state_root: Path, epishu_id: str) -> dict[str, Any]:
         "path": str(target),
         "bytes": len(raw),
         "digest": digest,
+    }
+
+
+# ---------------------------------------------------------------------------
+# core#3c (02b): WAL replay, claims, settlement, traces
+# ---------------------------------------------------------------------------
+
+_WAL_SCHEMA = 1
+_SECRET_KEY_RE = re.compile(
+    r"(secret|token|password|passwd|credential|api_?key)", re.IGNORECASE
+)
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Прочитать jsonl-журнал; пустые строки и мусор пропускаются."""
+    records: list[dict[str, Any]] = []
+    if not path.is_file():
+        return records
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _append_jsonl_fsync(path: Path, record: dict[str, Any]) -> None:
+    """Append-only запись + fsync (персистентность до эффекта, SDD §7.3)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _redact(value: Any) -> Any:
+    """Вырезать секреты: ключевые имена (token/secret/...) → [redacted]."""
+    if isinstance(value, dict):
+        return {
+            key: "[redacted]" if _SECRET_KEY_RE.search(key) else _redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return value
+
+
+def wal_replay(state_root: Path, epishu_id: str) -> list[dict[str, Any]]:
+    """Восстановить журнал commit-записей после краха (kill -9): прочитать
+    все WAL-файлы инстанса по порядку, сверить checksum и schema.
+
+    fsync происходит до эффекта (commit_epishu → _wal_commit), поэтому
+    всё заfsync-ившее переживает kill; replay возвращает ровно этот набор.
+    Битая запись → 422 (WalCorrupt).
+    """
+    _require_instance(state_root, epishu_id)
+    wal = epishu_dir(state_root, epishu_id) / "wal"
+    records: list[dict[str, Any]] = []
+    if not wal.is_dir():
+        return records
+    for path in sorted(wal.glob("*.jsonl")):
+        for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), 1
+        ):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise LifecycleError(
+                    EXIT_UNPROCESSABLE,
+                    f"{path.name}:{lineno}: bad json",
+                    code="WalCorrupt",
+                ) from exc
+            if (
+                not isinstance(record, dict)
+                or record.get("schema") != _WAL_SCHEMA
+                or record.get("op") != "commit"
+            ):
+                raise LifecycleError(
+                    EXIT_UNPROCESSABLE,
+                    f"{path.name}:{lineno}: schema mismatch",
+                    code="WalCorrupt",
+                )
+            body = json.dumps(
+                {"seq": record.get("seq"), "ts": record.get("ts"),
+                 "op": record.get("op")},
+                sort_keys=True, separators=(",", ":"),
+            )
+            checksum = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+            if checksum != record.get("checksum"):
+                raise LifecycleError(
+                    EXIT_UNPROCESSABLE,
+                    f"{path.name}:{lineno}: checksum mismatch",
+                    code="WalCorrupt",
+                )
+            records.append(record)
+    return records
+
+
+def claim(
+    state_root: Path,
+    epishu_id: str,
+    key: str,
+    owner: str,
+    *,
+    ttl: float = 3600.0,
+) -> dict[str, Any]:
+    """Занять claim в claims.jsonl: {key, owner, ts, ttl} + fsync.
+
+    Активный дубль (тот же key в пределах ttl) → 409 ClaimConflict.
+    Просроченный claim не блокирует.
+    """
+    _require_instance(state_root, epishu_id)
+    path = epishu_dir(state_root, epishu_id) / "claims.jsonl"
+    now = time.time()
+    for record in _read_jsonl(path):
+        if record.get("key") != key:
+            continue
+        try:
+            held = now - float(record["ts"]) <= float(record["ttl"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if held:
+            raise LifecycleError(
+                EXIT_CONFLICT,
+                f"claim {key!r} held by {record.get('owner')!r}",
+                code="ClaimConflict",
+            )
+    record = {"key": key, "owner": owner, "ts": now, "ttl": ttl}
+    _append_jsonl_fsync(path, record)
+    return record
+
+
+def settle(
+    state_root: Path,
+    epishu_id: str,
+    effect_id: str,
+    *,
+    status: str,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Запись расчёта по effect_id в settlement.jsonl + fsync.
+
+    detail проходит через _redact — секреты в журнал не попадают.
+    """
+    _require_instance(state_root, epishu_id)
+    record = {
+        "effect_id": safe_epishu_id(effect_id),
+        "ts": time.time(),
+        "status": status,
+        "detail": _redact(detail or {}),
+    }
+    _append_jsonl_fsync(
+        epishu_dir(state_root, epishu_id) / "settlement.jsonl", record
+    )
+    return record
+
+
+def trace(
+    state_root: Path,
+    epishu_id: str,
+    effect_id: str,
+    event: str,
+    *,
+    fields: dict[str, Any] | None = None,
+    secrets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Трасс effect_id: traces/<effect_id>.json + fsync.
+
+    Секреты режутся дважды: по именам ключей (_redact) и явным списком
+    значений (подстрока заменяется в строковых полях payload).
+    """
+    _require_instance(state_root, epishu_id)
+    payload: dict[str, Any] = {
+        "effect_id": safe_epishu_id(effect_id),
+        "ts": time.time(),
+        "event": event,
+        "fields": _redact(fields or {}),
+    }
+    for secret in secrets or []:
+        payload = json.loads(
+            json.dumps(payload, sort_keys=True).replace(secret, "[redacted]")
+        )
+    path = (
+        epishu_dir(state_root, epishu_id) / "traces"
+        / f"{safe_epishu_id(effect_id)}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return payload
+
+
+def upgrade_layout(state_root: Path, epishu_id: str) -> dict[str, Any]:
+    """Upgrade старой установки под 02b/core3c: создать отсутствующие
+    директории (0700), выровнять режимы,ensure claims/settlement-файлы.
+    Идемпотентна: повторный прогон ничего не создаёт."""
+    _require_instance(state_root, epishu_id)
+    base = epishu_dir(state_root, epishu_id)
+    created = ensure_core3c_dirs(base)
+    files: list[str] = []
+    for name in ("claims.jsonl", "settlement.jsonl"):
+        path = base / name
+        if not path.exists():
+            path.write_text("", encoding="utf-8")
+            files.append(name)
+    return {
+        "epishu_id": epishu_id,
+        "status": "upgraded",
+        "dirs_created": created,
+        "files_created": files,
     }
