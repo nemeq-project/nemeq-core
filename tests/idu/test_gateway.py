@@ -77,7 +77,9 @@ def test_daily_quota_blocks_second_call(gateway):
     gateway.quota.quotas["vera"] = Quota(max_requests_per_day=1)
     first = gateway.call(make_request())
     assert first.ok
-    second = gateway.call(make_request())
+    # Второй вызов ДРУГОГО содержимого: идентичный повтор дедуплицируется
+    # по effect_id (core#3b), поэтому для квоты нужен новый эффект.
+    second = gateway.call(make_request(messages=[{"role": "user", "content": "иное"}]))
     assert not second.ok
     assert second.error.code == "QuotaExceeded"
     assert len(gateway.transport.calls) == 1

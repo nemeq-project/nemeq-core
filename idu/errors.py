@@ -104,3 +104,27 @@ class StaleEpoch(GatewayError):
             retryable=False,
         )
         self.epoch = epoch
+
+
+class ReservationUnknown(GatewayError):
+    """Резерв не найден (уже закоммичен, откачен или истёк)."""
+
+    def __init__(self, reservation_id: str) -> None:
+        super().__init__(
+            code="ReservationUnknown",
+            message=f"reservation {reservation_id!r} is not active",
+            retryable=False,
+        )
+        self.reservation_id = reservation_id
+
+
+class ReservationExpired(GatewayError):
+    """Резерв истёк до commit/rollback: исход вызова неизвестен."""
+
+    def __init__(self, reservation_id: str) -> None:
+        super().__init__(
+            code="ReservationExpired",
+            message=f"reservation {reservation_id!r} expired before commit",
+            retryable=False,
+        )
+        self.reservation_id = reservation_id

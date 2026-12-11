@@ -22,15 +22,19 @@ from .audit import AuditLog, prompt_digest
 from .authz import CAPABILITY, Authorizer
 from .cache import MemoryCache, ResultCache
 from .config import GatewayConfig, ProviderConfig
+from .effect import EffectStore, effect_id
+from .epoch import EpochGate
 from .errors import (
     GatewayError,
     IdempotencyConflict,
     LLMError,
     QatumDenied,
     QuotaExceeded,
+    StaleEpoch,
     TimeoutUnknown,
 )
 from .grant import verify_grant
+from .lease import LeaseConflict, LeaseStore
 from .metrics import Metrics
 from .providers import OpenAICompatibleProvider, ProviderReply, estimate_tokens
 from .quota import QuotaStore, Usage
@@ -106,6 +110,9 @@ class Gateway:
         require_grant: bool = False,
         service_id: str = "",
         fencing_token: int = 0,
+        lease: LeaseStore | None = None,
+        epoch_gate: EpochGate | None = None,
+        effects: EffectStore | None = None,
         clock=time.time,
     ) -> None:
         self.config = config
@@ -120,6 +127,9 @@ class Gateway:
         self.require_grant = require_grant
         self.service_id = service_id
         self.fencing_token = fencing_token
+        self.lease = lease
+        self.epoch_gate = epoch_gate
+        self.effects = effects if effects is not None else EffectStore()
         self._key_locks: dict[tuple[str, str], threading.Lock] = {}
         self._agent_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
@@ -212,16 +222,88 @@ class Gateway:
         return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def call(self, request: CallRequest) -> CallResult:
-        """Авторизация → singleflight по (agent, key) → сериализация квоты агента."""
+        """Авторизация → дедуп → эпоха → singleflight → квота.
+
+        Повтор того же эффекта (awilu+provider+model+args+epoch) не
+        выполняется второй раз: возвращается известный исход. Дедуп стоит
+        ДО проверки эпохи (как в context store): повтор со старым epoch
+        получает сохранённый результат, а не 409; новый attempt со старым
+        epoch отвергается отдельно. С idempotency_key дедуп ведёт keyed-
+        кэш (status=cached/conflict), слой effect_id — для повторов без ключа.
+        """
         if not self._authorized(request.agent, request.provider):
             return self._denied(request)
         grant_error = self._check_grant(request)
         if grant_error is not None:
             return self._error_result(request, grant_error, "denied")
+        if request.idempotency_key is not None:
+            return self._execute(request)
+        eid = effect_id(
+            request.agent, request.provider, request.model,
+            request.messages, request.tools, request.max_tokens, request.epoch,
+        )
+        cached = self.effects.get(eid)
+        if cached is not None:
+            if cached.get("pending"):
+                return self._error_result(request, TimeoutUnknown(0), "timeout_unknown")
+            return self._dedup_hit(request, cached)
+        self.effects.put_pending(eid)
+        try:
+            result = self._execute(request)
+        finally:
+            if self._cacheable(result):
+                self.effects.put(eid, self._result_to_dict(result))
+            else:
+                # Транзиентный отказ (квота, лиз, эпоха, провайдер): ключ
+                # снимается, чтобы повтор исполнился заново.
+                self.effects.discard(eid)
+        return result
+
+    @staticmethod
+    def _cacheable(result: CallResult) -> bool:
+        """Дедуплицируется успех и неизвестный исход (timeout).
+
+        Ошибки провайдера и отказные состояния (квота/лиз/эпоха) не
+        кэшируются: повтор должен иметь шанс исполниться.
+        """
+        if result.ok:
+            return True
+        return result.error is not None and result.error.code == "TimeoutUnknown"
+
+    def _dedup_hit(self, request: CallRequest, cached: dict) -> CallResult:
+        from dataclasses import replace
+
+        hit = replace(self._result_from_dict(cached), request_id=request.request_id)
+        self.metrics.inc(
+            "nq_idu_llm_requests_total",
+            {"provider": request.provider, "model": request.model, "status": "dedup"},
+        )
+        self.audit.write({
+            "request_id": request.request_id,
+            "idempotency_key": request.idempotency_key,
+            "agent": request.agent, "provider": request.provider, "model": request.model,
+            "status": "dedup", "error_code": hit.error.code if hit.error else None,
+            "usage": hit.usage.to_dict(),
+            "duration_ms": 0, "cost_rub": None,
+            "prompt_sha256": prompt_digest(request.messages),
+            "tools": len(request.tools or []), "message_count": len(request.messages),
+        })
+        return hit
+
+    def _guarded_call(self, request: CallRequest) -> CallResult:
+        """Проверка эпохи перед новым attempt: старый epoch → 409."""
+        if self.epoch_gate is not None:
+            try:
+                self.epoch_gate.check(request.agent, request.epoch)
+            except StaleEpoch as exc:
+                return self._error_result(request, exc, "stale_epoch")
+        return self._call_unlocked(request)
+
+    def _execute(self, request: CallRequest) -> CallResult:
         key = (request.agent, request.idempotency_key) if request.idempotency_key else None
         if key is None:
             with self._agent_lock(request.agent):
-                return self._call_unlocked(request)
+                return self._guarded_call(request)
         fingerprint = self._fingerprint(request)
         with self._lock:
             key_lock = self._key_locks.setdefault(key, threading.Lock())
@@ -252,7 +334,7 @@ class Gateway:
                 return self._conflict(request)
             self.cache.put_pending(key, fingerprint)
             with self._agent_lock(request.agent):
-                result = self._call_unlocked(request)
+                result = self._guarded_call(request)
             self.cache.put(key, fingerprint, self._result_to_dict(result))
             return result
 
@@ -392,63 +474,121 @@ class Gateway:
             )
             return result
 
-        # 2. Лимит на вызов и квота (оценка)
+        # 2. Лимит на вызов и квота (оценка): резерв до вызова
         if request.max_tokens is not None and request.max_tokens > self.config.max_tokens_per_call:
             return finish(
                 QuotaExceeded(request.agent, "max_tokens_per_call", 0, request.max_tokens),
                 status="quota",
             )
         estimate = estimate_tokens(request.messages, request.tools) + (request.max_tokens or 0)
+        reservation = None
         if self.quota is not None:
             try:
-                self.quota.reserve(request.agent, estimate)
+                reservation = self.quota.reserve(request.agent, estimate, ttl=timeout_s)
             except QuotaExceeded as exc:
                 return finish(exc, status="quota")
 
-        with self._lock:
-            self._inflight += 1
-            self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
+        # Лиз на пару (provider, model): пока жив, чужой awilu не пройдёт.
+        lease = None
+        if self.lease is not None:
+            try:
+                lease = self.lease.acquire(
+                    request.agent, request.provider, request.model,
+                    ttl=self.config.lease_ttl_s,
+                )
+            except LeaseConflict as exc:
+                if reservation is not None:
+                    self._close_reservation(reservation)
+                return finish(exc, status="lease")
+
         try:
-            reply: ProviderReply = provider.complete(
-                model=request.model,
-                messages=request.messages,
-                tools=request.tools,
-                max_tokens=request.max_tokens,
-                timeout_s=timeout_s,
-            )
-        except TimeoutError:
-            self._ledger(request, Usage(prompt_tokens=estimate), "timeout_unknown")
-            return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
-        except LLMError as exc:
-            self._ledger(request, Usage(), "error")
-            return finish(exc, status="error")
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                self._ledger(request, Usage(prompt_tokens=estimate), "timeout_unknown")
-                return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
-            self._ledger(request, Usage(), "error")
-            return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
-        except OSError as exc:
-            self._ledger(request, Usage(), "error")
-            return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
-        finally:
             with self._lock:
-                self._inflight -= 1
+                self._inflight += 1
                 self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
+            try:
+                reply: ProviderReply = provider.complete(
+                    model=request.model,
+                    messages=request.messages,
+                    tools=request.tools,
+                    max_tokens=request.max_tokens,
+                    timeout_s=timeout_s,
+                )
+            except TimeoutError:
+                # Исход неизвестен: провайдер мог списать — резерв закрывается
+                # оценкой, факт придёт в ledger со статусом timeout_unknown.
+                if reservation is not None:
+                    self._close_reservation(reservation, estimate)
+                self._ledger(
+                    request, Usage(prompt_tokens=estimate), "timeout_unknown",
+                    cost=self._cost(provider_cfg, Usage(prompt_tokens=estimate)),
+                    lease_id=lease.lease_id if lease is not None else None,
+                )
+                return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
+            except LLMError as exc:
+                if reservation is not None:
+                    self._close_reservation(reservation)
+                self._ledger(
+                    request, Usage(), "error",
+                    lease_id=lease.lease_id if lease is not None else None,
+                )
+                return finish(exc, status="error")
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                    if reservation is not None:
+                        self._close_reservation(reservation, estimate)
+                    self._ledger(
+                        request, Usage(prompt_tokens=estimate), "timeout_unknown",
+                        cost=self._cost(provider_cfg, Usage(prompt_tokens=estimate)),
+                        lease_id=lease.lease_id if lease is not None else None,
+                    )
+                    return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
+                if reservation is not None:
+                    self._close_reservation(reservation)
+                self._ledger(
+                    request, Usage(), "error",
+                    lease_id=lease.lease_id if lease is not None else None,
+                )
+                return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
+            except OSError as exc:
+                if reservation is not None:
+                    self._close_reservation(reservation)
+                self._ledger(
+                    request, Usage(), "error",
+                    lease_id=lease.lease_id if lease is not None else None,
+                )
+                return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
+            finally:
+                with self._lock:
+                    self._inflight -= 1
+                    self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
 
-        # 3. Факт
-        self._ledger(request, reply.usage, "ok")
-        result.text = reply.text
-        result.tool_calls = reply.tool_calls
-        result.finish_reason = reply.finish_reason
-        self.metrics.observe(
-            "nq_idu_llm_duration_seconds",
-            max(0.0, self.clock() - started),
-            {"provider": request.provider, "model": request.model},
-        )
-        return finish(None, status="ok", usage=reply.usage)
+            # 3. Факт: резерв закрывается фактическим расходом
+            if reservation is not None:
+                self._close_reservation(reservation, reply.usage.total)
+            self._ledger(
+                request, reply.usage, "ok",
+                cost=self._cost(provider_cfg, reply.usage),
+                lease_id=lease.lease_id if lease is not None else None,
+            )
+            result.text = reply.text
+            result.tool_calls = reply.tool_calls
+            result.finish_reason = reply.finish_reason
+            self.metrics.observe(
+                "nq_idu_llm_duration_seconds",
+                max(0.0, self.clock() - started),
+                {"provider": request.provider, "model": request.model},
+            )
+            return finish(None, status="ok", usage=reply.usage)
+        finally:
+            if lease is not None:
+                self.lease.release(lease.lease_id)
 
-    def _ledger(self, request: CallRequest, usage: Usage, status: str) -> None:
+    def _ledger(self, request: CallRequest, usage: Usage, status: str, *,
+                cost: float | None = None, lease_id: str | None = None) -> None:
+        """Append-only учёт расхода: токены, стоимость, лиз, request_id.
+
+        Ни промптов, ни ответов, ни ключей — только числа и идентификаторы.
+        """
         if self.quota is None:
             return
         self.quota.commit(
@@ -460,8 +600,30 @@ class Gateway:
                 "model": request.model,
                 "status": status,
                 "total_tokens": usage.total,
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "cost_rub": cost,
+                "lease_id": lease_id,
             }
         )
+
+    def _close_reservation(self, reservation, tokens: int | None = None) -> None:
+        """Закрыть резерв фактом (tokens) или откатом.
+
+        Истёкший/чужой резерв не должен ронять вызов: исход уже зафиксирован
+        в ledger, резерв лишь предварительная оценка.
+        """
+        if reservation is None or self.quota is None:
+            return
+        try:
+            if tokens is None:
+                self.quota.rollback(reservation.reservation_id)
+            else:
+                self.quota.commit_reservation(reservation.reservation_id, tokens)
+        except GatewayError:
+            pass
 
     @staticmethod
     def _cost(cfg: ProviderConfig, usage: Usage) -> float | None:

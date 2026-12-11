@@ -16,11 +16,27 @@ import json
 import os
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .errors import QuotaExceeded
+from .errors import QuotaExceeded, ReservationExpired, ReservationUnknown
+
+
+@dataclass
+class Reservation:
+    """Резерв до вызова: токены держатся до commit/rollback/истечения.
+
+    state: `reserved` (активен), `committed` (исход списан в ledger),
+    `rolled_back` (откачен). Истёкший резерв не блокирует квоту.
+    """
+
+    reservation_id: str
+    agent: str
+    tokens: int
+    expires_at: float
+    state: str = "reserved"
 
 
 @dataclass(frozen=True)
@@ -64,15 +80,25 @@ class QuotaStore:
         *,
         default: Quota | None = None,
         clock=time.time,
+        reservation_ttl_s: float = 300.0,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self.quotas = dict(quotas or {})
         self.default = default
         self.clock = clock
+        self.reservation_ttl_s = reservation_ttl_s
         self._lock = threading.Lock()
+        self._reservations: dict[str, Reservation] = {}
 
     def _quota(self, agent: str) -> Quota | None:
         return self.quotas.get(agent, self.default)
+
+    def _active_reservations(self, agent: str) -> list[Reservation]:
+        now = self.clock()
+        return [
+            r for r in self._reservations.values()
+            if r.agent == agent and r.state == "reserved" and now < r.expires_at
+        ]
 
     def _entries(self) -> list[dict]:
         try:
@@ -103,24 +129,65 @@ class QuotaStore:
             tokens += int(entry.get("total_tokens", 0))
         return requests, tokens
 
-    def reserve(self, agent: str, estimated_tokens: int) -> None:
-        """Проверка до вызова. Бросает QuotaExceeded, не меняя ledger."""
+    def reserve(self, agent: str, estimated_tokens: int,
+                ttl: float | None = None) -> Reservation:
+        """Резерв до вызова. Бросает QuotaExceeded при превышении.
+
+        Возвращает резерв: после вызова — `commit_reservation` (факт)
+        или `rollback` (отказ). Активные резервы учитываются в квоте,
+        истёкшие — нет.
+        """
         with self._lock:
-            self._reserve_locked(agent, estimated_tokens)
+            return self._reserve_locked(agent, estimated_tokens, ttl)
 
-    def _reserve_locked(self, agent: str, estimated_tokens: int) -> None:
+    def _reserve_locked(self, agent: str, estimated_tokens: int,
+                        ttl: float | None = None) -> Reservation:
         quota = self._quota(agent)
-        if quota is None:
-            return
-        if quota.max_tokens_per_call is not None and estimated_tokens > quota.max_tokens_per_call:
-            raise QuotaExceeded(agent, "max_tokens_per_call", 0, estimated_tokens)
+        if quota is not None:
+            if quota.max_tokens_per_call is not None and estimated_tokens > quota.max_tokens_per_call:
+                raise QuotaExceeded(agent, "max_tokens_per_call", 0, estimated_tokens)
 
-        now = self.clock()
-        requests, tokens = self.usage_since(agent, _day_start_utc(now))
-        if quota.max_requests_per_day is not None and requests + 1 > quota.max_requests_per_day:
-            raise QuotaExceeded(agent, "max_requests_per_day", requests, 1)
-        if quota.max_tokens_per_day is not None and tokens + estimated_tokens > quota.max_tokens_per_day:
-            raise QuotaExceeded(agent, "max_tokens_per_day", tokens, estimated_tokens)
+            now = self.clock()
+            requests, tokens = self.usage_since(agent, _day_start_utc(now))
+            active = self._active_reservations(agent)
+            requests += len(active)
+            tokens += sum(r.tokens for r in active)
+            if quota.max_requests_per_day is not None and requests + 1 > quota.max_requests_per_day:
+                raise QuotaExceeded(agent, "max_requests_per_day", requests, 1)
+            if quota.max_tokens_per_day is not None and tokens + estimated_tokens > quota.max_tokens_per_day:
+                raise QuotaExceeded(agent, "max_tokens_per_day", tokens, estimated_tokens)
+
+        reservation = Reservation(
+            reservation_id=f"res_{uuid.uuid4().hex[:16]}",
+            agent=agent,
+            tokens=estimated_tokens,
+            expires_at=self.clock() + (self.reservation_ttl_s if ttl is None else ttl),
+        )
+        self._reservations[reservation.reservation_id] = reservation
+        return reservation
+
+    def commit_reservation(self, reservation_id: str, tokens: int) -> Reservation:
+        """Факт вместо оценки. Резерв уходит из активных; учёт ведёт ledger."""
+        with self._lock:
+            reservation = self._reservations.pop(reservation_id, None)
+            if reservation is None or reservation.state != "reserved":
+                raise ReservationUnknown(reservation_id)
+            if self.clock() >= reservation.expires_at:
+                raise ReservationExpired(reservation_id)
+            reservation.state = "committed"
+            reservation.tokens = tokens
+            return reservation
+
+    def rollback(self, reservation_id: str) -> Reservation:
+        """Отказ до/без вызова: резерв снят, в квоте не числится."""
+        with self._lock:
+            reservation = self._reservations.pop(reservation_id, None)
+            if reservation is None or reservation.state != "reserved":
+                raise ReservationUnknown(reservation_id)
+            if self.clock() >= reservation.expires_at:
+                raise ReservationExpired(reservation_id)
+            reservation.state = "rolled_back"
+            return reservation
 
     def commit(self, record: dict) -> None:
         """Фактический расход. Append + fsync; каталог создаётся заранее."""
