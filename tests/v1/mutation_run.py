@@ -7,6 +7,8 @@ stubs, and the 02b layout key set.  M19-M21 cover the #105 lifecycle:
 digest-pin enforcement, duplicate-install conflict, and the wait_down
 guard (pid dead AND cgroup empty).  M22-M24 cover the #109 v0.4 slice:
 sleep state transition, WAL commit record, and request_id dedupe.
+M25-M28 cover the #111 core3c slice: jsonl fsync, claim duplicate check,
+trace write, and WAL-replay checksum verification.
 """
 
 from __future__ import annotations
@@ -269,6 +271,48 @@ MUTANTS: list[dict[str, str]] = [
     if request_id:""",
         "new": """    _require_instance(state_root, epishu_id)
     if False:""",
+    },
+    # core#3c (02b): claims/settlement/traces/WAL-replay.
+    {
+        "id": "M25",
+        "name": "jsonl_append_no_fsync",
+        "file": "massaru/lifecycle.py",
+        "test": "test_claim_fsync_before_ack",
+        "old": """        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\\n")
+        handle.flush()
+        os.fsync(handle.fileno())""",
+        "new": """        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\\n")
+        handle.flush()""",
+    },
+    {
+        "id": "M26",
+        "name": "claim_duplicate_check_skipped",
+        "file": "massaru/lifecycle.py",
+        "test": "test_claim_duplicate_conflict",
+        "old": """        if held:""",
+        "new": """        if False:""",
+    },
+    {
+        "id": "M27",
+        "name": "trace_not_written",
+        "file": "massaru/lifecycle.py",
+        "test": "test_trace_written_without_secrets",
+        "old": """    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\\n")""",
+        "new": """    path.parent.mkdir(parents=True, exist_ok=True)
+    if payload:
+        return payload
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\\n")""",
+    },
+    {
+        "id": "M28",
+        "name": "replay_skips_checksum",
+        "file": "massaru/lifecycle.py",
+        "test": "test_wal_replay_corrupt_record_rejected",
+        "old": """            if checksum != record.get("checksum"):""",
+        "new": """            if False:""",
     },
 
 ]
