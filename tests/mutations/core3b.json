@@ -26,5 +26,12 @@
     "old": "                \"cost_rub\": cost,\n                \"lease_id\": lease_id,\n            }",
     "new": "                \"cost_rub\": cost,\n                \"lease_id\": lease_id,\n                \"text\": request.messages,\n            }",
     "test": "tests/idu/test_core3b.py::test_ledger_without_text_and_with_ids"
+  },
+  {
+    "name": "C3B-M5_no_budget_check",
+    "file": "idu/gateway.py",
+    "old": "            if isinstance(exc, EgressBudgetExceeded):\n                return BudgetDenied(request.agent, str(exc))\n            return QuotaExceeded(request.agent, \"egress_tokens\", 0, estimate)",
+    "new": "            return QuotaExceeded(request.agent, \"egress_tokens\", 0, estimate)",
+    "test": "tests/idu/test_quota_e2e.py::test_egress_budget_denied_402"
   }
 ]

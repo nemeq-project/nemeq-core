@@ -21,10 +21,11 @@ from dataclasses import dataclass, field
 from .audit import AuditLog, prompt_digest
 from .authz import CAPABILITY, Authorizer
 from .cache import MemoryCache, ResultCache
-from .config import GatewayConfig, ProviderConfig
+from .config import ConfigError, GatewayConfig, ProviderConfig
 from .effect import EffectStore, effect_id
 from .epoch import EpochGate
 from .errors import (
+    BudgetDenied,
     GatewayError,
     IdempotencyConflict,
     LLMError,
@@ -39,6 +40,14 @@ from .metrics import Metrics
 from .providers import OpenAICompatibleProvider, ProviderReply, estimate_tokens
 from .quota import QuotaStore, Usage
 from .transport import Transport
+from massaru.egress import (
+    BudgetExceeded as EgressBudgetExceeded,
+    Conflict as EgressConflict,
+    EgressError,
+    EgressGateway,
+    QuotaExceeded as EgressQuotaExceeded,
+    StaleEpoch as EgressStaleEpoch,
+)
 
 
 @dataclass
@@ -113,6 +122,7 @@ class Gateway:
         lease: LeaseStore | None = None,
         epoch_gate: EpochGate | None = None,
         effects: EffectStore | None = None,
+        egress: EgressGateway | None = None,
         clock=time.time,
     ) -> None:
         self.config = config
@@ -130,6 +140,7 @@ class Gateway:
         self.lease = lease
         self.epoch_gate = epoch_gate
         self.effects = effects if effects is not None else EffectStore()
+        self.egress = egress
         self._key_locks: dict[tuple[str, str], threading.Lock] = {}
         self._agent_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
@@ -222,20 +233,26 @@ class Gateway:
         return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def call(self, request: CallRequest) -> CallResult:
-        """Авторизация → дедуп → эпоха → singleflight → квота.
+        """Авторизация → квота (429/402) → дедуп → эпоха → singleflight.
 
         Повтор того же эффекта (awilu+provider+model+args+epoch) не
-        выполняется второй раз: возвращается известный исход. Дедуп стоит
-        ДО проверки эпохи (как в context store): повтор со старым epoch
-        получает сохранённый результат, а не 409; новый attempt со старым
-        epoch отвергается отдельно. С idempotency_key дедуп ведёт keyed-
-        кэш (status=cached/conflict), слой effect_id — для повторов без ключа.
+        выполняется второй раз: возвращается известный исход. Квота стоит
+        ДО дедуп-кэша: повтор не должен возвращать исход в обход лимита.
+        Дедуп стоит ДО проверки эпохи (как в context store): повтор со
+        старым epoch получает сохранённый результат, а не 409; новый
+        attempt со старым epoch отвергается отдельно. С idempotency_key
+        дедуп ведёт keyed-кэш (status=cached/conflict), слой effect_id —
+        для повторов без ключа.
         """
         if not self._authorized(request.agent, request.provider):
             return self._denied(request)
         grant_error = self._check_grant(request)
         if grant_error is not None:
             return self._error_result(request, grant_error, "denied")
+        estimate = estimate_tokens(request.messages, request.tools) + (request.max_tokens or 0)
+        deny = self._pre_dedup_deny(request, estimate)
+        if deny is not None:
+            return self._error_result(request, deny, "quota")
         if request.idempotency_key is not None:
             return self._execute(request)
         eid = effect_id(
@@ -269,6 +286,36 @@ class Gateway:
         if result.ok:
             return True
         return result.error is not None and result.error.code == "TimeoutUnknown"
+
+    def _pre_dedup_deny(self, request: CallRequest,
+                        estimate: int) -> GatewayError | None:
+        """Квота 429/402 ДО дедуп-кэша: повтор не обходит лимит.
+
+        Отказ до `effects.get`/keyed-кэша: если лимит исчерпан, повтор
+        получает отказ, а не сохранённый успех.
+        """
+        if self.quota is not None:
+            return self.quota.would_deny(request.agent, estimate)
+        if self.egress is not None:
+            exc = self.egress.would_deny(
+                estimate, self._estimate_cost(request.provider, estimate))
+            if exc is None:
+                return None
+            if isinstance(exc, EgressBudgetExceeded):
+                return BudgetDenied(request.agent, str(exc))
+            return QuotaExceeded(request.agent, "egress_tokens", 0, estimate)
+        return None
+
+    def _estimate_cost(self, provider: str, estimate: int) -> float:
+        """Оценка стоимости до вызова: максимальный тариф на млн токенов."""
+        try:
+            cfg = self.config.provider(provider)
+        except ConfigError:
+            return 0.0
+        rates = [r for r in (cfg.price_input_per_mtok, cfg.price_output_per_mtok) if r]
+        if not rates:
+            return 0.0
+        return estimate / 1_000_000 * max(rates)
 
     def _dedup_hit(self, request: CallRequest, cached: dict) -> CallResult:
         from dataclasses import replace
@@ -488,6 +535,38 @@ class Gateway:
             except QuotaExceeded as exc:
                 return finish(exc, status="quota")
 
+        # egress (W2-2): lease + reservation ДО вызова провайдера.
+        # Бюджет (402 BudgetDenied) — до вызова; лиз снимается в finally.
+        egress_lease = None
+        egress_reservation = None
+        if self.egress is not None:
+            try:
+                egress_lease = self.egress.acquire_lease(
+                    request.agent, request.provider, request.model,
+                    request.agent, ttl_s=self.config.lease_ttl_s,
+                )
+            except EgressConflict as exc:
+                return finish(
+                    LeaseConflict(request.provider, request.model,
+                                  str(exc.detail.get("owner") or "?")),
+                    status="lease",
+                )
+            try:
+                egress_reservation = self.egress.reserve(
+                    egress_lease.lease_id, estimate,
+                    self._estimate_cost(request.provider, estimate),
+                )
+            except EgressQuotaExceeded:
+                self._release_egress(egress_lease, None)
+                return finish(
+                    QuotaExceeded(request.agent, "egress_tokens", 0, estimate),
+                    status="quota",
+                )
+            except EgressBudgetExceeded as exc:
+                self._release_egress(egress_lease, None)
+                return finish(BudgetDenied(request.agent, str(exc)),
+                              status="budget")
+
         # Лиз на пару (provider, model): пока жив, чужой awilu не пройдёт.
         lease = None
         if self.lease is not None:
@@ -557,10 +636,20 @@ class Gateway:
                     lease_id=lease.lease_id if lease is not None else None,
                 )
                 return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
+            else:
+                # egress: факт коммитится ДО снятия резерва/лиза (finally).
+                if egress_reservation is not None:
+                    ledger_error = self._egress_commit(
+                        request, provider_cfg, egress_reservation, reply.usage)
+                    if ledger_error is not None:
+                        return finish(ledger_error, status="ledger")
             finally:
                 with self._lock:
                     self._inflight -= 1
                     self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
+                # Лиз и резерв egress снимаются в любом исходе: иначе
+                # следующий вызов получает "lease already held".
+                self._release_egress(egress_lease, egress_reservation)
 
             # 3. Факт: резерв закрывается фактическим расходом
             if reservation is not None:
@@ -608,6 +697,45 @@ class Gateway:
                 "lease_id": lease_id,
             }
         )
+
+    def _release_egress(self, lease, reservation) -> None:
+        """Снять резерв (если ещё активен) и лиз — в любом исходе вызова."""
+        if reservation is not None:
+            try:
+                self.egress.cancel_reservation(reservation.reservation_id)
+            except EgressError:
+                pass
+        if lease is not None:
+            try:
+                self.egress.release_lease(lease.lease_id, lease.owner)
+            except EgressError:
+                pass
+
+    def _egress_commit(self, request: CallRequest, provider_cfg: ProviderConfig,
+                       reservation, usage: Usage) -> GatewayError | None:
+        """Факт в egress-ledger: commit(reservation, epoch, effect_id, токены, cost).
+
+        Повторный effect не списывается дважды (dedup внутри egress).
+        """
+        eid = effect_id(
+            request.agent, request.provider, request.model,
+            request.messages, request.tools, request.max_tokens, request.epoch,
+        )
+        try:
+            self.egress.commit(
+                reservation.reservation_id,
+                epoch=request.epoch,
+                effect=eid,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                cost_rub=self._cost(provider_cfg, usage) or 0.0,
+                request_id=request.request_id,
+            )
+        except EgressStaleEpoch:
+            return StaleEpoch(request.epoch)
+        except EgressError as exc:
+            return GatewayError("EgressCommitFailed", str(exc))
+        return None
 
     def _close_reservation(self, reservation, tokens: int | None = None) -> None:
         """Закрыть резерв фактом (tokens) или откатом.

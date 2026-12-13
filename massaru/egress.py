@@ -288,7 +288,8 @@ class EgressGateway:
                 _, lease = held
                 raise Conflict(
                     f"lease already held for {awilu}/{provider}/{model} "
-                    f"by {lease.owner}", lease_id=lease.lease_id)
+                    f"by {lease.owner}", lease_id=lease.lease_id,
+                    owner=lease.owner)
             lease = Lease(new_id(), awilu, provider, model, owner, current,
                           current + ttl_s, ttl_s)
             data.setdefault("leases", {})[lease.lease_id] = lease.to_dict()
@@ -343,6 +344,33 @@ class EgressGateway:
                 tokens += reservation.tokens
                 cost += reservation.cost_rub
         return tokens, cost
+
+    def would_deny(self, tokens: int, cost_rub: float = 0.0, *,
+                   now: float | None = None) -> EgressError | None:
+        """Отказ ДО reserve/дедупа: тот же расчёт, без создания резерва.
+
+        Возвращает QuotaExceeded/BudgetExceeded или None. Нужен, чтобы
+        повтор эффекта не возвращал кэш в обход лимита.
+        """
+        if int(tokens) < 0 or float(cost_rub) < 0:
+            raise EgressError("tokens/cost_rub must be >= 0")
+        current = _now() if now is None else now
+        with self._locked():
+            data = self._reservations()
+            reserved_tokens, reserved_cost = self._reserved_totals(data, current)
+            usage = self._usage()
+            totals = usage.get("totals") or {}
+            used_tokens = int(totals.get("tokens") or 0)
+            used_cost = float(totals.get("cost_rub") or 0.0)
+            if self.max_tokens and used_tokens + reserved_tokens + int(tokens) > self.max_tokens:
+                return QuotaExceeded(
+                    f"token quota exceeded: used {used_tokens} + reserved "
+                    f"{reserved_tokens} + request {tokens} > {self.max_tokens}")
+            if self.max_cost_rub and used_cost + reserved_cost + float(cost_rub) > self.max_cost_rub:
+                return BudgetExceeded(
+                    f"cost quota exceeded: used {used_cost} + reserved "
+                    f"{reserved_cost} + request {cost_rub} > {self.max_cost_rub}")
+            return None
 
     def reserve(self, lease_id: str, tokens: int, cost_rub: float, *,
                 now: float | None = None) -> Reservation:
