@@ -8,6 +8,7 @@ from pathlib import Path
 from massaru.store import Store
 
 from apiserver.handlers import Api
+from apiserver.kalam import SessionLimitStore
 from apiserver.openapi import build_openapi
 from apiserver.server import serve
 
@@ -138,11 +139,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     lease_root = os.environ.get("NEMEQ_LEASE_ROOT") or str(store_path.parent)
     staging_root = resolve_staging_root()
+    # W2-1: per-Kalam лимит сессий на пару (kalam, epishu) — из конфига.
+    try:
+        session_limit = int(os.environ.get("NEMEQ_SESSION_LIMIT", "100"))
+    except ValueError:
+        raise SystemExit("NEMEQ_SESSION_LIMIT must be an integer")
     api = Api(
         store,
         lambda: store.list("grants/")[0],
         staging_root=staging_root,
         lease_root=lease_root,
+        session_limits=SessionLimitStore(limit=session_limit),
     )
     identity, status = identity_snapshot()
     bff_auth = None

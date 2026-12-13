@@ -20,6 +20,7 @@ from .authz import (
 )
 from .pagination import page_list
 from .watchpage import page_events
+from .kalam import SessionLimitError, SessionLimitStore
 from massaru.staging import ACTIVE_PHASES, STOPPED_PHASES, staged_package_present, staging_lock
 from .leases import LeaseConfigError, LeaseController
 
@@ -45,11 +46,13 @@ class Api:
         grants_provider: Any,
         staging_root: str | Path | None = None,
         lease_root: str | Path | None = None,
+        session_limits: SessionLimitStore | None = None,
     ) -> None:
         self.store = store
         self.grants_provider = grants_provider
         self.staging_root = Path(staging_root) if staging_root else None
         self.lease_root = Path(lease_root) if lease_root else self.staging_root
+        self.session_limits = session_limits
         self._lease_ctl: LeaseController | None = None
         self._deny_seq: int = 0
 
@@ -185,7 +188,8 @@ class Api:
         page, next_token = page_list(grants, kind, items, actor, limit, continue_token)
         return to_list(kind, page, next_token=next_token)
 
-    def create(self, plural: str, body: dict, actor: str = "") -> dict:
+    def create(self, plural: str, body: dict, actor: str = "",
+               kalam: str = "") -> dict:
         """Создать объект через admission."""
         actor = require_actor(actor)
         kind = self._get_kind(plural)
@@ -224,6 +228,10 @@ class Api:
                     422, "ProtectedStatusField",
                     "Epishu status is controller-owned and cannot be set on create",
                 )
+        if kind == "Session":
+            # W2-1: лимит пары (kalam, epishu) — отказ ДО записи (без частичного
+            # эффекта); счётчики независимы на каждую пару.
+            self._session_limit_acquire(kalam, decision.spec)
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             if kind == "Epishu":
@@ -234,6 +242,8 @@ class Api:
                                          "status": {}},
                                         expected_rev=0)
             except Exception as exc:  # noqa: BLE001 - классифицируем ниже
+                if kind == "Session":
+                    self._session_limit_release(kalam, decision.spec)
                 # T4.1: дубликат → 409 Conflict
                 cls_name = type(exc).__name__
                 if cls_name in ("ConflictError", "StoreBusy"):
@@ -328,7 +338,8 @@ class Api:
                                     expected_rev=_resource_version(body))
         return status_envelope(kind, stored)
 
-    def delete(self, plural: str, name: str, expected_rv: str | None = None, actor: str = "") -> dict:
+    def delete(self, plural: str, name: str, expected_rv: str | None = None,
+               actor: str = "", kalam: str = "") -> dict:
         """Удалить объект; идемпотентно, но только для видимого scope."""
         actor = require_actor(actor)
         kind = self._get_kind(plural)
@@ -350,6 +361,9 @@ class Api:
         guard = self._staging_guard() if kind == "Epishu" else nullcontext()
         with guard:
             self.store.delete(key_for(plural, name), expected_rev=expected_rv, actor=actor)
+        if kind == "Session" and old is not None:
+            # W2-1: удаление освобождает место в паре (kalam, epishu).
+            self._session_limit_release(kalam, old.get("spec") or {})
         # T4.1: enriched lifecycle audit на успешный delete
         rv = old.get("resourceVersion") if old else None
         self._store_audit_lifecycle(plural, name, "delete", actor, spec, rv)
@@ -374,6 +388,21 @@ class Api:
             kind, plural, events,
             from_rev=from_rev, limit=limit, grants=grants, actor=actor,
         )
+
+    def _session_limit_acquire(self, kalam: str, spec: dict) -> None:
+        """429 SessionLimit при превышении; без Side-эффектов при успехе."""
+        if self.session_limits is None or not kalam:
+            return
+        epishu = str(spec.get("epishuRef") or "")
+        try:
+            self.session_limits.acquire(kalam, epishu)
+        except SessionLimitError as exc:
+            raise Problem(429, "SessionLimit", str(exc)) from exc
+
+    def _session_limit_release(self, kalam: str, spec: dict) -> None:
+        if self.session_limits is None or not kalam:
+            return
+        self.session_limits.release(kalam, str(spec.get("epishuRef") or ""))
 
     def audit_deny(self, plural: str, name: str, verb: str, actor: str,
                    status: int, reason: str, detail: str, redacted: bool = False) -> None:

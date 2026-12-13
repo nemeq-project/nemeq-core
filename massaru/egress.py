@@ -39,6 +39,12 @@ class QuotaExceeded(Conflict):
     pass
 
 
+class BudgetExceeded(EgressError):
+    """Отказ бюджета/оплаты: превышен лимит стоимости (402)."""
+
+    status = 402
+
+
 class StaleEpoch(Conflict):
     pass
 
@@ -362,7 +368,7 @@ class EgressGateway:
                     f"token quota exceeded: used {used_tokens} + reserved "
                     f"{reserved_tokens} + request {tokens} > {self.max_tokens}")
             if self.max_cost_rub and used_cost + reserved_cost + float(cost_rub) > self.max_cost_rub:
-                raise QuotaExceeded(
+                raise BudgetExceeded(
                     f"cost quota exceeded: used {used_cost} + reserved "
                     f"{reserved_cost} + request {cost_rub} > {self.max_cost_rub}")
             reservation = Reservation(

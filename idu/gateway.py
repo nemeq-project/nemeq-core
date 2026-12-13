@@ -24,6 +24,7 @@ from .cache import MemoryCache, ResultCache
 from .config import GatewayConfig, ProviderConfig
 from .errors import (
     GatewayError,
+    BudgetDenied,
     IdempotencyConflict,
     LLMError,
     QatumDenied,
@@ -35,6 +36,13 @@ from .metrics import Metrics
 from .providers import OpenAICompatibleProvider, ProviderReply, estimate_tokens
 from .quota import QuotaStore, Usage
 from .transport import Transport
+from massaru.egress import (
+    BudgetExceeded as EgressBudgetExceeded,
+    EgressError,
+    EgressGateway,
+    QuotaExceeded as EgressQuotaExceeded,
+    effect_id,
+)
 
 
 @dataclass
@@ -107,11 +115,13 @@ class Gateway:
         service_id: str = "",
         fencing_token: int = 0,
         clock=time.time,
+        egress: EgressGateway | None = None,
     ) -> None:
         self.config = config
         self.authorizer = authorizer
         self.transport = transport
         self.quota = quota
+        self.egress = egress
         self.audit = audit or AuditLog(config.audit_path, clock=clock)
         self.metrics = metrics or Metrics()
         self.clock = clock
@@ -405,6 +415,34 @@ class Gateway:
             except QuotaExceeded as exc:
                 return finish(exc, status="quota")
 
+        # 2b. Egress-бюджет провайдера: lease → reservation (overspend-блок
+        # ДО вызова). Отказ бюджета — 402, отказ квоты токенов — 429.
+        lease_id = ""
+        reservation = None
+        if self.egress is not None:
+            try:
+                lease = self.egress.acquire_lease(
+                    request.agent, request.provider, request.model, request.agent)
+                lease_id = lease.lease_id
+                reservation = self.egress.reserve(
+                    lease.lease_id, estimate, self._estimate_cost(provider_cfg, estimate))
+                self._audit_egress(request, "budget_reserve")
+            except EgressQuotaExceeded as exc:
+                self._release_lease(lease_id, request.agent)
+                return finish(
+                    QuotaExceeded(request.agent, "egress_tokens", 0, estimate),
+                    status="quota",
+                )
+            except EgressBudgetExceeded as exc:
+                self._release_lease(lease_id, request.agent)
+                return finish(BudgetDenied(request.agent, exc.message), status="budget")
+            except EgressError as exc:
+                self._release_lease(lease_id, request.agent)
+                return finish(
+                    LLMError(502, f"egress reservation: {exc.message}", retryable=True),
+                    status="error",
+                )
+
         with self._lock:
             self._inflight += 1
             self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
@@ -417,27 +455,34 @@ class Gateway:
                 timeout_s=timeout_s,
             )
         except TimeoutError:
+            self._egress_cancel(reservation)
             self._ledger(request, Usage(prompt_tokens=estimate), "timeout_unknown")
             return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
         except LLMError as exc:
+            self._egress_cancel(reservation)
             self._ledger(request, Usage(), "error")
             return finish(exc, status="error")
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                self._egress_cancel(reservation)
                 self._ledger(request, Usage(prompt_tokens=estimate), "timeout_unknown")
                 return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
+            self._egress_cancel(reservation)
             self._ledger(request, Usage(), "error")
             return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
         except OSError as exc:
+            self._egress_cancel(reservation)
             self._ledger(request, Usage(), "error")
             return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
         finally:
+            self._release_lease(lease_id, request.agent)
             with self._lock:
                 self._inflight -= 1
                 self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
 
         # 3. Факт
         self._ledger(request, reply.usage, "ok")
+        self._egress_commit(request, reservation, provider_cfg, reply)
         result.text = reply.text
         result.tool_calls = reply.tool_calls
         result.finish_reason = reply.finish_reason
@@ -460,6 +505,73 @@ class Gateway:
                 "model": request.model,
                 "status": status,
                 "total_tokens": usage.total,
+            }
+        )
+
+    # ── egress-бюджет (W2-2): reservation → commit, аудит заявок/списаний ──
+
+    @staticmethod
+    def _estimate_cost(cfg: ProviderConfig, tokens: int) -> float:
+        """Оценка стоимости до вызова: выходная цена × оценка токенов."""
+        if cfg.price_output_per_mtok is None:
+            return 0.0
+        return tokens / 1_000_000 * cfg.price_output_per_mtok
+
+    def _release_lease(self, lease_id: str, owner: str) -> None:
+        if not lease_id or self.egress is None:
+            return
+        try:
+            self.egress.release_lease(lease_id, owner)
+        except EgressError:
+            pass  # lease уже снят reconcile/expire — не роняем вызов
+
+    def _egress_cancel(self, reservation) -> None:
+        """Отказ провайдера: резерв снимается, списания нет (без частичных эффектов)."""
+        if reservation is None or self.egress is None:
+            return
+        try:
+            self.egress.cancel_reservation(reservation.reservation_id)
+        except EgressError:
+            pass
+
+    def _egress_commit(self, request: CallRequest, reservation,
+                       cfg: ProviderConfig, reply: ProviderReply) -> None:
+        """Фактическое списание по effect_id; повтор не списывает дважды."""
+        if reservation is None or self.egress is None:
+            return
+        digest = self._fingerprint(request)
+        effect = effect_id(
+            request.agent, request.provider, request.model, digest, request.epoch)
+        cost = self._cost(cfg, reply.usage) or 0.0
+        self.egress.commit(
+            reservation.reservation_id,
+            epoch=request.epoch,
+            effect=effect,
+            prompt_tokens=reply.usage.prompt_tokens,
+            completion_tokens=reply.usage.completion_tokens,
+            cost_rub=cost,
+            request_id=request.request_id,
+        )
+        self._audit_egress(request, "budget_commit", effect=effect)
+
+    def _audit_egress(self, request: CallRequest, status: str,
+                     effect: str | None = None) -> None:
+        self.audit.write(
+            {
+                "request_id": request.request_id,
+                "idempotency_key": request.idempotency_key,
+                "agent": request.agent,
+                "provider": request.provider,
+                "model": request.model,
+                "status": status,
+                "error_code": None,
+                "effect": effect,
+                "usage": Usage().to_dict(),
+                "duration_ms": 0,
+                "cost_rub": None,
+                "prompt_sha256": prompt_digest(request.messages),
+                "tools": len(request.tools or []),
+                "message_count": len(request.messages),
             }
         )
 

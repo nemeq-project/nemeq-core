@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .errors import QuotaExceeded
@@ -54,6 +54,13 @@ class Usage:
 def _day_start_utc(now: float) -> float:
     dt = datetime.fromtimestamp(now, tz=timezone.utc)
     return dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def _seconds_to_utc_midnight(now: float) -> float:
+    """Секунд до сброса суточного окна (UTC-полночь)."""
+    dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    next_midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    return (next_midnight - dt).total_seconds()
 
 
 class QuotaStore:
@@ -116,11 +123,12 @@ class QuotaStore:
             raise QuotaExceeded(agent, "max_tokens_per_call", 0, estimated_tokens)
 
         now = self.clock()
+        retry_after = _seconds_to_utc_midnight(now)
         requests, tokens = self.usage_since(agent, _day_start_utc(now))
         if quota.max_requests_per_day is not None and requests + 1 > quota.max_requests_per_day:
-            raise QuotaExceeded(agent, "max_requests_per_day", requests, 1)
+            raise QuotaExceeded(agent, "max_requests_per_day", requests, 1, retry_after)
         if quota.max_tokens_per_day is not None and tokens + estimated_tokens > quota.max_tokens_per_day:
-            raise QuotaExceeded(agent, "max_tokens_per_day", tokens, estimated_tokens)
+            raise QuotaExceeded(agent, "max_tokens_per_day", tokens, estimated_tokens, retry_after)
 
     def commit(self, record: dict) -> None:
         """Фактический расход. Append + fsync; каталог создаётся заранее."""
