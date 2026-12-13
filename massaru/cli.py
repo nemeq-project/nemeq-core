@@ -186,6 +186,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="MCP data-plane UDS; enables controller loop",
     )
+    serve_parser.add_argument(
+        "--api-url",
+        default=None,
+        help="control-plane API base URL; controller reconciles via API "
+             "(store-unify), MCP not required",
+    )
+    serve_parser.add_argument(
+        "--actor",
+        default=None,
+        help="actor for --api-url (default: $NEMEQ_ACTOR or 'massaru')",
+    )
 
     bind_parser = subparsers.add_parser(
         "bind_model",
@@ -251,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         return serve_loop(
             state_root, once=args.once, interval=args.interval,
             mcp_sock=args.mcp_sock,
+            api_url=getattr(args, "api_url", None),
+            actor=getattr(args, "actor", None),
         )
 
     if args.command == "install":
