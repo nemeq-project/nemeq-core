@@ -136,6 +136,26 @@ class QuotaStore:
             tokens += int(entry.get("total_tokens", 0))
         return requests, tokens
 
+    def would_deny(self, agent: str, estimated_tokens: int) -> QuotaExceeded | None:
+        """Проверить лимиты без создания резерва (перед дедуп-кэшем)."""
+        with self._lock:
+            quota = self._quota(agent)
+            if quota is None:
+                return None
+            if quota.max_tokens_per_call is not None and estimated_tokens > quota.max_tokens_per_call:
+                return QuotaExceeded(agent, "max_tokens_per_call", 0, estimated_tokens)
+            now = self.clock()
+            retry_after = _seconds_to_utc_midnight(now)
+            requests, tokens = self.usage_since(agent, _day_start_utc(now))
+            active = self._active_reservations(agent)
+            requests += len(active)
+            tokens += sum(r.tokens for r in active)
+            if quota.max_requests_per_day is not None and requests + 1 > quota.max_requests_per_day:
+                return QuotaExceeded(agent, "max_requests_per_day", requests, 1, retry_after)
+            if quota.max_tokens_per_day is not None and tokens + estimated_tokens > quota.max_tokens_per_day:
+                return QuotaExceeded(agent, "max_tokens_per_day", tokens, estimated_tokens, retry_after)
+            return None
+
     def reserve(self, agent: str, estimated_tokens: int,
                 ttl: float | None = None) -> Reservation:
         """Резерв до вызова. Бросает QuotaExceeded при превышении.
