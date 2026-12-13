@@ -12,7 +12,9 @@ from .authz import CapdFileAuthorizer
 from .cache import FileCache
 from .grant import load_public_key
 from .config import GatewayConfig, load_config
+from .epoch import EpochGate
 from .gateway import Gateway
+from .lease import LeaseStore
 from .quota import Quota, QuotaStore
 from .server import serve, serve_uds
 from .transport import UrllibTransport
@@ -55,6 +57,8 @@ def build(config: GatewayConfig, capd_path: str | None = None) -> Gateway:
         require_grant=require_grant,
         service_id=os.environ.get("NEMEQ_IDU_SERVICE_ID", ""),
         fencing_token=int(os.environ.get("NEMEQ_IDU_FENCING_TOKEN", "0")),
+        lease=LeaseStore(default_ttl_s=config.lease_ttl_s),
+        epoch_gate=EpochGate(),
     )
 
 
