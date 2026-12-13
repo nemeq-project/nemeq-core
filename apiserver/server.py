@@ -106,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
         except Problem as p:
             return self._send_problem(p)
         actor = self.headers.get("X-Nemeq-Actor", "")
+        kalam = ""
         if self.server.bff_auth is not None:
             try:
                 rec = authenticate(
@@ -113,6 +114,7 @@ class Handler(BaseHTTPRequestHandler):
                     kalam_id=self.server.bff_kalam_id, actor=actor,
                 )
                 actor = rec.actor
+                kalam = rec.kalam_id
             except AuthError as exc:
                 return self._send_problem(problem(exc.status, exc.detail or exc.reason, exc.reason))
         body: dict = {}
@@ -150,14 +152,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.metrics.inc("nq_api_requests_total")
                 return self._send_json(200, payload)
             elif verb == "create":
-                result = api.create(route.plural, body, actor=actor)
+                result = api.create(route.plural, body, actor=actor, kalam=kalam)
             elif verb == "update":
                 result = api.update(route.plural, route.name, body, actor=actor)
             elif verb == "status":
                 result = api.replace_status(route.plural, route.name, body, actor=actor)
             elif verb == "delete":
                 rv = query.get("expectedRv", [None])[0] or query.get("expected_rv", [None])[0]
-                result = api.delete(route.plural, route.name, expected_rv=rv, actor=actor)
+                result = api.delete(route.plural, route.name, expected_rv=rv,
+                                   actor=actor, kalam=kalam)
             else:
                 return self._send_problem(problem(405, "unknown verb", "MethodNotAllowed"))
         except Problem as p:

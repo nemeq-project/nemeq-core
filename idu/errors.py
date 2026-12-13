@@ -41,7 +41,14 @@ class QatumDenied(GatewayError):
 
 
 class QuotaExceeded(GatewayError):
-    def __init__(self, agent: str, limit: str, used: int, requested: int) -> None:
+    def __init__(
+        self,
+        agent: str,
+        limit: str,
+        used: int,
+        requested: int,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(
             code="QuotaExceeded",
             message=(
@@ -52,6 +59,26 @@ class QuotaExceeded(GatewayError):
         )
         self.agent = agent
         self.limit = limit
+        # Секунд до сброса окна квоты; None — окно не суточное.
+        self.retry_after = retry_after
+
+    def to_dict(self) -> dict:
+        payload = super().to_dict()
+        if self.retry_after is not None:
+            payload["retry_after"] = self.retry_after
+        return payload
+
+
+class BudgetDenied(GatewayError):
+    """Отказ оплаты/бюджета: стоимость вне бюджета провайдера (402)."""
+
+    def __init__(self, agent: str, detail: str) -> None:
+        super().__init__(
+            code="BudgetDenied",
+            message=f"agent {agent!r} budget rejected: {detail}",
+            retryable=False,
+        )
+        self.agent = agent
 
 
 class LLMError(GatewayError):

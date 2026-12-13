@@ -15,7 +15,7 @@ import socket
 import stat
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .errors import GatewayError
+from .errors import GatewayError, QuotaExceeded
 from .gateway import CallRequest, Gateway
 
 MAX_BODY = 8 * 1024 * 1024  # 8 МиБ: контекст сессии может быть крупным
@@ -29,11 +29,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         pass  # журнал — audit.jsonl, не stderr
 
-    def _json(self, status: int, payload: dict) -> None:
+    def _json(self, status: int, payload: dict,
+              headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -130,7 +133,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"code": "Internal", "message": str(exc)})
 
         status = 200 if result.ok else _http_status(result.error)
-        return self._json(status, result.to_dict())
+        headers: dict[str, str] = {}
+        if (status == 429 and isinstance(result.error, QuotaExceeded)
+                and result.error.retry_after):
+            headers["Retry-After"] = str(max(1, int(result.error.retry_after)))
+        return self._json(status, result.to_dict(), headers=headers)
 
 
 def _http_status(error: GatewayError | None) -> int:
@@ -140,6 +147,8 @@ def _http_status(error: GatewayError | None) -> int:
         return 403
     if error.code == "QuotaExceeded":
         return 429
+    if error.code == "BudgetDenied":
+        return 402
     if error.code == "TimeoutUnknown":
         return 504
     if error.code == "IdempotencyConflict":
