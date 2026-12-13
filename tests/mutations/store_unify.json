@@ -1,0 +1,9 @@
+[
+  {
+    "name": "SU-M1_reads_mcp_instead_of_api",
+    "file": "massaru/serve.py",
+    "old": "        if api_url:\n            # store-unify",
+    "new": "        if False:\n            # store-unify",
+    "test": "tests/v1/test_api_controller.py::test_serve_api_url_mode_reconciles"
+  }
+]
