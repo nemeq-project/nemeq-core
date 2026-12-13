@@ -46,6 +46,7 @@ class FakeControlPlane:
     def __init__(self, spec: dict):
         self.spec = spec
         self.status_writes: list[dict] = []
+        self.deleted = False
         self.actor = ""
         self.envelope = {
             "apiVersion": "nemeq.io/v1alpha1",
@@ -62,6 +63,11 @@ class FakeControlPlane:
         if not actor:
             return 403, {"title": "Forbidden", "reason": "no_actor"}
         if method == "GET" and path == PREFIX and query.get("watch"):
+            if self.deleted:
+                return 200, {"items": [{"type": "DELETED", "rev": 3, "object": None}],
+                             "metadata": {"nextRev": 3,
+                                          "fromRev": int(query.get("fromRev", "0") or 0),
+                                          "limit": 100}}
             # DELETED-событие (object=null) должно отфильтроваться адаптером.
             events = [
                 {"type": "DELETED", "rev": 1, "object": None},
@@ -72,9 +78,12 @@ class FakeControlPlane:
                                       "fromRev": int(query.get("fromRev", "0") or 0),
                                       "limit": int(query.get("limit", "100") or 100)}}
         if method == "GET" and path == PREFIX:
+            items = [] if self.deleted else [self.envelope]
             return 200, {"apiVersion": "nemeq.io/v1alpha1", "kind": "EpishuList",
-                         "metadata": {"continue": ""}, "items": [self.envelope]}
+                         "metadata": {"continue": ""}, "items": items}
         if method == "GET" and path == PREFIX + "/golem":
+            if self.deleted:
+                return 404, {"title": "NotFound"}
             return 200, self.envelope
         if method == "PUT" and path == PREFIX + "/golem/status":
             self.status_writes.append(body or {})
@@ -189,3 +198,21 @@ def test_serve_api_url_mode_reconciles(plane, monkeypatch):
     assert fake.status_writes, "controller must write status via API"
     assert all(w["status"]["phase"] == "Ready" for w in fake.status_writes)
     assert any(w["status"]["observedGeneration"] == 1 for w in fake.status_writes)
+
+
+def test_deleted_epishu_is_not_reconciled_and_status_is_404(plane) -> None:
+    """Удаление не теряется: DELETED не вызывает apply/status, а claim даёт 404.
+
+    Семантика: удалённый Epishu исчезает из list (контроллер не reconcile-ит
+    несуществующий объект), запоздалый claim/set_observed получает NotFound,
+    и контроллер переживает это без падения.
+    """
+    fake, url, state = plane
+    fake.deleted = True
+    client = ApiDataClient(url, actor="massaru")
+    ctrl = Controller(client, state)
+    assert ctrl.run_once() == 0  # ничего не reconcile-ится
+    assert fake.status_writes == []
+    with pytest.raises(MCPClientError) as exc:
+        client.claim("golem", 1)
+    assert exc.value.status == 404
