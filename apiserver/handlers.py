@@ -6,6 +6,13 @@ from pathlib import Path
 from typing import Any
 
 from .errors import Problem
+
+# Акторы-контроллеры: им разрешено писать status.phase/packageDigest
+# (store-unify: massaru serve --api-url). Список — env, дефолт massaru.
+CONTROLLER_ACTORS = {
+    a.strip() for a in os.environ.get("NEMEQ_CONTROLLER_ACTORS", "massaru").split(",")
+    if a.strip()
+}
 from .resources import RESOURCES, STATUS_SUBRESOURCE, key_for, Reject
 from .envelope import to_envelope, from_envelope, to_list, status_envelope
 from .admission import admit
@@ -325,7 +332,8 @@ class Api:
         new_status = body.get("status", {})
         if not isinstance(new_status, dict):
             raise Problem(422, "Invalid", "status must be an object")
-        if kind == "Epishu" and ("packageDigest" in new_status or "phase" in new_status):
+        if (kind == "Epishu" and ("packageDigest" in new_status or "phase" in new_status)
+                and actor not in CONTROLLER_ACTORS):
             raise Problem(
                 422, "ProtectedStatusField",
                 "status.phase/packageDigest are controller-owned; "

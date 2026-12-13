@@ -113,3 +113,24 @@ def test_replace_status_rejects_phase(monkeypatch, tmp_path: Path) -> None:
         )
     assert exc.value.status == 422
     assert exc.value.reason == "ProtectedStatusField"
+
+
+def test_replace_status_allows_controller_phase(monkeypatch, tmp_path: Path) -> None:
+    """store-unify: актор-контроллер (massaru) вправе писать phase.
+
+    Обычный admin по-прежнему получает 422 (см. тест выше): phase — только
+    контроллер, но контроллеру через API она нужна (massaru serve --api-url).
+    """
+    class Store:
+        def get(self, key):
+            return {"name": "e", "spec": {}, "status": {"phase": "Active"}}
+
+        def put(self, *args, **kwargs):
+            return {"name": "e", "spec": {}, "status": kwargs.get("body", {}).get("status", {})}
+
+    api = Api(Store(), lambda: [], staging_root=tmp_path)
+    monkeypatch.setattr("apiserver.handlers.visible", lambda *a, **k: True)
+    got = api.replace_status(
+        "epishus", "e", {"status": {"phase": "Ready"}}, actor="massaru"
+    )
+    assert got is not None
