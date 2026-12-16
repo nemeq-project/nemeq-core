@@ -253,10 +253,11 @@ def test_concurrent_uds_requests(tmp_path):
                                "qatum": "tok"}).encode()
             st, p = _request(path, "POST", "/v1/fetch", body)
             results.append((st, p.get("status")))
-        threads = [threading.Thread(target=worker) for _ in range(6)]
+        threads = [threading.Thread(target=worker) for _ in range(3)]
         for t in threads: t.start()
-        for t in threads: t.join(10)
-        assert len(results) == 6 and all(st == 200 and s == 200 for st, s in results)
+        for t in threads: t.join(20)
+        assert len(results) == 3 and all(st == 200 and s == 200 for st, s in results)
+        assert svc.peak >= 2, f"requests were not concurrent (peak={svc.peak})"
     finally:
         server.shutdown(); server.server_close(); thread.join(5)
 

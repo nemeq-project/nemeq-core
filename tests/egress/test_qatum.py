@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import tempfile
 import time
 
@@ -19,6 +20,14 @@ def _setup(tmp_path, epoch=3, now=1000.0):
                              registry=JtiRegistry(tmp_path / "jti.json"),
                              clock=lambda: now)
     return key, verifier
+
+
+def _bad_signature_token(token: str) -> str:
+    payload, sig = token.split(".", 1)
+    raw = bytearray(base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4)))
+    raw[0] ^= 0x01
+    bad = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode("ascii")
+    return payload + "." + bad
 
 
 def _token(key, *, exp=1100.0, jti="j1", method="GET", origin="https://example.com",
@@ -42,7 +51,7 @@ def test_valid_qatum_claims_and_replay(tmp_path):
 def test_bad_signature_expired_audience_and_method(tmp_path):
     key, v = _setup(tmp_path)
     with pytest.raises(QatumError, match="bad_signature"):
-        v.verify(_token(key)[:-2] + "AA", epishu_id="awilu-1", method="GET", origin="https://example.com", path="/a")
+        v.verify(_bad_signature_token(_token(key)), epishu_id="awilu-1", method="GET", origin="https://example.com", path="/a")
     with pytest.raises(QatumError, match="expired"):
         v.verify(_token(key, exp=999.0), epishu_id="awilu-1", method="GET", origin="https://example.com", path="/a")
     with pytest.raises(QatumError, match="bad_audience"):
