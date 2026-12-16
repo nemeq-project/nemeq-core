@@ -135,3 +135,27 @@ def test_audit_failure_does_not_leave_policy_without_audit(tmp_path):
     # политика на диске не изменилась (версия та же), состояние перечитано
     assert PolicyStore(tmp_path / "policy.json").export_view()["version"] == v1
     assert s.export_view()["groups"]["web"]["allow"][0]["host"] == "example.com"
+
+
+
+def test_egress_sync_failure_restores_policy_and_egress(tmp_path, monkeypatch):
+    """Fault injection: сбой синхронизации egress.json после замены policy.json."""
+    s = _store(tmp_path)
+    v1 = s.put_group("web", _group("https://example.com"), actor="admin")
+    old_policy = (tmp_path / "policy.json").read_bytes()
+    old_egress = (tmp_path / "egress.json").read_bytes()
+    old_audit = (tmp_path / "policy-audit.jsonl").read_bytes()
+
+    def boom(state):
+        raise OSError("egress sync failed")
+
+    monkeypatch.setattr(s, "_sync_egress", boom)
+    with pytest.raises(OSError):
+        s.put_group("web", _group("https://docs.python.org"), actor="admin")
+    # policy.json и egress.json восстановлены, аудит откатан
+    assert (tmp_path / "policy.json").read_bytes() == old_policy
+    assert (tmp_path / "egress.json").read_bytes() == old_egress
+    assert (tmp_path / "policy-audit.jsonl").read_bytes() == old_audit
+    fresh = PolicyStore(tmp_path / "policy.json")
+    assert fresh.export_view()["version"] == v1
+    assert fresh.export_view()["groups"]["web"]["allow"][0]["host"] == "example.com"

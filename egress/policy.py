@@ -64,6 +64,28 @@ def _origin(value: str) -> tuple[str, str]:
     return f"https://{host}", host
 
 
+def _restore_bytes(path: Path, data: bytes | None) -> None:
+    """Вернуть прежнее содержимое файла (или удалить, если файла не было)."""
+    try:
+        if data is None:
+            if path.exists():
+                path.unlink()
+            return
+        tmp = tempfile.NamedTemporaryFile(prefix=path.name + ".", dir=str(path.parent),
+                                         delete=False)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+    except OSError:
+        pass
+
+
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
@@ -122,8 +144,18 @@ class PolicyStore:
 
     def _save(self, state: dict[str, Any]) -> None:
         state["version"] = int(state.get("version", 0)) + 1
+        old_policy = self.path.read_bytes() if self.path.exists() else None
+        old_egress = self.egress_path.read_bytes() if self.egress_path.exists() else None
         _atomic_write(self.path, state)
-        self._sync_egress(state)
+        try:
+            self._sync_egress(state)
+        except Exception:
+            # синхронизация egress.json не прошла — откатываем и политику, и egress
+            _restore_bytes(self.path, old_policy)
+            _restore_bytes(self.egress_path, old_egress)
+            self._state = None
+            self._sig = None
+            raise
         self._state, self._sig = state, self._file_sig()
 
     def _audit(self, actor: str, action: str, **fields: Any) -> None:
