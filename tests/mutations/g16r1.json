@@ -1,0 +1,23 @@
+[
+  {
+    "name": "G16R1-M1_default_allow_unlisted_origin",
+    "file": "egress/policy.py",
+    "old": "        return Decision(False, \"not_allowed\", version=state[\"version\"])",
+    "new": "        return Decision(True, \"not_allowed\", version=state[\"version\"])",
+    "test": "tests/egress/test_policy_store.py::test_allow_assigned_exact_origin_and_method"
+  },
+  {
+    "name": "G16R1-M2_no_assignment_allow",
+    "file": "egress/policy.py",
+    "old": "            return Decision(False, \"default_deny\", version=state[\"version\"])",
+    "new": "            return Decision(True, \"default_deny\", version=state[\"version\"])",
+    "test": "tests/egress/test_policy_store.py::test_default_deny_without_assignment"
+  },
+  {
+    "name": "G16R1-M3_deny_wildcard_allowed",
+    "file": "egress/policy.py",
+    "old": "        if any(str(x).strip() == \"*\" for x in deny):\n            raise PolicyError(\"deny_wildcard_forbidden\", \"deny:['*'] is forbidden\")",
+    "new": "        if False:\n            raise PolicyError(\"deny_wildcard_forbidden\", \"deny:['*'] is forbidden\")",
+    "test": "tests/egress/test_policy_store.py::test_group_rejects_wildcard_and_deny_all"
+  }
+]
