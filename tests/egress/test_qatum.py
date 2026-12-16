@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import time
 
 import pytest
@@ -23,7 +24,8 @@ def _setup(tmp_path, epoch=3, now=1000.0):
 def _token(key, *, exp=1100.0, jti="j1", method="GET", origin="https://example.com",
            path="/a", epoch=3, epishu="awilu-1", aud="babu"):
     return issue_qatum(key, epishu_id=epishu, incarnation_epoch=epoch, aud=aud,
-                       exp=exp, jti=jti, method=method, origin=origin, path=path)
+                       exp=exp, jti=jti, method=method, origin=origin, path=path,
+                       now=min(1000.0, float(exp) - 1.0))
 
 
 def test_valid_qatum_claims_and_replay(tmp_path):
@@ -72,6 +74,34 @@ def test_corrupt_registry_fails_closed(tmp_path):
     (tmp_path / "jti.json").write_text("{bad", encoding="utf-8")
     with pytest.raises(QatumError, match="registry_unavailable"):
         JtiRegistry(tmp_path / "jti.json")
+
+
+def test_registry_non_string_entries_fail_closed(tmp_path):
+    (tmp_path / "jti.json").write_text(json.dumps({"used": [None]}), encoding="utf-8")
+    with pytest.raises(QatumError, match="registry_corrupt"):
+        JtiRegistry(tmp_path / "jti.json")
+
+
+def test_issue_without_now_checks_real_clock():
+    key = Ed25519PrivateKey.generate()
+    with pytest.raises(QatumError, match="expired"):
+        issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
+                    exp=time.time() - 1, jti="j-exp", method="GET",
+                    origin="https://example.com", path="/a")
+    from egress.qatum import MAX_TTL_S
+    with pytest.raises(QatumError, match="ttl_too_long"):
+        issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
+                    exp=time.time() + MAX_TTL_S + 100, jti="j-ttl", method="GET",
+                    origin="https://example.com", path="/a")
+    # валидный без now — относительно текущего времени
+    good = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
+                       exp=time.time() + 60, jti="j-ok", method="GET",
+                       origin="https://example.com", path="/a")
+    v = QatumVerifier(key.public_key(), audience="babu", current_epoch=lambda ep: 3,
+                      registry=JtiRegistry(tempfile.mkdtemp() + "/jti.json"))
+    claims = v.verify(good, epishu_id="awilu-1", method="GET",
+                      origin="https://example.com", path="/a")
+    assert claims.jti == "j-ok"
 
 
 import base64
@@ -154,7 +184,7 @@ def test_bad_jti_rejected(tmp_path):
     with pytest.raises(QatumError, match="missing_claim"):
         issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
                     exp=1100.0, jti="", method="GET",
-                    origin="https://example.com", path="/a")
+                    origin="https://example.com", path="/a", now=1000.0)
 
 
 def test_bad_public_key_rejected(tmp_path):

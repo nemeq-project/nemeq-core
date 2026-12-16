@@ -168,11 +168,11 @@ def issue_qatum(private_key: Ed25519PrivateKey, *, epishu_id: str, incarnation_e
     exp = float(exp)
     if not math.isfinite(exp):
         raise QatumError("bad_exp")
-    if now is not None:
-        if exp <= now:
-            raise QatumError("expired")
-        if exp - now > MAX_TTL_S:
-            raise QatumError("ttl_too_long")
+    now_eff = time.time() if now is None else now
+    if exp <= now_eff:
+        raise QatumError("expired")
+    if exp - now_eff > MAX_TTL_S:
+        raise QatumError("ttl_too_long")
     if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI_LEN or any(
             c.isspace() or ord(c) < 0x20 for c in jti):
         raise QatumError("missing_claim")
@@ -227,7 +227,9 @@ class JtiRegistry:
             raise QatumError("registry_unavailable") from exc
         if not isinstance(data, dict) or not isinstance(data.get("used"), list):
             raise QatumError("registry_corrupt")
-        self._used = {str(x) for x in data["used"]}
+        if any(not isinstance(x, str) or not x for x in data["used"]):
+            raise QatumError("registry_corrupt")
+        self._used = set(data["used"])
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
