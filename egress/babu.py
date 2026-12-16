@@ -128,43 +128,30 @@ class BabuService:
             self._deny(request_id, epishu_id, request, "kill_switch")
             raise BabuError("kill_switch", 503)
 
-        # qatum строго ДО policy/gate.
+        # qatum-first и gate.admit выполняются внутри fetcher.fetch_gated:
+        # qatum verify -> gate.admit (policy/rate/ledger) -> сеть -> result ledger.
         try:
-            self._verifier.verify(
-                qatum,
-                epishu_id=epishu_id,
-                method=request.method,
-                origin=request.origin,
-                path=request.path,
-            )
-        except QatumError as exc:
-            self._deny(request_id, epishu_id, request, f"qatum_denied:{exc.code}")
-            raise BabuError("qatum_denied", 403, exc.code) from exc
-
-        # gate сам пишет admission/deny-строку.
-        try:
-            admission = self._gate.admit(
-                epishu_id, request.origin, request.method, request_id=request_id
-            )
-        except LedgerError as exc:
-            raise BabuError("ledger_unavailable", 503) from exc
-
-        if not admission.allowed:
-            # deny-строку уже записал gate — только маппинг ответа.
-            raise BabuError(admission.reason or "denied", admission.http_status)
-
-        try:
-            result = self._fetcher.fetch_admitted(
+            result = self._fetcher.fetch_gated(
                 epishu_id,
                 url,
                 method,
-                admission=admission,
+                qatum=qatum,
                 gate=self._gate,
                 ledger=self._ledger,
                 request_id=request_id,
             )
         except FetchError as exc:
-            status = 503 if exc.code in _503_CODES else 502
+            status = getattr(exc, "http_status", None)
+            if not isinstance(status, int):
+                if exc.code in _503_CODES or exc.code.startswith(
+                        ("ledger_unavailable", "policy_unavailable")):
+                    status = 503
+                elif exc.code.startswith("rate:"):
+                    status = 429
+                elif exc.code in ("qatum_denied", "qatum_required", "admission_denied"):
+                    status = 403
+                else:
+                    status = 502
             raise BabuError(exc.code, status, str(exc)) from exc
 
         return BabuResult(

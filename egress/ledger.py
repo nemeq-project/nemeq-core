@@ -12,12 +12,11 @@ import fcntl
 import ipaddress
 import json
 import os
-import secrets
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -259,8 +258,6 @@ class Admission:
     max_bytes: int = 1024 * 1024
     timeout_s: float = 10.0
     concurrency: int = 2
-    capability: str = ""
-    issuer: Any = field(default=None, repr=False, compare=False)
 
 
 class EgressGate:
@@ -282,19 +279,6 @@ class EgressGate:
         self.max_bytes = max_bytes
         self.timeout_s = float(timeout_s)
         self.max_concurrency = max_concurrency
-        self._capabilities: set[str] = set()
-        self._cap_lock = threading.Lock()
-
-    def verify_admission(self, admission: Admission) -> bool:
-        """Одноразовая проверка capability, выданной EgressGate.admit (allowed)."""
-        cap = getattr(admission, "capability", "")
-        if not isinstance(cap, str) or not cap:
-            return False
-        with self._cap_lock:
-            if cap not in self._capabilities:
-                return False
-            self._capabilities.discard(cap)
-            return True
 
     def admit(self, epishu_id: str, origin: str, method: str, *, request_id: str,
               now: float | None = None, ip: str = "", port: int = 443,
@@ -359,14 +343,9 @@ class EgressGate:
         except LedgerError as exc:
             return Admission(False, f"ledger_unavailable:{exc.code}", decision.rule_id,
                              decision.version, group, http_status=503)
-        capability = secrets.token_urlsafe(16)
-        with self._cap_lock:
-            if len(self._capabilities) >= 4096:
-                self._capabilities.pop()
-            self._capabilities.add(capability)
         return Admission(True, "admitted", decision.rule_id, decision.version, group,
                          http_status=200, max_bytes=eff_max, timeout_s=float(eff_timeout),
-                         concurrency=eff_conc, capability=capability, issuer=self)
+                         concurrency=eff_conc)
 
     def _record_or_fail(self, epishu_id: str, origin: str, method: str, request_id: str,
                         decision: Any, outcome: str, reason: str, *, group: str = "",

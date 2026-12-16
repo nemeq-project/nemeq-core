@@ -66,7 +66,7 @@ def _setup(tmp_path, *, allow=True):
         key.public_key(), audience="babu", current_epoch=lambda ep: 1,
         registry=JtiRegistry(tmp_path / "jti.json"), clock=lambda: 1000.0)
     fetcher = EgressFetcher(
-        policy, qatum_verifier=None,
+        policy, qatum_verifier=verifier,
         resolver=lambda host: ["93.184.216.34"],
         connection_factory=_Conn,
     )
@@ -102,7 +102,7 @@ def test_real_qatum_denied_before_policy(tmp_path):
     assert ei.value.code == "qatum_denied" and ei.value.http_status == 403
     rows = _rows(ledger)
     assert len(rows) == 1 and rows[0]["decision"] == "deny"
-    assert rows[0]["reason"].startswith("qatum_denied:")
+    assert rows[0]["reason"].startswith("error:qatum_denied:")
 
 
 def test_real_missing_policy_denied_no_fetch(tmp_path):

@@ -67,9 +67,10 @@ ExchangeFn = Callable[[Any, "FetchRequest", int], tuple[int, bytes, bool]]
 class FetchError(ValueError):
     """Отказ fetcher'а: код machine-readable, detail — для журнала."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, http_status: int | None = None) -> None:
         super().__init__(detail or code)
         self.code = code
+        self.http_status = http_status
 
 
 @dataclass(frozen=True)
@@ -406,24 +407,41 @@ class EgressFetcher:
         return self._fetch_impl(epishu_id, url, method, qatum=qatum, ledger=ledger,
                                 request_id=request_id, admitted=None)
 
-    def fetch_admitted(self, epishu_id: str, url: str, method: str = "GET", *,
-                       admission: Admission, gate: Any,
-                       ledger: EgressLedger | None = None,
-                       request_id: str | None = None) -> FetchResult:
-        """Pre-admitted путь (#330): только с capability, выданной gate.admit.
+    def fetch_gated(self, epishu_id: str, url: str, method: str = "GET", *,
+                    qatum: str | None, gate: Any,
+                    ledger: EgressLedger | None = None,
+                    request_id: str | None = None) -> FetchResult:
+        """Шлюзовый путь (#330): qatum verify -> gate.admit -> сеть -> result ledger.
 
-        Поддельный ``Admission(True, ...)`` отклоняется: gate проверяет
-        одноразовую capability; без неё — FetchError(admission_invalid).
+        qatum проверяется ЗДЕСЬ и ДО gate/policy/rate/сети; публичного
+        pre-admitted API нет — обойти qatum нельзя.
         """
-        if not isinstance(admission, Admission) or not admission.allowed:
-            reason = admission.reason if isinstance(admission, Admission) else "bad_admission"
-            raise FetchError("admission_denied", reason)
-        # Доверенный gate — только реальный EgressGate, выдавший это admission
-        # (issuer привязан к объекту gate в admit); capability одноразовая.
-        if not isinstance(gate, EgressGate) or getattr(admission, "issuer", None) is not gate:
-            raise FetchError("admission_invalid", "admission issuer is not trusted EgressGate")
-        if not gate.verify_admission(admission):
-            raise FetchError("admission_invalid", "admission capability not verified by gate")
+        request = parse_request(url, method)
+        if self.qatum_verifier is None:
+            raise FetchError("qatum_unavailable", "qatum verifier not configured",
+                             http_status=503)
+        if not isinstance(qatum, str) or not qatum:
+            raise FetchError("qatum_required", "qatum token required", http_status=403)
+        try:
+            self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
+                                       method=request.method,
+                                       origin=request.origin, path=request.path)
+        except QatumError as exc:
+            if ledger is not None and request_id:
+                try:
+                    self._result_row(ledger, request_id, epishu_id, request, method,
+                                     error=f"qatum_denied:{exc.code}")
+                except LedgerError as lerr:
+                    raise FetchError("ledger_unavailable", lerr.code,
+                                     http_status=503) from exc
+            raise FetchError("qatum_denied", exc.code, http_status=403) from exc
+        if not isinstance(gate, EgressGate):
+            raise FetchError("gate_invalid", "EgressGate required", http_status=500)
+        admission = gate.admit(epishu_id, request.origin, request.method,
+                               request_id=request_id or uuid.uuid4().hex)
+        if not admission.allowed:
+            raise FetchError(admission.reason or "admission_denied",
+                             admission.rule_id, http_status=admission.http_status)
         return self._fetch_impl(epishu_id, url, method, ledger=ledger,
                                 request_id=request_id, admitted=admission)
 

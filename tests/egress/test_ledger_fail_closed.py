@@ -62,6 +62,11 @@ class _Conn:
         pass
 
 
+class _OkVerifier:
+    def verify(self, token, **kw):
+        return None
+
+
 class _AllowPolicy:
     """Разрешающая policy для реального EgressGate в admitted-тесте."""
 
@@ -86,7 +91,7 @@ def test_result_ledger_is_per_call_under_concurrency(tmp_path):
 
     policy = _AllowPolicy()
     f = EgressFetcher(
-        policy, qatum_verifier=None,
+        policy, qatum_verifier=_OkVerifier(),
         resolver=lambda host: ["93.184.216.34"],
         connection_factory=factory,
     )
@@ -94,27 +99,22 @@ def test_result_ledger_is_per_call_under_concurrency(tmp_path):
     ledger_b = EgressLedger(tmp_path / "b.jsonl")
     gate_a = EgressGate(policy, ledger_a)
     gate_b = EgressGate(policy, ledger_b)
-    adm_a = gate_a.admit("awilu-1", "https://example.com", "GET", request_id="ra")
-    adm_b = gate_b.admit("awilu-1", "https://example.com", "GET", request_id="rb")
-    assert adm_a.allowed and adm_b.allowed
-    calls_before = policy.calls
     ledgers = [ledger_a, ledger_b]
     errors = []
 
-    def run(ledger, rid, admission, gate):
+    def run(ledger, rid, gate):
         try:
-            f.fetch_admitted("awilu-1", "https://example.com/", admission=admission,
-                             gate=gate, ledger=ledger, request_id=rid)
+            f.fetch_gated("awilu-1", "https://example.com/", qatum="tok",
+                          gate=gate, ledger=ledger, request_id=rid)
         except Exception as exc:  # pragma: no cover - diagnostic
             errors.append(exc)
 
-    t1 = threading.Thread(target=run, args=(ledgers[0], "ra", adm_a, gate_a))
-    t2 = threading.Thread(target=run, args=(ledgers[1], "rb", adm_b, gate_b))
+    t1 = threading.Thread(target=run, args=(ledgers[0], "ra", gate_a))
+    t2 = threading.Thread(target=run, args=(ledgers[1], "rb", gate_b))
     t1.start(); t2.start(); t1.join(10); t2.join(10)
     assert not errors
-    assert policy.calls == calls_before  # fetch_admitted не вызывает policy
     for ledger, rid in zip(ledgers, ("ra", "rb")):
         rows = [json.loads(line) for line in ledger.path.read_text().splitlines()]
-        # admission-строка + result-строка
+        # admission-строка + result-строка, каждая в свой ledger
         assert [r["request_id"] for r in rows] == [rid, rid]
-        assert rows[-1]["reason"] == "result:200"
+        assert rows[0]["reason"] == "admitted" and rows[-1]["reason"] == "result:200"
