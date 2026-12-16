@@ -336,6 +336,8 @@ class EgressFetcher:
                 "SSL context must require certificate and hostname verification")
         self.context = ctx
         self._sem = threading.BoundedSemaphore(max_concurrency)
+        self._admission_sems: dict[int, threading.BoundedSemaphore] = {}
+        self._admission_sem_lock = threading.Lock()
         self._dns_pool = ThreadPoolExecutor(
             max_workers=max_dns_workers or max(1, max_concurrency),
             thread_name_prefix="babu-dns")
@@ -387,17 +389,45 @@ class EgressFetcher:
             ip=ip, port=443, method=m, status=status, bytes=bytes_,
             policy_version=0, rule_id="", decision=decision, reason=reason[:128])
 
+    def _admission_sem(self, limit: int) -> threading.BoundedSemaphore:
+        """Семафор per-admission лимита параллелизма (Admission.concurrency)."""
+        limit = max(1, int(limit))
+        with self._admission_sem_lock:
+            sem = self._admission_sems.get(limit)
+            if sem is None:
+                sem = threading.BoundedSemaphore(limit)
+                self._admission_sems[limit] = sem
+            return sem
+
     def fetch(self, epishu_id: str, url: str, method: str = "GET", *,
               qatum: str | None = None, ledger: EgressLedger | None = None,
-              request_id: str | None = None,
-              admitted: Admission | None = None) -> FetchResult:
-        """Проверить qatum и политику до DNS и выполнить безопасную цепочку.
+              request_id: str | None = None) -> FetchResult:
+        """Проверить qatum и политику до DNS и выполнить безопасную цепочку."""
+        return self._fetch_impl(epishu_id, url, method, qatum=qatum, ledger=ledger,
+                                request_id=request_id, admitted=None)
 
-        ``admitted`` — результат Babu-шлюза (qatum уже проверен, policy/rate/
-        ledger allow уже записаны). В этом режиме qatum/policy fetcher'а
-        пропускаются; max_bytes/timeout берутся из Admission. Нужен для #330,
-        чтобы qatum проверялся ДО policy и jti не потреблялся дважды.
+    def fetch_admitted(self, epishu_id: str, url: str, method: str = "GET", *,
+                       admission: Admission, gate: Any,
+                       ledger: EgressLedger | None = None,
+                       request_id: str | None = None) -> FetchResult:
+        """Pre-admitted путь (#330): только с capability, выданной gate.admit.
+
+        Поддельный ``Admission(True, ...)`` отклоняется: gate проверяет
+        одноразовую capability; без неё — FetchError(admission_invalid).
         """
+        if not isinstance(admission, Admission) or not admission.allowed:
+            reason = admission.reason if isinstance(admission, Admission) else "bad_admission"
+            raise FetchError("admission_denied", reason)
+        if (gate is None or not hasattr(gate, "verify_admission")
+                or not gate.verify_admission(admission)):
+            raise FetchError("admission_invalid", "admission capability not verified by gate")
+        return self._fetch_impl(epishu_id, url, method, ledger=ledger,
+                                request_id=request_id, admitted=admission)
+
+    def _fetch_impl(self, epishu_id: str, url: str, method: str = "GET", *,
+                    qatum: str | None = None, ledger: EgressLedger | None = None,
+                    request_id: str | None = None,
+                    admitted: Admission | None = None) -> FetchResult:
         request: FetchRequest | None = None
         try:
             request = parse_request(url, method)
@@ -424,7 +454,11 @@ class EgressFetcher:
                     raise FetchError(decision.reason, decision.rule_id)
             eff_max_bytes = admitted.max_bytes if admitted is not None else self.max_bytes
             eff_timeout = admitted.timeout_s if admitted is not None else self.timeout
-            if not self._sem.acquire(timeout=eff_timeout):
+            if admitted is not None:
+                sem = self._admission_sem(admitted.concurrency)
+            else:
+                sem = self._sem
+            if not sem.acquire(timeout=eff_timeout):
                 raise FetchError("concurrency_timeout", "semaphore")
             try:
                 result = _fetch_chain(
@@ -438,7 +472,7 @@ class EgressFetcher:
                     executor=self._dns_pool,
                 )
             finally:
-                self._sem.release()
+                sem.release()
             if ledger is not None and request_id:
                 try:
                     self._result_row(ledger, request_id, epishu_id, request, method,

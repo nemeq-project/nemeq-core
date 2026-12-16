@@ -65,6 +65,9 @@ class FakeGate:
         self.error = error
         self.calls: List[tuple] = []
 
+    def verify_admission(self, admission) -> bool:
+        return True
+
     def admit(self, epishu_id, origin, method, *, request_id, **kwargs):
         self.calls.append((epishu_id, origin, method, request_id))
         if self.error is not None:
@@ -126,11 +129,11 @@ class FakeFetcher:
         self.error = error
         self.calls: List[dict] = []
 
-    def fetch(self, epishu_id, url, method, *, qatum=None, ledger=None,
-              request_id=None, admitted=None):
+    def fetch_admitted(self, epishu_id, url, method, *, admission, gate,
+                       ledger=None, request_id=None):
         self.calls.append({
             "epishu_id": epishu_id, "url": url, "method": method,
-            "admitted": admitted, "request_id": request_id,
+            "admitted": admission, "gate": gate, "request_id": request_id,
         })
         if self.error is not None:
             raise self.error

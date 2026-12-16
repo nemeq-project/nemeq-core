@@ -16,7 +16,7 @@ DEFAULT_SOCKET = "/run/babu/babu.sock"
 
 
 class BabuHTTPHandler(BaseHTTPRequestHandler):
-    service: Any = None
+    timeout = 5.0
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         pass  # журнал — ledger/audit, не stderr
@@ -30,24 +30,46 @@ class BabuHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.service is None:
+        svc = getattr(self, "service", None)
+        if svc is None:
             return self._json(503, {"code": "Unavailable", "message": "service not bound"})
-        if self.path in ("/healthz", "/readyz"):
+        if self.path == "/healthz":
             return self._json(200, {"status": "ok", "service": "babu"})
+        if self.path == "/readyz":
+            ready_fn = getattr(svc, "ready", None)
+            try:
+                ready = bool(ready_fn()) if callable(ready_fn) else False
+            except Exception:  # noqa: BLE001 - readiness fail-closed
+                ready = False
+            if ready:
+                return self._json(200, {"status": "ready", "service": "babu"})
+            return self._json(503, {"status": "not_ready", "service": "babu"})
         return self._json(404, {"code": "NotFound", "message": "unknown path"})
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path != "/v1/fetch":
             return self._json(404, {"code": "NotFound", "message": "unknown path"})
-        if self.service is None:
+        svc = getattr(self, "service", None)
+        if svc is None:
             return self._json(503, {"code": "Unavailable", "message": "service not bound"})
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw_len = self.headers.get("Content-Length", "")
+        try:
+            length = int(raw_len) if raw_len else 0
+        except (TypeError, ValueError):
+            return self._json(400, {"code": "bad_request",
+                                    "message": "invalid Content-Length"})
         if length <= 0:
             return self._json(400, {"code": "bad_request", "message": "body required"})
         if length > MAX_BODY:
             return self._json(413, {"code": "too_large", "message": "body size"})
         try:
-            payload = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+        except OSError:
+            return self._json(400, {"code": "bad_request", "message": "incomplete body"})
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) != length:
+            return self._json(400, {"code": "bad_request", "message": "incomplete body"})
+        try:
+            payload = json.loads(raw)
         except ValueError:
             return self._json(400, {"code": "bad_request", "message": "invalid JSON"})
         if not isinstance(payload, dict) or not all(
@@ -59,7 +81,7 @@ class BabuHTTPHandler(BaseHTTPRequestHandler):
         if not isinstance(method, str):
             return self._json(400, {"code": "bad_request", "message": "method"})
         try:
-            result = self.service.handle(
+            result = svc.handle(
                 payload["epishu_id"], payload["url"], method, payload["qatum"])
         except Exception as exc:  # noqa: BLE001 - BabuError duck typing
             status = getattr(exc, "http_status", None)
@@ -72,7 +94,7 @@ class BabuHTTPHandler(BaseHTTPRequestHandler):
         try:
             body = base64.b64encode(result.body).decode("ascii")
             out = {
-                "status": int(result.status), "body": body,
+                "status": int(result.status), "body_b64": body,
                 "truncated": bool(result.truncated),
                 "pinned_ip": str(result.pinned_ip), "host": str(result.host),
                 "origin": str(result.origin), "method": str(result.method),
@@ -85,16 +107,23 @@ class BabuHTTPHandler(BaseHTTPRequestHandler):
 
 def serve_babu_uds(service: Any, path: str = DEFAULT_SOCKET, *,
                    mode: int = 0o660, gid: int | None = None,
-                   dry_run: Any = None):
-    """UDS-сервер Babu; lifecycle Idu: flock -> prepare -> bind -> serve."""
-    BabuHTTPHandler.service = service
+                   dry_run: Any = None, handler_timeout: float = 5.0):
+    """UDS-сервер Babu; lifecycle Idu: flock -> prepare -> bind -> serve.
+
+    Каждый сервер получает собственный подкласс handler с service в атрибуте
+    экземпляра (без общего глобального состояния между экземплярами).
+    """
+    class _Handler(BabuHTTPHandler):
+        timeout = handler_timeout
+
+    _Handler.service = service
     lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
     server = None
     keep = dry_run is not None
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         prepare_uds(path, gid=gid, mode=mode)
-        server = UnixHTTPServer(path, BabuHTTPHandler, mode=mode, gid=gid)
+        server = UnixHTTPServer(path, _Handler, mode=mode, gid=gid)
         if keep:
             return server
         server.serve_forever()

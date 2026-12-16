@@ -9,6 +9,7 @@ query, URL, тело и заголовки не логируются нигде.
 """
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from dataclasses import dataclass
@@ -94,6 +95,26 @@ class BabuService:
 
     # -- public ------------------------------------------------------------
 
+    def ready(self) -> bool:
+        """Readiness: qatum verifier есть, policy читается, ledger доступен на запись."""
+        try:
+            if self._verifier is None:
+                return False
+            policy = getattr(self._gate, "policy", None)
+            if policy is None:
+                return False
+            export = getattr(policy, "export_view", None)
+            if export is not None:
+                export()
+            ledger_path = getattr(self._ledger, "path", None)
+            if ledger_path is None:
+                return False
+            fd = os.open(str(ledger_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.close(fd)
+            return True
+        except Exception:  # noqa: BLE001 - readiness fail-closed
+            return False
+
     def handle(self, epishu_id: str, url: str, method: str, qatum) -> BabuResult:
         request_id = uuid.uuid4().hex
 
@@ -133,11 +154,12 @@ class BabuService:
             raise BabuError(admission.reason or "denied", admission.http_status)
 
         try:
-            result = self._fetcher.fetch(
+            result = self._fetcher.fetch_admitted(
                 epishu_id,
                 url,
                 method,
-                admitted=admission,
+                admission=admission,
+                gate=self._gate,
                 ledger=self._ledger,
                 request_id=request_id,
             )

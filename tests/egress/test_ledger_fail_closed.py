@@ -67,6 +67,13 @@ class _SpyPolicy:
         raise AssertionError("admitted-режим не должен вызывать policy")
 
 
+class _GateStub:
+    """Trusted gate (проверка capability отдельно покрыта в test_fetcher_admitted)."""
+
+    def verify_admission(self, admission) -> bool:
+        return True
+
+
 def test_result_ledger_is_per_call_under_concurrency(tmp_path):
     barrier = threading.Barrier(2)
     _Conn.barrier = barrier
@@ -86,8 +93,8 @@ def test_result_ledger_is_per_call_under_concurrency(tmp_path):
 
     def run(ledger, rid):
         try:
-            f.fetch("awilu-1", "https://example.com/", admitted=admission,
-                    ledger=ledger, request_id=rid)
+            f.fetch_admitted("awilu-1", "https://example.com/", admission=admission,
+                             gate=_GateStub(), ledger=ledger, request_id=rid)
         except Exception as exc:  # pragma: no cover - diagnostic
             errors.append(exc)
 
