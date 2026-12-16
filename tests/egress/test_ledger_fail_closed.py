@@ -62,16 +62,19 @@ class _Conn:
         pass
 
 
-class _SpyPolicy:
+class _AllowPolicy:
+    """Разрешающая policy для реального EgressGate в admitted-тесте."""
+
+    def __init__(self):
+        self.calls = 0
+
     def authorize(self, *a, **k):
-        raise AssertionError("admitted-режим не должен вызывать policy")
+        from egress.policy import Decision
+        self.calls += 1
+        return Decision(True, "allowed", "web:example.com", 1)
 
-
-class _GateStub:
-    """Trusted gate (проверка capability отдельно покрыта в test_fetcher_admitted)."""
-
-    def verify_admission(self, admission) -> bool:
-        return True
+    def assigned_group(self, ep: str) -> str:
+        return "web"
 
 
 def test_result_ledger_is_per_call_under_concurrency(tmp_path):
@@ -81,27 +84,37 @@ def test_result_ledger_is_per_call_under_concurrency(tmp_path):
     def factory(**kw):
         return _Conn()
 
+    policy = _AllowPolicy()
     f = EgressFetcher(
-        _SpyPolicy(), qatum_verifier=None,
+        policy, qatum_verifier=None,
         resolver=lambda host: ["93.184.216.34"],
         connection_factory=factory,
     )
-    ledgers = [EgressLedger(tmp_path / "a.jsonl"), EgressLedger(tmp_path / "b.jsonl")]
-    admission = Admission(True, "admitted", max_bytes=4096, timeout_s=5.0,
-                          concurrency=2)
+    ledger_a = EgressLedger(tmp_path / "a.jsonl")
+    ledger_b = EgressLedger(tmp_path / "b.jsonl")
+    gate_a = EgressGate(policy, ledger_a)
+    gate_b = EgressGate(policy, ledger_b)
+    adm_a = gate_a.admit("awilu-1", "https://example.com", "GET", request_id="ra")
+    adm_b = gate_b.admit("awilu-1", "https://example.com", "GET", request_id="rb")
+    assert adm_a.allowed and adm_b.allowed
+    calls_before = policy.calls
+    ledgers = [ledger_a, ledger_b]
     errors = []
 
-    def run(ledger, rid):
+    def run(ledger, rid, admission, gate):
         try:
             f.fetch_admitted("awilu-1", "https://example.com/", admission=admission,
-                             gate=_GateStub(), ledger=ledger, request_id=rid)
+                             gate=gate, ledger=ledger, request_id=rid)
         except Exception as exc:  # pragma: no cover - diagnostic
             errors.append(exc)
 
-    t1 = threading.Thread(target=run, args=(ledgers[0], "ra"))
-    t2 = threading.Thread(target=run, args=(ledgers[1], "rb"))
+    t1 = threading.Thread(target=run, args=(ledgers[0], "ra", adm_a, gate_a))
+    t2 = threading.Thread(target=run, args=(ledgers[1], "rb", adm_b, gate_b))
     t1.start(); t2.start(); t1.join(10); t2.join(10)
     assert not errors
+    assert policy.calls == calls_before  # fetch_admitted не вызывает policy
     for ledger, rid in zip(ledgers, ("ra", "rb")):
         rows = [json.loads(line) for line in ledger.path.read_text().splitlines()]
-        assert len(rows) == 1 and rows[0]["request_id"] == rid
+        # admission-строка + result-строка
+        assert [r["request_id"] for r in rows] == [rid, rid]
+        assert rows[-1]["reason"] == "result:200"

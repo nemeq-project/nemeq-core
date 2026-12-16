@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -260,6 +260,7 @@ class Admission:
     timeout_s: float = 10.0
     concurrency: int = 2
     capability: str = ""
+    issuer: Any = field(default=None, repr=False, compare=False)
 
 
 class EgressGate:
@@ -365,7 +366,7 @@ class EgressGate:
             self._capabilities.add(capability)
         return Admission(True, "admitted", decision.rule_id, decision.version, group,
                          http_status=200, max_bytes=eff_max, timeout_s=float(eff_timeout),
-                         concurrency=eff_conc, capability=capability)
+                         concurrency=eff_conc, capability=capability, issuer=self)
 
     def _record_or_fail(self, epishu_id: str, origin: str, method: str, request_id: str,
                         decision: Any, outcome: str, reason: str, *, group: str = "",

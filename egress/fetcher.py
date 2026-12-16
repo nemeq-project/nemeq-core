@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
-from .ledger import Admission, EgressLedger, LedgerError
+from .ledger import Admission, EgressGate, EgressLedger, LedgerError
 from .policy import Decision, PolicyError, PolicyStore
 from .qatum import QatumError, QatumVerifier
 
@@ -418,8 +418,11 @@ class EgressFetcher:
         if not isinstance(admission, Admission) or not admission.allowed:
             reason = admission.reason if isinstance(admission, Admission) else "bad_admission"
             raise FetchError("admission_denied", reason)
-        if (gate is None or not hasattr(gate, "verify_admission")
-                or not gate.verify_admission(admission)):
+        # Доверенный gate — только реальный EgressGate, выдавший это admission
+        # (issuer привязан к объекту gate в admit); capability одноразовая.
+        if not isinstance(gate, EgressGate) or getattr(admission, "issuer", None) is not gate:
+            raise FetchError("admission_invalid", "admission issuer is not trusted EgressGate")
+        if not gate.verify_admission(admission):
             raise FetchError("admission_invalid", "admission capability not verified by gate")
         return self._fetch_impl(epishu_id, url, method, ledger=ledger,
                                 request_id=request_id, admitted=admission)

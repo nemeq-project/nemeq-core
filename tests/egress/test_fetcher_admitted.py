@@ -83,10 +83,19 @@ def test_forged_admission_rejected(tmp_path):
     calls = []
     f = _fetcher(policy, calls)
     gate = _gate(tmp_path, policy)
-    for forged in (Admission(True, "admitted", max_bytes=4096, timeout_s=5.0, concurrency=2),
-                   Admission(True, "admitted", capability="fake-capability")):
+
+    class _FakeGate:
+        def verify_admission(self, admission) -> bool:
+            return True
+
+    for forged, g in (
+        (Admission(True, "admitted", max_bytes=4096, timeout_s=5.0, concurrency=2), gate),
+        (Admission(True, "admitted", capability="fake-capability"), gate),
+        (Admission(True, "admitted", capability="fake-capability", issuer=gate), gate),
+        (Admission(True, "admitted", capability="fake-capability", issuer=None), _FakeGate()),
+    ):
         with pytest.raises(FetchError) as ei:
-            f.fetch_admitted("awilu-1", "https://example.com/", admission=forged, gate=gate)
+            f.fetch_admitted("awilu-1", "https://example.com/", admission=forged, gate=g)
         assert ei.value.code == "admission_invalid"
     assert calls == []
 
