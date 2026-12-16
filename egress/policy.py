@@ -146,11 +146,12 @@ class PolicyStore:
         state["version"] = int(state.get("version", 0)) + 1
         old_policy = self.path.read_bytes() if self.path.exists() else None
         old_egress = self.egress_path.read_bytes() if self.egress_path.exists() else None
-        _atomic_write(self.path, state)
         try:
+            _atomic_write(self.path, state)
             self._sync_egress(state)
         except Exception:
-            # синхронизация egress.json не прошла — откатываем и политику, и egress
+            # сбой на любом шаге (включая пост-замену policy.json) — откатываем
+            # и политику, и egress в общем rollback
             _restore_bytes(self.path, old_policy)
             _restore_bytes(self.egress_path, old_egress)
             self._state = None

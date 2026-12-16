@@ -159,3 +159,39 @@ def test_egress_sync_failure_restores_policy_and_egress(tmp_path, monkeypatch):
     fresh = PolicyStore(tmp_path / "policy.json")
     assert fresh.export_view()["version"] == v1
     assert fresh.export_view()["groups"]["web"]["allow"][0]["host"] == "example.com"
+
+
+def test_policy_replace_post_failure_restores_policy_and_audit(tmp_path, monkeypatch):
+    """Fault injection: сбой после os.replace policy.json (fsync каталога) — политика откатывается."""
+    import os as _os
+
+    s = _store(tmp_path)
+    v1 = s.put_group("web", _group("https://example.com"), actor="admin")
+    old_policy = (tmp_path / "policy.json").read_bytes()
+    old_egress = (tmp_path / "egress.json").read_bytes()
+    old_audit = (tmp_path / "policy-audit.jsonl").read_bytes()
+
+    real_fsync = _os.fsync
+
+    def flaky_fsync(fd):
+        # сбой только на fsync каталога (шаг после os.replace в _atomic_write)
+        st = _os.fstat(fd)
+        import stat as _stat
+        if _stat.S_ISDIR(st.st_mode):
+            raise OSError("simulated post-replace fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr("egress.policy.os.fsync", flaky_fsync)
+    with pytest.raises(OSError):
+        s.put_group("web", _group("https://docs.python.org"), actor="admin")
+    monkeypatch.undo()
+    # политика, egress и аудит — в прежнем состоянии; новая политика не сохранена
+    assert (tmp_path / "policy.json").read_bytes() == old_policy
+    assert (tmp_path / "egress.json").read_bytes() == old_egress
+    assert (tmp_path / "policy-audit.jsonl").read_bytes() == old_audit
+    fresh = PolicyStore(tmp_path / "policy.json")
+    assert fresh.export_view()["version"] == v1
+    assert fresh.export_view()["groups"]["web"]["allow"][0]["host"] == "example.com"
+    # store продолжает работать после снятия сбоя
+    s.put_group("web", _group("https://docs.python.org"), actor="admin")
+    assert s.export_view()["groups"]["web"]["allow"][0]["host"] == "docs.python.org"
