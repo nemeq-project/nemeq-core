@@ -79,7 +79,8 @@ def _validate_field(name: str, value: Any) -> None:
             except ValueError as exc:
                 raise LedgerError("bad_field", name) from exc
     elif name == "method":
-        if value not in ("GET", "HEAD"):
+        if (not isinstance(value, str) or not (1 <= len(value) <= 16)
+                or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for c in value)):
             raise LedgerError("bad_field", name)
     elif name == "decision":
         if value not in ("allow", "deny"):
