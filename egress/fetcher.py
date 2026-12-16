@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
-from .ledger import EgressLedger, LedgerError
+from .ledger import Admission, EgressGate, EgressLedger, LedgerError
 from .policy import Decision, PolicyError, PolicyStore
 from .qatum import QatumError, QatumVerifier
 
@@ -67,9 +67,10 @@ ExchangeFn = Callable[[Any, "FetchRequest", int], tuple[int, bytes, bool]]
 class FetchError(ValueError):
     """Отказ fetcher'а: код machine-readable, detail — для журнала."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, http_status: int | None = None) -> None:
         super().__init__(detail or code)
         self.code = code
+        self.http_status = http_status
 
 
 @dataclass(frozen=True)
@@ -336,6 +337,8 @@ class EgressFetcher:
                 "SSL context must require certificate and hostname verification")
         self.context = ctx
         self._sem = threading.BoundedSemaphore(max_concurrency)
+        self._admission_sems: dict[int, threading.BoundedSemaphore] = {}
+        self._admission_sem_lock = threading.Lock()
         self._dns_pool = ThreadPoolExecutor(
             max_workers=max_dns_workers or max(1, max_concurrency),
             thread_name_prefix="babu-dns")
@@ -373,52 +376,116 @@ class EgressFetcher:
         except (OSError, http.client.HTTPException) as exc:
             raise FetchError("transport_error", str(exc)) from exc
 
-    def _result_row(self, request_id: str, epishu_id: str, request: FetchRequest | None,
-                    method: str, *, ip: str = "", status: int = 0, bytes_: int = 0,
-                    error: str = "") -> None:
-        """Записать результат egress в ledger (успех/ошибка/таймаут)."""
+    def _result_row(self, ledger: EgressLedger, request_id: str, epishu_id: str,
+                    request: FetchRequest | None, method: str, *, ip: str = "",
+                    status: int = 0, bytes_: int = 0, error: str = "") -> None:
+        """Записать результат egress в переданный ledger (без shared-состояния)."""
         decision = "deny" if error or not (200 <= status < 300) else "allow"
         reason = f"error:{error}" if error else f"result:{status}"
         origin = request.origin if request is not None else ""
         m = request.method if request is not None else (
             str(method).upper() if str(method).upper().isalpha() else "GET")
-        self._result_ledger.append(  # type: ignore[union-attr]
+        ledger.append(
             request_id=request_id, epishu_id=epishu_id, group="", origin=origin,
             ip=ip, port=443, method=m, status=status, bytes=bytes_,
             policy_version=0, rule_id="", decision=decision, reason=reason[:128])
+
+    def _admission_sem(self, limit: int) -> threading.BoundedSemaphore:
+        """Семафор per-admission лимита параллелизма (Admission.concurrency)."""
+        limit = max(1, int(limit))
+        with self._admission_sem_lock:
+            sem = self._admission_sems.get(limit)
+            if sem is None:
+                sem = threading.BoundedSemaphore(limit)
+                self._admission_sems[limit] = sem
+            return sem
 
     def fetch(self, epishu_id: str, url: str, method: str = "GET", *,
               qatum: str | None = None, ledger: EgressLedger | None = None,
               request_id: str | None = None) -> FetchResult:
         """Проверить qatum и политику до DNS и выполнить безопасную цепочку."""
+        return self._fetch_impl(epishu_id, url, method, qatum=qatum, ledger=ledger,
+                                request_id=request_id, admitted=None)
+
+    def fetch_gated(self, epishu_id: str, url: str, method: str = "GET", *,
+                    qatum: str | None, gate: Any,
+                    ledger: EgressLedger | None = None,
+                    request_id: str | None = None) -> FetchResult:
+        """Шлюзовый путь (#330): qatum verify -> gate.admit -> сеть -> result ledger.
+
+        qatum проверяется ЗДЕСЬ и ДО gate/policy/rate/сети; публичного
+        pre-admitted API нет — обойти qatum нельзя.
+        """
+        request = parse_request(url, method)
+        if self.qatum_verifier is None:
+            raise FetchError("qatum_unavailable", "qatum verifier not configured",
+                             http_status=503)
+        if not isinstance(qatum, str) or not qatum:
+            raise FetchError("qatum_required", "qatum token required", http_status=403)
+        try:
+            self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
+                                       method=request.method,
+                                       origin=request.origin, path=request.path)
+        except QatumError as exc:
+            if ledger is not None and request_id:
+                try:
+                    self._result_row(ledger, request_id, epishu_id, request, method,
+                                     error=f"qatum_denied:{exc.code}")
+                except LedgerError as lerr:
+                    raise FetchError("ledger_unavailable", lerr.code,
+                                     http_status=503) from exc
+            raise FetchError("qatum_denied", exc.code, http_status=403) from exc
+        if not isinstance(gate, EgressGate):
+            raise FetchError("gate_invalid", "EgressGate required", http_status=500)
+        admission = gate.admit(epishu_id, request.origin, request.method,
+                               request_id=request_id or uuid.uuid4().hex)
+        if not admission.allowed:
+            raise FetchError(admission.reason or "admission_denied",
+                             admission.rule_id, http_status=admission.http_status)
+        return self._fetch_impl(epishu_id, url, method, ledger=ledger,
+                                request_id=request_id, admitted=admission)
+
+    def _fetch_impl(self, epishu_id: str, url: str, method: str = "GET", *,
+                    qatum: str | None = None, ledger: EgressLedger | None = None,
+                    request_id: str | None = None,
+                    admitted: Admission | None = None) -> FetchResult:
         request: FetchRequest | None = None
-        self._result_ledger = ledger
         try:
             request = parse_request(url, method)
-            if self.qatum_verifier is None:
-                raise FetchError("qatum_unavailable", "qatum verifier not configured")
-            if not isinstance(qatum, str) or not qatum:
-                raise FetchError("qatum_required", "qatum token required")
-            try:
-                self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
-                                           method=request.method,
-                                           origin=request.origin, path=request.path)
-            except QatumError as exc:
-                raise FetchError("qatum_denied", exc.code) from exc
-            try:
-                decision: Decision = self.policy.authorize(
-                    epishu_id, request.origin, request.method)
-            except PolicyError as exc:
-                raise FetchError("policy_unavailable", exc.code) from exc
-            if not decision.allowed:
-                raise FetchError(decision.reason, decision.rule_id)
-            if not self._sem.acquire(timeout=self.timeout):
+            if admitted is not None:
+                if not admitted.allowed:
+                    raise FetchError("admission_denied", admitted.reason)
+            else:
+                if self.qatum_verifier is None:
+                    raise FetchError("qatum_unavailable", "qatum verifier not configured")
+                if not isinstance(qatum, str) or not qatum:
+                    raise FetchError("qatum_required", "qatum token required")
+                try:
+                    self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
+                                               method=request.method,
+                                               origin=request.origin, path=request.path)
+                except QatumError as exc:
+                    raise FetchError("qatum_denied", exc.code) from exc
+                try:
+                    decision: Decision = self.policy.authorize(
+                        epishu_id, request.origin, request.method)
+                except PolicyError as exc:
+                    raise FetchError("policy_unavailable", exc.code) from exc
+                if not decision.allowed:
+                    raise FetchError(decision.reason, decision.rule_id)
+            eff_max_bytes = admitted.max_bytes if admitted is not None else self.max_bytes
+            eff_timeout = admitted.timeout_s if admitted is not None else self.timeout
+            if admitted is not None:
+                sem = self._admission_sem(admitted.concurrency)
+            else:
+                sem = self._sem
+            if not sem.acquire(timeout=eff_timeout):
                 raise FetchError("concurrency_timeout", "semaphore")
             try:
                 result = _fetch_chain(
                     request,
-                    max_bytes=self.max_bytes,
-                    timeout_s=self.timeout,
+                    max_bytes=eff_max_bytes,
+                    timeout_s=eff_timeout,
                     dns=self.resolver,
                     connector=self._connector,
                     exchange=self._exchange,
@@ -426,10 +493,10 @@ class EgressFetcher:
                     executor=self._dns_pool,
                 )
             finally:
-                self._sem.release()
+                sem.release()
             if ledger is not None and request_id:
                 try:
-                    self._result_row(request_id, epishu_id, request, method,
+                    self._result_row(ledger, request_id, epishu_id, request, method,
                                      ip=result.pinned_ip, status=result.status,
                                      bytes_=len(result.body))
                 except LedgerError as exc:
@@ -438,7 +505,7 @@ class EgressFetcher:
         except FetchError as exc:
             if ledger is not None and request_id:
                 try:
-                    self._result_row(request_id, epishu_id, request, method,
+                    self._result_row(ledger, request_id, epishu_id, request, method,
                                      error=str(exc.code))
                 except LedgerError as lerr:
                     raise FetchError("ledger_unavailable", lerr.code) from exc
