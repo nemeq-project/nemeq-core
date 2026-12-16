@@ -246,3 +246,37 @@ def test_semaphore_wait_is_bounded_by_timeout(tmp_path, monkeypatch):
     finally:
         release.set()
         first.join(2)
+
+
+def test_repeated_dns_timeouts_do_not_grow_resolver_threads(tmp_path):
+    """Повторные DNS-таймауты не плодят resolver-потоки сверх лимита пула."""
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    gate = threading.Event()
+    calls = 0
+
+    def slow_dns(host):
+        nonlocal active, peak, calls
+        with lock:
+            active += 1
+            calls += 1
+            peak = max(peak, active)
+        gate.wait(5)
+        with lock:
+            active -= 1
+        return ["93.184.216.34"]
+
+    f = EgressFetcher(_policy(tmp_path), resolver=slow_dns,
+                      max_concurrency=4, max_dns_workers=1, timeout=0.05)
+    try:
+        for _ in range(4):
+            with pytest.raises(FetchError) as ei:
+                f.fetch("awilu-1", "https://example.com/")
+            assert ei.value.code == "dns_timeout"
+        with lock:
+            assert peak <= 1, f"peak resolver threads {peak} > 1"
+            assert calls == 1, f"queued dns calls started: {calls}"
+    finally:
+        gate.set()
+        f.close()

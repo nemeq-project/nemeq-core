@@ -26,6 +26,8 @@ import ipaddress
 import socket
 import ssl
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
@@ -173,6 +175,7 @@ def resolve_public(
     dns: DnsFn | None = None,
     extra_deny: Iterable[str] = (),
     timeout_s: float | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> list[str]:
     """Все адреса хоста; любой не-public (или infra-CIDR) отклоняет хост.
 
@@ -197,25 +200,26 @@ def resolve_public(
     if timeout_s is None:
         addresses = _resolve()
     else:
-        result: dict[str, Any] = {}
-
-        def _worker() -> None:
-            try:
-                result["addresses"] = _resolve()
-            except BaseException as exc:  # noqa: BLE001 - передаём в поток-владелец
-                result["error"] = exc
-
-        worker = threading.Thread(target=_worker, daemon=True)
-        worker.start()
-        worker.join(timeout_s)
-        if worker.is_alive():
-            raise FetchError("dns_timeout", host)
-        if "error" in result:
-            exc = result["error"]
-            if isinstance(exc, FetchError):
-                raise exc
+        # DNS-резолв с жёстким пределом времени и ограниченным пулом:
+        # зависший resolver не плодит потоки — новых воркеров не больше лимита.
+        pool = executor
+        own_pool = False
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="babu-dns")
+            own_pool = True
+        future = pool.submit(_resolve)
+        try:
+            addresses = list(future.result(timeout=timeout_s))
+        except FutureTimeoutError as exc:
+            future.cancel()
+            raise FetchError("dns_timeout", host) from exc
+        except FetchError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - ошибка резолвера -> dns_failed
             raise FetchError("dns_failed", str(exc)) from exc
-        addresses = list(result.get("addresses", []))
+        finally:
+            if own_pool:
+                pool.shutdown(wait=False)
     public: list[str] = []
     for raw in addresses:
         ip = str(raw)
@@ -243,6 +247,7 @@ def fetch(
     connector: ConnectorFn,
     exchange: ExchangeFn,
     extra_deny: Iterable[str] = (),
+    executor: ThreadPoolExecutor | None = None,
 ) -> FetchResult:
     """Полная цепочка: DNS → IP-фильтр → пин → TLS → exchange.
 
@@ -252,7 +257,7 @@ def fetch(
     if max_bytes <= 0:
         raise FetchError("bad_max_bytes", str(max_bytes))
     addresses = resolve_public(request.host, dns=dns, extra_deny=extra_deny,
-                               timeout_s=timeout_s)
+                               timeout_s=timeout_s, executor=executor)
     last: Exception | None = None
     for ip in addresses:
         try:
@@ -301,10 +306,13 @@ class EgressFetcher:
                  timeout: float = DEFAULT_TIMEOUT_S,
                  max_bytes: int = DEFAULT_MAX_BYTES,
                  max_concurrency: int = 2,
+                 max_dns_workers: int | None = None,
                  context: ssl.SSLContext | None = None,
                  extra_deny: Iterable[str] = ()) -> None:
         if max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
+        if max_dns_workers is not None and max_dns_workers <= 0:
+            raise ValueError("max_dns_workers must be positive")
         self.policy = policy
         self.resolver = resolver
         self.connection_factory = connection_factory
@@ -317,6 +325,9 @@ class EgressFetcher:
                 "SSL context must require certificate and hostname verification")
         self.context = ctx
         self._sem = threading.BoundedSemaphore(max_concurrency)
+        self._dns_pool = ThreadPoolExecutor(
+            max_workers=max_dns_workers or max(1, max_concurrency),
+            thread_name_prefix="babu-dns")
 
     def _connector(self, host: str, ip: str, port: int, timeout: float) -> Any:
         if self.connection_factory is not None:
@@ -372,6 +383,11 @@ class EgressFetcher:
                 connector=self._connector,
                 exchange=self._exchange,
                 extra_deny=self.extra_deny,
+                executor=self._dns_pool,
             )
         finally:
             self._sem.release()
+
+    def close(self) -> None:
+        """Остановить DNS-пул (зависшие задачи не ждём)."""
+        self._dns_pool.shutdown(wait=False)
