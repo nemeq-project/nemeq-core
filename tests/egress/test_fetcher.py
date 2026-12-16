@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ssl
+import threading
 
 import pytest
 
@@ -41,6 +42,51 @@ def test_parse_get_and_head_ok():
 def test_parse_rejects(url):
     with pytest.raises(FetchError):
         parse_request(url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com?",
+    "https://example.com#",
+    "https://example.com@/",
+    "https://@example.com/",
+    "https://example.com/path?",
+    "https://example.com/a#",
+])
+def test_parse_rejects_empty_delimiters(url):
+    with pytest.raises(FetchError):
+        parse_request(url)
+
+
+def test_parse_canonicalizes_idn_and_trailing_dot():
+    assert parse_request("https://\u041f\u0440\u0438\u043c\u0435\u0440.\u0420\u0424/").host == "xn--e1afmkfd.xn--p1ai"
+    assert parse_request("https://example.com./a").host == "example.com"
+    assert parse_request("https://example.com./a").origin == "https://example.com"
+
+
+def test_parse_rejects_double_dot_and_leading_dot():
+    with pytest.raises(FetchError):
+        parse_request("https://example.com../")
+    with pytest.raises(FetchError):
+        parse_request("https://.example.com/")
+
+
+def test_resolve_mapped_ipv4_is_checked_against_deny_networks():
+    with pytest.raises(FetchError) as ei:
+        resolve_public("example.com", dns=lambda h: ["::ffff:8.8.8.8"],
+                       extra_deny=["8.8.8.0/24"])
+    assert ei.value.code == "nemeq_infra"
+
+
+def test_resolve_dns_timeout_is_bounded():
+    gate = threading.Event()
+    try:
+        with pytest.raises(FetchError) as ei:
+            resolve_public("example.com",
+                           dns=lambda h: gate.wait(2) and ["8.8.8.8"],
+                           timeout_s=0.05)
+        assert ei.value.code == "dns_timeout"
+    finally:
+        gate.set()
 
 
 def test_parse_method_and_length():

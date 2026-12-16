@@ -208,3 +208,41 @@ def test_max_concurrency_is_enforced(tmp_path, monkeypatch):
     first.join(2)
     second.join(2)
     assert not errors
+
+
+def test_insecure_ssl_context_rejected(tmp_path):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with pytest.raises(ValueError):
+        _fetcher(tmp_path, context=ctx)
+    ctx2 = ssl.create_default_context()
+    ctx2.check_hostname = False
+    with pytest.raises(ValueError):
+        _fetcher(tmp_path, context=ctx2)
+
+
+def test_semaphore_wait_is_bounded_by_timeout(tmp_path, monkeypatch):
+    import egress.fetcher as fmod
+
+    f = EgressFetcher(_policy(tmp_path), max_concurrency=1, timeout=0.1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_chain(request, **kwargs):
+        started.set()
+        release.wait(2)
+        return FetchResult(200, b"", False, "93.184.216.34", request.host,
+                           request.origin, request.method)
+
+    monkeypatch.setattr(fmod, "_fetch_chain", fake_chain)
+    first = threading.Thread(target=lambda: f.fetch("awilu-1", "https://example.com/"))
+    first.start()
+    assert started.wait(2)
+    try:
+        with pytest.raises(FetchError) as ei:
+            f.fetch("awilu-1", "https://example.com/")
+        assert ei.value.code == "concurrency_timeout"
+    finally:
+        release.set()
+        first.join(2)

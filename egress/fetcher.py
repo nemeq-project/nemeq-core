@@ -99,6 +99,13 @@ def parse_request(url: str, method: str = "GET") -> FetchRequest:
     url = url.strip()
     if len(url) > MAX_URL_LEN:
         raise FetchError("url_too_long", str(len(url)))
+    # Строгая канонизация: запрещённые разделители отклоняем даже пустыми.
+    if "@" in url:
+        raise FetchError("userinfo", url)
+    if "?" in url:
+        raise FetchError("query_forbidden", url)
+    if "#" in url:
+        raise FetchError("fragment_forbidden", url)
     p = urlsplit(url)
     try:
         hostname = p.hostname
@@ -114,6 +121,16 @@ def parse_request(url: str, method: str = "GET") -> FetchRequest:
     if port not in (None, 443):
         raise FetchError("bad_port", url)
     host = hostname.lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.endswith(".") or ".." in host or host.startswith("."):
+        raise FetchError("bad_host", host)
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise FetchError("bad_host", host) from exc
+    host = host.lower()
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -155,6 +172,7 @@ def resolve_public(
     *,
     dns: DnsFn | None = None,
     extra_deny: Iterable[str] = (),
+    timeout_s: float | None = None,
 ) -> list[str]:
     """Все адреса хоста; любой не-public (или infra-CIDR) отклоняет хост.
 
@@ -169,10 +187,35 @@ def resolve_public(
     else:
         resolver = dns
     deny_nets = [ipaddress.ip_network(c) for c in extra_deny]
-    try:
-        addresses = list(resolver(host))
-    except OSError as exc:
-        raise FetchError("dns_failed", str(exc)) from exc
+
+    def _resolve() -> list[str]:
+        try:
+            return list(resolver(host))
+        except OSError as exc:
+            raise FetchError("dns_failed", str(exc)) from exc
+
+    if timeout_s is None:
+        addresses = _resolve()
+    else:
+        result: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                result["addresses"] = _resolve()
+            except BaseException as exc:  # noqa: BLE001 - передаём в поток-владелец
+                result["error"] = exc
+
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+        worker.join(timeout_s)
+        if worker.is_alive():
+            raise FetchError("dns_timeout", host)
+        if "error" in result:
+            exc = result["error"]
+            if isinstance(exc, FetchError):
+                raise exc
+            raise FetchError("dns_failed", str(exc)) from exc
+        addresses = list(result.get("addresses", []))
     public: list[str] = []
     for raw in addresses:
         ip = str(raw)
@@ -180,7 +223,9 @@ def resolve_public(
         if code != "public":
             raise FetchError(code, ip)
         addr = ipaddress.ip_address(ip)
-        if any(addr in net for net in deny_nets):
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if any(addr.version == net.version and addr in net for net in deny_nets):
             raise FetchError("nemeq_infra", ip)
         if ip not in public:
             public.append(ip)
@@ -206,7 +251,8 @@ def fetch(
     """
     if max_bytes <= 0:
         raise FetchError("bad_max_bytes", str(max_bytes))
-    addresses = resolve_public(request.host, dns=dns, extra_deny=extra_deny)
+    addresses = resolve_public(request.host, dns=dns, extra_deny=extra_deny,
+                               timeout_s=timeout_s)
     last: Exception | None = None
     for ip in addresses:
         try:
@@ -265,7 +311,11 @@ class EgressFetcher:
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.extra_deny = tuple(extra_deny)
-        self.context = context or ssl.create_default_context()
+        ctx = context or ssl.create_default_context()
+        if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
+            raise ValueError(
+                "SSL context must require certificate and hostname verification")
+        self.context = ctx
         self._sem = threading.BoundedSemaphore(max_concurrency)
 
     def _connector(self, host: str, ip: str, port: int, timeout: float) -> Any:
@@ -311,7 +361,9 @@ class EgressFetcher:
             raise FetchError("policy_unavailable", exc.code) from exc
         if not decision.allowed:
             raise FetchError(decision.reason, decision.rule_id)
-        with self._sem:
+        if not self._sem.acquire(timeout=self.timeout):
+            raise FetchError("concurrency_timeout", "semaphore")
+        try:
             return _fetch_chain(
                 request,
                 max_bytes=self.max_bytes,
@@ -321,3 +373,5 @@ class EgressFetcher:
                 exchange=self._exchange,
                 extra_deny=self.extra_deny,
             )
+        finally:
+            self._sem.release()
