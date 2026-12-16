@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from .policy import Decision, PolicyError, PolicyStore
+from .qatum import QatumError, QatumVerifier
 
 MAX_URL_LEN = 2048
 DEFAULT_MAX_BYTES = 1024 * 1024
@@ -315,7 +316,8 @@ class EgressFetcher:
                  max_concurrency: int = 2,
                  max_dns_workers: int | None = None,
                  context: ssl.SSLContext | None = None,
-                 extra_deny: Iterable[str] = ()) -> None:
+                 extra_deny: Iterable[str] = (),
+                 qatum_verifier: QatumVerifier | None = None) -> None:
         if max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
         if max_dns_workers is not None and max_dns_workers <= 0:
@@ -326,6 +328,7 @@ class EgressFetcher:
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.extra_deny = tuple(extra_deny)
+        self.qatum_verifier = qatum_verifier
         ctx = context or ssl.create_default_context()
         if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
             raise ValueError(
@@ -369,9 +372,19 @@ class EgressFetcher:
         except (OSError, http.client.HTTPException) as exc:
             raise FetchError("transport_error", str(exc)) from exc
 
-    def fetch(self, epishu_id: str, url: str, method: str = "GET") -> FetchResult:
-        """Проверить политику до DNS и выполнить безопасную цепочку."""
+    def fetch(self, epishu_id: str, url: str, method: str = "GET", *,
+              qatum: str | None = None) -> FetchResult:
+        """Проверить qatum и политику до DNS и выполнить безопасную цепочку."""
         request = parse_request(url, method)
+        if self.qatum_verifier is None:
+            raise FetchError("qatum_unavailable", "qatum verifier not configured")
+        if not isinstance(qatum, str) or not qatum:
+            raise FetchError("qatum_required", "qatum token required")
+        try:
+            self.qatum_verifier.verify(qatum, epishu_id=epishu_id, method=request.method,
+                                       origin=request.origin, path=request.path)
+        except QatumError as exc:
+            raise FetchError("qatum_denied", exc.code) from exc
         try:
             decision: Decision = self.policy.authorize(
                 epishu_id, request.origin, request.method)

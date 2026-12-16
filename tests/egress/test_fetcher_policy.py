@@ -17,6 +17,16 @@ from egress.fetcher import (
 from egress.policy import PolicyStore
 
 
+class _FakeQatumVerifier:
+    """Пропускает только токен 'tok' (G16-R3: qatum обязателен до сети)."""
+
+    def verify(self, token, **kwargs):
+        if token != "tok":
+            from egress.qatum import QatumError
+            raise QatumError("malformed")
+        return None
+
+
 def _policy(tmp_path, origin="https://example.com"):
     s = PolicyStore(tmp_path / "policy.json")
     s.put_group("web", {"allow": [{"origin": origin, "methods": ["GET", "HEAD"]}],
@@ -60,28 +70,34 @@ class FakeConn:
         self.closed = True
 
 
+def _make_fetcher(policy, **kw):
+    kw.setdefault("qatum_verifier", _FakeQatumVerifier())
+    return EgressFetcher(policy, **kw)
+
+
 def _fetcher(tmp_path, addresses=("93.184.216.34",), conn=None, **kw):
+    kw.setdefault("qatum_verifier", _FakeQatumVerifier())
     return EgressFetcher(_policy(tmp_path), resolver=lambda host: list(addresses),
                          connection_factory=conn or FakeConn, **kw)
 
 
 def test_default_deny_blocks_before_dns(tmp_path):
     calls = []
-    f = EgressFetcher(PolicyStore(tmp_path / "p.json"),
+    f = _make_fetcher(PolicyStore(tmp_path / "p.json"),
                       resolver=lambda h: calls.append(h) or ["93.184.216.34"])
     with pytest.raises(FetchError) as e:
-        f.fetch("unknown", "https://example.com/")
+        f.fetch("unknown", "https://example.com/", qatum="tok")
     assert e.value.code == "default_deny"
     assert calls == []
 
 
 def test_get_and_head_host_only_and_pinned_ip(tmp_path):
     f = _fetcher(tmp_path)
-    res = f.fetch("awilu-1", "https://example.com/a")
+    res = f.fetch("awilu-1", "https://example.com/a", qatum="tok")
     assert res.status == 200 and res.body == b"ok" and res.ip == "93.184.216.34"
     assert FakeConn.last.method == "GET" and FakeConn.last.path == "/a"
     assert FakeConn.last.headers == [("Host", "example.com")]
-    head = f.fetch("awilu-1", "https://example.com/a", "HEAD")
+    head = f.fetch("awilu-1", "https://example.com/a", "HEAD", qatum="tok")
     assert head.method == "HEAD" and head.body == b""
     assert FakeConn.last.headers == [("Host", "example.com")]
 
@@ -94,7 +110,7 @@ def test_redirect_and_non2xx_denied(tmp_path):
 
     f = _fetcher(tmp_path, conn=C)
     with pytest.raises(FetchError) as e:
-        f.fetch("awilu-1", "https://example.com/")
+        f.fetch("awilu-1", "https://example.com/", qatum="tok")
     assert e.value.code == "redirect_denied"
 
     class E(FakeConn):
@@ -103,7 +119,7 @@ def test_redirect_and_non2xx_denied(tmp_path):
             self.response = FakeResponse(500)
 
     with pytest.raises(FetchError) as e:
-        _fetcher(tmp_path, conn=E).fetch("awilu-1", "https://example.com/")
+        _fetcher(tmp_path, conn=E).fetch("awilu-1", "https://example.com/", qatum="tok")
     assert e.value.code == "upstream_status"
 
 
@@ -114,24 +130,24 @@ def test_max_bytes_truncates(tmp_path):
             self.response = FakeResponse(200, b"x" * 11)
 
     res = _fetcher(tmp_path, conn=C, max_bytes=10).fetch(
-        "awilu-1", "https://example.com/")
+        "awilu-1", "https://example.com/", qatum="tok")
     assert res.truncated is True and res.body == b"x" * 10
 
 
 def test_method_guard(tmp_path):
     with pytest.raises(FetchError) as e:
-        _fetcher(tmp_path).fetch("awilu-1", "https://example.com/", "POST")
+        _fetcher(tmp_path).fetch("awilu-1", "https://example.com/", "POST", qatum="tok")
     assert e.value.code == "method_not_allowed"
 
 
 def test_private_and_mixed_answers_are_rejected(tmp_path):
     with pytest.raises(FetchError) as e:
         _fetcher(tmp_path, addresses=("127.0.0.1",)).fetch(
-            "awilu-1", "https://example.com/")
+            "awilu-1", "https://example.com/", qatum="tok")
     assert e.value.code == "loopback"
     with pytest.raises(FetchError) as e:
         _fetcher(tmp_path, addresses=("93.184.216.34", "10.0.0.1")).fetch(
-            "awilu-1", "https://example.com/")
+            "awilu-1", "https://example.com/", qatum="tok")
     assert e.value.code == "private"
 
 
@@ -139,10 +155,10 @@ def test_bad_certificate_is_denied(tmp_path):
     def bad_conn(**kwargs):
         raise ssl.SSLCertVerificationError("hostname mismatch")
 
-    f = EgressFetcher(_policy(tmp_path), resolver=lambda h: ["93.184.216.34"],
+    f = _make_fetcher(_policy(tmp_path), resolver=lambda h: ["93.184.216.34"],
                       connection_factory=bad_conn)
     with pytest.raises(FetchError) as e:
-        f.fetch("awilu-1", "https://example.com/")
+        f.fetch("awilu-1", "https://example.com/", qatum="tok")
     assert e.value.code == "cert"
 
 
@@ -169,7 +185,7 @@ def test_tls_pin_uses_validated_ip_and_hostname(monkeypatch):
 def test_max_concurrency_is_enforced(tmp_path, monkeypatch):
     import egress.fetcher as fmod
 
-    f = EgressFetcher(_policy(tmp_path), max_concurrency=1)
+    f = _make_fetcher(_policy(tmp_path), max_concurrency=1)
     active = 0
     peak = 0
     started = threading.Event()
@@ -193,7 +209,7 @@ def test_max_concurrency_is_enforced(tmp_path, monkeypatch):
 
     def run():
         try:
-            f.fetch("awilu-1", "https://example.com/")
+            f.fetch("awilu-1", "https://example.com/", qatum="tok")
         except Exception as exc:  # pragma: no cover - diagnostic
             errors.append(exc)
 
@@ -225,7 +241,7 @@ def test_insecure_ssl_context_rejected(tmp_path):
 def test_semaphore_wait_is_bounded_by_timeout(tmp_path, monkeypatch):
     import egress.fetcher as fmod
 
-    f = EgressFetcher(_policy(tmp_path), max_concurrency=1, timeout=0.1)
+    f = _make_fetcher(_policy(tmp_path), max_concurrency=1, timeout=0.1)
     started = threading.Event()
     release = threading.Event()
 
@@ -236,12 +252,12 @@ def test_semaphore_wait_is_bounded_by_timeout(tmp_path, monkeypatch):
                            request.origin, request.method)
 
     monkeypatch.setattr(fmod, "_fetch_chain", fake_chain)
-    first = threading.Thread(target=lambda: f.fetch("awilu-1", "https://example.com/"))
+    first = threading.Thread(target=lambda: f.fetch("awilu-1", "https://example.com/", qatum="tok"))
     first.start()
     assert started.wait(2)
     try:
         with pytest.raises(FetchError) as ei:
-            f.fetch("awilu-1", "https://example.com/")
+            f.fetch("awilu-1", "https://example.com/", qatum="tok")
         assert ei.value.code == "concurrency_timeout"
     finally:
         release.set()
@@ -267,12 +283,12 @@ def test_repeated_dns_timeouts_do_not_grow_resolver_threads(tmp_path):
             active -= 1
         return ["93.184.216.34"]
 
-    f = EgressFetcher(_policy(tmp_path), resolver=slow_dns,
+    f = _make_fetcher(_policy(tmp_path), resolver=slow_dns,
                       max_concurrency=4, max_dns_workers=1, timeout=0.05)
     try:
         for _ in range(4):
             with pytest.raises(FetchError) as ei:
-                f.fetch("awilu-1", "https://example.com/")
+                f.fetch("awilu-1", "https://example.com/", qatum="tok")
             assert ei.value.code == "dns_timeout"
         with lock:
             assert peak <= 1, f"peak resolver threads {peak} > 1"
@@ -311,3 +327,35 @@ def test_autonomous_resolve_repeated_timeouts_bounded_by_default_pool():
                 f"peak resolver threads {peak} > {fmod.DEFAULT_DNS_WORKERS}")
     finally:
         gate.set()
+
+
+def test_gateway_requires_valid_qatum_before_network(tmp_path):
+    """G16-R3: без валидного qatum шлюз не выходит в DNS/сеть."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from egress.qatum import JtiRegistry, QatumVerifier, issue_qatum
+
+    key = Ed25519PrivateKey.generate()
+    verifier = QatumVerifier(key.public_key(), audience="babu",
+                             current_epoch=lambda ep: 1,
+                             registry=JtiRegistry(tmp_path / "jti.json"),
+                             clock=lambda: 1000.0)
+    calls = []
+    f = EgressFetcher(_policy(tmp_path), resolver=lambda h: calls.append(h) or ["93.184.216.34"],
+                      connection_factory=FakeConn, qatum_verifier=verifier)
+    # без qatum — отказ до DNS
+    with pytest.raises(FetchError) as e:
+        f.fetch("awilu-1", "https://example.com/a")
+    assert e.value.code == "qatum_required" and calls == []
+    # qatum на другой путь (подмена URL) — отказ до DNS
+    token = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=1, aud="babu",
+                        exp=1100.0, jti="j1", method="GET",
+                        origin="https://example.com", path="/b", now=1000.0)
+    with pytest.raises(FetchError) as e:
+        f.fetch("awilu-1", "https://example.com/a", qatum=token)
+    assert e.value.code == "qatum_denied" and calls == []
+    # валидный qatum — запрос проходит
+    good = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=1, aud="babu",
+                       exp=1100.0, jti="j2", method="GET",
+                       origin="https://example.com", path="/a", now=1000.0)
+    res = f.fetch("awilu-1", "https://example.com/a", qatum=good)
+    assert res.status == 200 and calls == ["example.com"]
