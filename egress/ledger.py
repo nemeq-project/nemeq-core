@@ -290,8 +290,13 @@ class EgressGate:
         if (not _is_int(eff_max) or eff_max <= 0 or isinstance(eff_timeout, bool)
                 or not isinstance(eff_timeout, (int, float)) or eff_timeout <= 0
                 or not _is_int(eff_conc) or eff_conc <= 0):
-            self._record(epishu_id, origin, method, request_id, "", "deny",
-                         "bad_limits", ip=ip, port=port, status=status, bytes=bytes)
+            try:
+                self._record(epishu_id, origin, method, request_id, "", "deny",
+                             "bad_limits", ip=ip, port=port, status=status, bytes=bytes)
+            except LedgerError as exc:
+                return Admission(False, f"ledger_unavailable:{exc.code}", http_status=503,
+                                 max_bytes=eff_max, timeout_s=float(eff_timeout),
+                                 concurrency=eff_conc)
             return Admission(False, "bad_limits", http_status=403, max_bytes=eff_max,
                              timeout_s=float(eff_timeout), concurrency=eff_conc)
         try:
@@ -306,8 +311,13 @@ class EgressGate:
                 return Admission(False, f"ledger_unavailable:{lerr.code}", http_status=503)
             return Admission(False, f"policy_unavailable:{code}", http_status=503)
         if not decision.allowed:
-            self._record_or_fail(epishu_id, origin, method, request_id, decision, "deny",
-                                 decision.reason, ip=ip, port=port, status=status, bytes=bytes)
+            try:
+                self._record_or_fail(epishu_id, origin, method, request_id, decision, "deny",
+                                     decision.reason, ip=ip, port=port, status=status,
+                                     bytes=bytes)
+            except LedgerError as exc:
+                return Admission(False, f"ledger_unavailable:{exc.code}",
+                                 decision.rule_id, decision.version, http_status=503)
             return Admission(False, decision.reason, decision.rule_id, decision.version,
                              http_status=403)
         try:

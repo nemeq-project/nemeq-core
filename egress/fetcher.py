@@ -373,16 +373,16 @@ class EgressFetcher:
         except (OSError, http.client.HTTPException) as exc:
             raise FetchError("transport_error", str(exc)) from exc
 
-    def _result_row(self, request_id: str, epishu_id: str, request: FetchRequest | None,
-                    method: str, *, ip: str = "", status: int = 0, bytes_: int = 0,
-                    error: str = "") -> None:
-        """Записать результат egress в ledger (успех/ошибка/таймаут)."""
+    def _result_row(self, ledger: EgressLedger, request_id: str, epishu_id: str,
+                    request: FetchRequest | None, method: str, *, ip: str = "",
+                    status: int = 0, bytes_: int = 0, error: str = "") -> None:
+        """Записать результат egress в переданный ledger (без shared-состояния)."""
         decision = "deny" if error or not (200 <= status < 300) else "allow"
         reason = f"error:{error}" if error else f"result:{status}"
         origin = request.origin if request is not None else ""
         m = request.method if request is not None else (
             str(method).upper() if str(method).upper().isalpha() else "GET")
-        self._result_ledger.append(  # type: ignore[union-attr]
+        ledger.append(
             request_id=request_id, epishu_id=epishu_id, group="", origin=origin,
             ip=ip, port=443, method=m, status=status, bytes=bytes_,
             policy_version=0, rule_id="", decision=decision, reason=reason[:128])
@@ -399,7 +399,6 @@ class EgressFetcher:
         чтобы qatum проверялся ДО policy и jti не потреблялся дважды.
         """
         request: FetchRequest | None = None
-        self._result_ledger = ledger
         try:
             request = parse_request(url, method)
             if admitted is not None:
@@ -442,7 +441,7 @@ class EgressFetcher:
                 self._sem.release()
             if ledger is not None and request_id:
                 try:
-                    self._result_row(request_id, epishu_id, request, method,
+                    self._result_row(ledger, request_id, epishu_id, request, method,
                                      ip=result.pinned_ip, status=result.status,
                                      bytes_=len(result.body))
                 except LedgerError as exc:
@@ -451,7 +450,7 @@ class EgressFetcher:
         except FetchError as exc:
             if ledger is not None and request_id:
                 try:
-                    self._result_row(request_id, epishu_id, request, method,
+                    self._result_row(ledger, request_id, epishu_id, request, method,
                                      error=str(exc.code))
                 except LedgerError as lerr:
                     raise FetchError("ledger_unavailable", lerr.code) from exc
