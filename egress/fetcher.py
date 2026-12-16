@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
+from .ledger import EgressLedger, LedgerError
 from .policy import Decision, PolicyError, PolicyStore
 from .qatum import QatumError, QatumVerifier
 
@@ -372,41 +373,76 @@ class EgressFetcher:
         except (OSError, http.client.HTTPException) as exc:
             raise FetchError("transport_error", str(exc)) from exc
 
+    def _result_row(self, request_id: str, epishu_id: str, request: FetchRequest | None,
+                    method: str, *, ip: str = "", status: int = 0, bytes_: int = 0,
+                    error: str = "") -> None:
+        """Записать результат egress в ledger (успех/ошибка/таймаут)."""
+        decision = "deny" if error or not (200 <= status < 300) else "allow"
+        reason = f"error:{error}" if error else f"result:{status}"
+        origin = request.origin if request is not None else ""
+        m = request.method if request is not None else (
+            str(method).upper() if str(method).upper().isalpha() else "GET")
+        self._result_ledger.append(  # type: ignore[union-attr]
+            request_id=request_id, epishu_id=epishu_id, group="", origin=origin,
+            ip=ip, port=443, method=m, status=status, bytes=bytes_,
+            policy_version=0, rule_id="", decision=decision, reason=reason[:128])
+
     def fetch(self, epishu_id: str, url: str, method: str = "GET", *,
-              qatum: str | None = None) -> FetchResult:
+              qatum: str | None = None, ledger: EgressLedger | None = None,
+              request_id: str | None = None) -> FetchResult:
         """Проверить qatum и политику до DNS и выполнить безопасную цепочку."""
-        request = parse_request(url, method)
-        if self.qatum_verifier is None:
-            raise FetchError("qatum_unavailable", "qatum verifier not configured")
-        if not isinstance(qatum, str) or not qatum:
-            raise FetchError("qatum_required", "qatum token required")
+        request: FetchRequest | None = None
+        self._result_ledger = ledger
         try:
-            self.qatum_verifier.verify(qatum, epishu_id=epishu_id, method=request.method,
-                                       origin=request.origin, path=request.path)
-        except QatumError as exc:
-            raise FetchError("qatum_denied", exc.code) from exc
-        try:
-            decision: Decision = self.policy.authorize(
-                epishu_id, request.origin, request.method)
-        except PolicyError as exc:
-            raise FetchError("policy_unavailable", exc.code) from exc
-        if not decision.allowed:
-            raise FetchError(decision.reason, decision.rule_id)
-        if not self._sem.acquire(timeout=self.timeout):
-            raise FetchError("concurrency_timeout", "semaphore")
-        try:
-            return _fetch_chain(
-                request,
-                max_bytes=self.max_bytes,
-                timeout_s=self.timeout,
-                dns=self.resolver,
-                connector=self._connector,
-                exchange=self._exchange,
-                extra_deny=self.extra_deny,
-                executor=self._dns_pool,
-            )
-        finally:
-            self._sem.release()
+            request = parse_request(url, method)
+            if self.qatum_verifier is None:
+                raise FetchError("qatum_unavailable", "qatum verifier not configured")
+            if not isinstance(qatum, str) or not qatum:
+                raise FetchError("qatum_required", "qatum token required")
+            try:
+                self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
+                                           method=request.method,
+                                           origin=request.origin, path=request.path)
+            except QatumError as exc:
+                raise FetchError("qatum_denied", exc.code) from exc
+            try:
+                decision: Decision = self.policy.authorize(
+                    epishu_id, request.origin, request.method)
+            except PolicyError as exc:
+                raise FetchError("policy_unavailable", exc.code) from exc
+            if not decision.allowed:
+                raise FetchError(decision.reason, decision.rule_id)
+            if not self._sem.acquire(timeout=self.timeout):
+                raise FetchError("concurrency_timeout", "semaphore")
+            try:
+                result = _fetch_chain(
+                    request,
+                    max_bytes=self.max_bytes,
+                    timeout_s=self.timeout,
+                    dns=self.resolver,
+                    connector=self._connector,
+                    exchange=self._exchange,
+                    extra_deny=self.extra_deny,
+                    executor=self._dns_pool,
+                )
+            finally:
+                self._sem.release()
+            if ledger is not None and request_id:
+                try:
+                    self._result_row(request_id, epishu_id, request, method,
+                                     ip=result.pinned_ip, status=result.status,
+                                     bytes_=len(result.body))
+                except LedgerError as exc:
+                    raise FetchError("ledger_unavailable", exc.code) from exc
+            return result
+        except FetchError as exc:
+            if ledger is not None and request_id:
+                try:
+                    self._result_row(request_id, epishu_id, request, method,
+                                     error=str(exc.code))
+                except LedgerError as lerr:
+                    raise FetchError("ledger_unavailable", lerr.code) from exc
+            raise
 
     def close(self) -> None:
         """Остановить DNS-пул (зависшие задачи не ждём)."""

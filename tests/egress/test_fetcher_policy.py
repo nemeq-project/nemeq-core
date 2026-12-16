@@ -359,3 +359,86 @@ def test_gateway_requires_valid_qatum_before_network(tmp_path):
                        origin="https://example.com", path="/a", now=1000.0)
     res = f.fetch("awilu-1", "https://example.com/a", qatum=good)
     assert res.status == 200 and calls == ["example.com"]
+
+
+def _qatum_gateway(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from egress.ledger import EgressGate, EgressLedger
+    from egress.qatum import JtiRegistry, QatumVerifier, issue_qatum
+
+    key = Ed25519PrivateKey.generate()
+    verifier = QatumVerifier(key.public_key(), audience="babu",
+                             current_epoch=lambda ep: 1,
+                             registry=JtiRegistry(tmp_path / "jti.json"),
+                             clock=lambda: 1000.0)
+    ledger = EgressLedger(tmp_path / "ledger.jsonl")
+    gate = EgressGate(_policy(tmp_path), ledger)
+    return key, verifier, ledger, gate
+
+
+def test_fetcher_records_success_result_in_ledger(tmp_path):
+    import json
+    from egress.qatum import issue_qatum
+
+    key, verifier, ledger, gate = _qatum_gateway(tmp_path)
+    f = EgressFetcher(_policy(tmp_path), resolver=lambda h: ["93.184.216.34"],
+                      connection_factory=FakeConn, qatum_verifier=verifier)
+    assert gate.admit("awilu-1", "https://example.com", "GET", request_id="r1").allowed
+    token = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=1, aud="babu",
+                        exp=1100.0, jti="j1", method="GET",
+                        origin="https://example.com", path="/a", now=1000.0)
+    res = f.fetch("awilu-1", "https://example.com/a", qatum=token,
+                  ledger=ledger, request_id="r1")
+    assert res.status == 200
+    rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    result = rows[-1]
+    assert result["decision"] == "allow" and result["reason"] == "result:200"
+    assert result["status"] == 200 and result["bytes"] == len(res.body)
+    assert result["ip"] == "93.184.216.34" and result["origin"] == "https://example.com"
+
+
+def test_fetcher_records_error_and_redirect_in_ledger(tmp_path):
+    import json
+    from egress.qatum import issue_qatum
+
+    key, verifier, ledger, gate = _qatum_gateway(tmp_path)
+    f = EgressFetcher(_policy(tmp_path), resolver=lambda h: ["93.184.216.34"],
+                      connection_factory=FakeConn, qatum_verifier=verifier)
+    with pytest.raises(FetchError):
+        f.fetch("awilu-1", "https://example.com/a", qatum="bad",
+                ledger=ledger, request_id="r-bad")
+    row = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
+    assert row["decision"] == "deny" and row["reason"] == "error:qatum_denied"
+    assert row["status"] == 0 and row["bytes"] == 0
+
+    class RedirectConn(FakeConn):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.response = FakeResponse(status=302)
+    token = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=1, aud="babu",
+                        exp=1100.0, jti="j2", method="GET",
+                        origin="https://example.com", path="/a", now=1000.0)
+    f2 = EgressFetcher(_policy(tmp_path), resolver=lambda h: ["93.184.216.34"],
+                       connection_factory=RedirectConn, qatum_verifier=verifier)
+    with pytest.raises(FetchError):
+        f2.fetch("awilu-1", "https://example.com/a", qatum=token,
+                 ledger=ledger, request_id="r-redir")
+    row = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
+    assert row["decision"] == "deny" and row["reason"] == "error:redirect_denied"
+
+
+def test_result_ledger_failure_is_fail_closed(tmp_path, monkeypatch):
+    import os as _os
+    from egress.qatum import issue_qatum
+
+    key, verifier, ledger, gate = _qatum_gateway(tmp_path)
+    f = EgressFetcher(_policy(tmp_path), resolver=lambda h: ["93.184.216.34"],
+                      connection_factory=FakeConn, qatum_verifier=verifier)
+    token = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=1, aud="babu",
+                        exp=1100.0, jti="j1", method="GET",
+                        origin="https://example.com", path="/a", now=1000.0)
+    monkeypatch.setattr(_os, "write", lambda fd, data: 0)
+    with pytest.raises(FetchError) as ei:
+        f.fetch("awilu-1", "https://example.com/a", qatum=token,
+                ledger=ledger, request_id="r1")
+    assert ei.value.code == "ledger_unavailable"
