@@ -38,8 +38,21 @@ MAX_URL_LEN = 2048
 DEFAULT_MAX_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_PORT = 443
+DEFAULT_DNS_WORKERS = 4
 _METHODS = frozenset({"GET", "HEAD"})
 _METADATA_IP = ipaddress.ip_address("169.254.169.254")
+_DEFAULT_DNS_POOL: ThreadPoolExecutor | None = None
+_DNS_POOL_LOCK = threading.Lock()
+
+
+def _default_dns_pool() -> ThreadPoolExecutor:
+    """Общий ограниченный DNS-пул для автономного resolve_public/fetch."""
+    global _DEFAULT_DNS_POOL
+    with _DNS_POOL_LOCK:
+        if _DEFAULT_DNS_POOL is None:
+            _DEFAULT_DNS_POOL = ThreadPoolExecutor(
+                max_workers=DEFAULT_DNS_WORKERS, thread_name_prefix="babu-dns")
+        return _DEFAULT_DNS_POOL
 
 # Инъекты: dns(host) -> все IP строкой; connector(host, ip, port, timeout)
 # -> PinnedConnection/HTTP-соединение (бросает при сбое TLS verify);
@@ -201,12 +214,9 @@ def resolve_public(
         addresses = _resolve()
     else:
         # DNS-резолв с жёстким пределом времени и ограниченным пулом:
-        # зависший resolver не плодит потоки — новых воркеров не больше лимита.
-        pool = executor
-        own_pool = False
-        if pool is None:
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="babu-dns")
-            own_pool = True
+        # зависший resolver не плодит потоки — новых воркеров не больше лимита
+        # (для автономного вызова — общий модульный пул DEFAULT_DNS_WORKERS).
+        pool = executor if executor is not None else _default_dns_pool()
         future = pool.submit(_resolve)
         try:
             addresses = list(future.result(timeout=timeout_s))
@@ -217,9 +227,6 @@ def resolve_public(
             raise
         except Exception as exc:  # noqa: BLE001 - ошибка резолвера -> dns_failed
             raise FetchError("dns_failed", str(exc)) from exc
-        finally:
-            if own_pool:
-                pool.shutdown(wait=False)
     public: list[str] = []
     for raw in addresses:
         ip = str(raw)

@@ -280,3 +280,34 @@ def test_repeated_dns_timeouts_do_not_grow_resolver_threads(tmp_path):
     finally:
         gate.set()
         f.close()
+
+
+def test_autonomous_resolve_repeated_timeouts_bounded_by_default_pool():
+    """Автономный resolve_public: повторные таймауты не накапливают потоки."""
+    import egress.fetcher as fmod
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    gate = threading.Event()
+
+    def slow_dns(host):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        gate.wait(5)
+        with lock:
+            active -= 1
+        return ["93.184.216.34"]
+
+    try:
+        for _ in range(fmod.DEFAULT_DNS_WORKERS + 3):
+            with pytest.raises(FetchError) as ei:
+                fmod.resolve_public("example.com", dns=slow_dns, timeout_s=0.05)
+            assert ei.value.code == "dns_timeout"
+        with lock:
+            assert peak <= fmod.DEFAULT_DNS_WORKERS, (
+                f"peak resolver threads {peak} > {fmod.DEFAULT_DNS_WORKERS}")
+    finally:
+        gate.set()
