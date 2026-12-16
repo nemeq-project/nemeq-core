@@ -1,8 +1,22 @@
-"""Babu HTTPS fetcher (G16-R2, ADR v1.4).
+"""HTTPS-fetcher awilu-egress (G16-R2, Subur Babu).
 
-The fetcher is deliberately smaller than an HTTP client: exact-origin GET/HEAD,
-no user headers/cookies/body/query, no redirects, DNS on the gateway, every
-resolved address checked before connect, and the chosen IP pinned for TLS.
+Шлюз сам клиент (не CONNECT-прокси). Цепочка решения на запрос:
+
+1. canonical URL: https, только host (IP-литералы и userinfo — deny),
+   без query/fragment, GET/HEAD только, лимит длины, порт только 443;
+2. политика: policy store — единственный источник allow-правил; проверка
+   до DNS/соединения;
+3. DNS только на шлюзе: резолвим ВСЕ адреса хоста; каждый проходит
+   ``classify_ip`` — private/loopback/link-local/metadata/reserved и
+   инфраструктурные CIDR (``extra_deny``) отклоняют весь хост;
+4. пин IP на соединение: подключаемся к проверенному адресу; TLS verify
+   идёт по hostname (``server_hostname``), а не по IP — CDN работает;
+5. exchange: без заголовков/cookies/body; redirect (3xx) — deny (MVP);
+   ``max_bytes`` ограничивает чтение.
+
+Rate per-awilu/per-group и ledger fail-closed — G16-R4; здесь только
+детерминированная часть решения. ``dns``/``connector``/``exchange``
+инъектируются: вся цепочка тестируется без сети.
 """
 
 from __future__ import annotations
@@ -13,76 +27,216 @@ import socket
 import ssl
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from .policy import Decision, PolicyError, PolicyStore
 
-MAX_URL = 2048
-MAX_HEADER_BYTES = 16 * 1024
-DEFAULT_TIMEOUT = 10.0
+MAX_URL_LEN = 2048
 DEFAULT_MAX_BYTES = 1024 * 1024
+DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_PORT = 443
+_METHODS = frozenset({"GET", "HEAD"})
+_METADATA_IP = ipaddress.ip_address("169.254.169.254")
+
+# Инъекты: dns(host) -> все IP строкой; connector(host, ip, port, timeout)
+# -> PinnedConnection/HTTP-соединение (бросает при сбое TLS verify);
+# exchange(conn, req, max_bytes) -> (status, body, truncated).
+DnsFn = Callable[[str], Sequence[str]]
+ConnectorFn = Callable[[str, str, int, float], Any]
+ExchangeFn = Callable[[Any, "FetchRequest", int], tuple[int, bytes, bool]]
 
 
-class FetchError(Exception):
+class FetchError(ValueError):
+    """Отказ fetcher'а: код machine-readable, detail — для журнала."""
+
     def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(detail or code)
         self.code = code
 
 
 @dataclass(frozen=True)
+class FetchRequest:
+    method: str
+    origin: str  # https://host (канонический)
+    host: str
+    path: str
+    url: str
+
+
+@dataclass(frozen=True)
 class FetchResult:
     status: int
     body: bytes
-    ip: str
-    origin: str
-    method: str
+    truncated: bool
+    pinned_ip: str
+    host: str
+    origin: str = ""
+    method: str = ""
+
+    @property
+    def ip(self) -> str:
+        return self.pinned_ip
 
 
-def _canonical_url(url: str) -> tuple[str, str, str, str]:
-    """Return (origin, host, path, full_url); reject query/userinfo/IP literals."""
-    if not isinstance(url, str) or not url or len(url) > MAX_URL:
-        raise FetchError("invalid_url")
+@dataclass(frozen=True)
+class PinnedConnection:
+    """Одно соединение к проверенному IP с TLS verify по hostname."""
+
+    peer_ip: str
+    send: Callable[[bytes], None]
+    read: Callable[[int], bytes]
+    close: Callable[[], None]
+
+
+def parse_request(url: str, method: str = "GET") -> FetchRequest:
+    """Канонический запрос: https + host, без query/fragment/userinfo/IP."""
+    m = str(method).upper()
+    if m not in _METHODS:
+        raise FetchError("method_not_allowed", str(method))
+    if not isinstance(url, str) or not url.strip():
+        raise FetchError("bad_url", repr(url))
+    url = url.strip()
+    if len(url) > MAX_URL_LEN:
+        raise FetchError("url_too_long", str(len(url)))
     p = urlsplit(url)
-    if p.scheme != "https" or not p.hostname:
-        raise FetchError("invalid_url")
-    if p.username or p.password or p.query or p.fragment:
-        raise FetchError("url_component_forbidden")
-    if p.port not in (None, 443):
-        raise FetchError("invalid_port")
-    host = p.hostname.lower()
+    try:
+        hostname = p.hostname
+        port = p.port
+    except ValueError as exc:
+        raise FetchError("bad_url", url) from exc
+    if p.scheme != "https" or not hostname:
+        raise FetchError("bad_origin", url)
+    if p.username or p.password:
+        raise FetchError("userinfo", url)
+    if p.query or p.fragment:
+        raise FetchError("query_forbidden", url)
+    if port not in (None, 443):
+        raise FetchError("bad_port", url)
+    host = hostname.lower()
     try:
         ipaddress.ip_address(host)
     except ValueError:
         pass
     else:
-        raise FetchError("ip_literal_forbidden")
+        raise FetchError("ip_literal", host)
     if "*" in host or any(c.isspace() for c in host) or "." not in host:
-        raise FetchError("invalid_host")
+        raise FetchError("bad_host", host)
     path = p.path or "/"
-    origin = f"https://{host}"
-    return origin, host, path, f"{origin}{path}"
+    if any(ord(c) < 0x20 for c in path):
+        raise FetchError("bad_path", path)
+    return FetchRequest(m, f"https://{host}", host, path, f"https://{host}{path}")
 
 
-def _public_ip(value: str) -> str:
+def classify_ip(value: str) -> str:
+    """``public`` либо код отказа. IPv4-mapped разворачивается до проверок."""
     try:
-        ip = ipaddress.ip_address(value)
+        addr = ipaddress.ip_address(str(value))
     except ValueError as exc:
-        raise FetchError("dns_bad_address", value) from exc
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if (ip.is_private or ip.is_loopback or ip.is_link_local or
-            ip.is_multicast or ip.is_reserved or ip.is_unspecified or
-            not ip.is_global):
-        raise FetchError("private_or_special_ip", str(ip))
-    return str(ip)
+        raise FetchError("bad_ip", str(value)) from exc
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr == _METADATA_IP:
+        return "metadata"
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_link_local:
+        return "link_local"
+    if addr.is_private:
+        return "private"
+    if (addr.is_multicast or addr.is_reserved or addr.is_unspecified
+            or not addr.is_global):
+        return "reserved"
+    return "public"
+
+
+def resolve_public(
+    host: str,
+    *,
+    dns: DnsFn | None = None,
+    extra_deny: Iterable[str] = (),
+) -> list[str]:
+    """Все адреса хоста; любой не-public (или infra-CIDR) отклоняет хост.
+
+    DNS-резолвер только на шлюзе: ``dns`` по умолчанию ``getaddrinfo``;
+    в тестах и при fail-closed инъекция полная.
+    """
+    resolver: DnsFn
+    if dns is None:
+        def resolver(h: str) -> list[str]:
+            infos = socket.getaddrinfo(h, DEFAULT_PORT, 0, socket.SOCK_STREAM)
+            return [str(info[4][0]) for info in infos]
+    else:
+        resolver = dns
+    deny_nets = [ipaddress.ip_network(c) for c in extra_deny]
+    try:
+        addresses = list(resolver(host))
+    except OSError as exc:
+        raise FetchError("dns_failed", str(exc)) from exc
+    public: list[str] = []
+    for raw in addresses:
+        ip = str(raw)
+        code = classify_ip(ip)
+        if code != "public":
+            raise FetchError(code, ip)
+        addr = ipaddress.ip_address(ip)
+        if any(addr in net for net in deny_nets):
+            raise FetchError("nemeq_infra", ip)
+        if ip not in public:
+            public.append(ip)
+    if not public:
+        raise FetchError("dns_empty", host)
+    return public
+
+
+def fetch(
+    request: FetchRequest,
+    *,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    dns: DnsFn | None = None,
+    connector: ConnectorFn,
+    exchange: ExchangeFn,
+    extra_deny: Iterable[str] = (),
+) -> FetchResult:
+    """Полная цепочка: DNS → IP-фильтр → пин → TLS → exchange.
+
+    Перебор адресов — только на случай отказа соединения; redirect и
+    ошибка сертификата отклоняют запрос сразу (не пробуем следующий IP).
+    """
+    if max_bytes <= 0:
+        raise FetchError("bad_max_bytes", str(max_bytes))
+    addresses = resolve_public(request.host, dns=dns, extra_deny=extra_deny)
+    last: Exception | None = None
+    for ip in addresses:
+        try:
+            conn = connector(request.host, ip, DEFAULT_PORT, timeout_s)
+        except ssl.SSLCertVerificationError as exc:
+            raise FetchError("cert", str(exc)) from exc
+        except OSError as exc:
+            last = exc
+            continue
+        try:
+            status, body, truncated = exchange(conn, request, max_bytes)
+        finally:
+            conn.close()
+        if 300 <= status < 400:
+            raise FetchError("redirect_denied", str(status))
+        if status < 200 or status >= 300:
+            raise FetchError("upstream_status", str(status))
+        return FetchResult(status, body, truncated, ip, request.host,
+                           request.origin, request.method)
+    raise FetchError("connect_failed", str(last) if last else "no ip")
+
+
+_fetch_chain = fetch
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection that connects to a pre-validated IP, verifying hostname."""
+    """HTTPSConnection, который подключается к проверенному IP и проверяет hostname."""
 
-    def __init__(self, host: str, pinned_ip: str, port: int = 443,
-                 timeout: float = DEFAULT_TIMEOUT,
+    def __init__(self, host: str, pinned_ip: str, port: int = DEFAULT_PORT,
+                 timeout: float = DEFAULT_TIMEOUT_S,
                  context: ssl.SSLContext | None = None) -> None:
         super().__init__(host, port=port, timeout=timeout, context=context)
         self._pinned_ip = pinned_ip
@@ -92,78 +246,78 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
 
 
-def _default_resolve(host: str) -> list[str]:
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise FetchError("dns_failed", str(exc)) from exc
-    seen: list[str] = []
-    for info in infos:
-        addr = info[4][0]
-        if addr not in seen:
-            seen.append(addr)
-    return seen
-
-
 class EgressFetcher:
-    def __init__(self, policy: PolicyStore, *, resolver: Callable[[str], Iterable[str]] = _default_resolve,
+    """Policy-integrated HTTPS-fetcher (G16-R2, Subur Babu)."""
+
+    def __init__(self, policy: PolicyStore, *,
+                 resolver: DnsFn | None = None,
                  connection_factory: Callable[..., Any] | None = None,
-                 timeout: float = DEFAULT_TIMEOUT, max_bytes: int = DEFAULT_MAX_BYTES,
-                 max_concurrency: int = 2, context: ssl.SSLContext | None = None) -> None:
+                 timeout: float = DEFAULT_TIMEOUT_S,
+                 max_bytes: int = DEFAULT_MAX_BYTES,
+                 max_concurrency: int = 2,
+                 context: ssl.SSLContext | None = None,
+                 extra_deny: Iterable[str] = ()) -> None:
+        if max_concurrency <= 0:
+            raise ValueError("max_concurrency must be positive")
         self.policy = policy
         self.resolver = resolver
         self.connection_factory = connection_factory
         self.timeout = timeout
         self.max_bytes = max_bytes
+        self.extra_deny = tuple(extra_deny)
         self.context = context or ssl.create_default_context()
         self._sem = threading.BoundedSemaphore(max_concurrency)
 
-    def fetch(self, epishu_id: str, url: str, method: str = "GET") -> FetchResult:
-        method = method.upper()
-        if method not in ("GET", "HEAD"):
-            raise FetchError("method_not_allowed")
-        origin, host, path, full = _canonical_url(url)
+    def _connector(self, host: str, ip: str, port: int, timeout: float) -> Any:
+        if self.connection_factory is not None:
+            return self.connection_factory(
+                host=host, ip=ip, port=port, timeout=timeout, context=self.context)
+        conn = _PinnedHTTPSConnection(host, ip, port, timeout, self.context)
+        conn.connect()
+        return conn
+
+    def _exchange(self, conn: Any, request: FetchRequest, max_bytes: int) -> tuple[int, bytes, bool]:
         try:
-            decision: Decision = self.policy.authorize(epishu_id, origin, method)
+            conn.putrequest(request.method, request.path,
+                            skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", request.host)
+            conn.endheaders()
+            resp = conn.getresponse()
+            status = resp.status
+            if 300 <= status < 400:
+                raise FetchError("redirect_denied", str(status))
+            if status < 200 or status >= 300:
+                raise FetchError("upstream_status", str(status))
+            if request.method == "HEAD":
+                return status, b"", False
+            body = resp.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                return status, body[:max_bytes], True
+            return status, body, False
+        except FetchError:
+            raise
+        except ssl.SSLCertVerificationError as exc:
+            raise FetchError("cert", str(exc)) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise FetchError("transport_error", str(exc)) from exc
+
+    def fetch(self, epishu_id: str, url: str, method: str = "GET") -> FetchResult:
+        """Проверить политику до DNS и выполнить безопасную цепочку."""
+        request = parse_request(url, method)
+        try:
+            decision: Decision = self.policy.authorize(
+                epishu_id, request.origin, request.method)
         except PolicyError as exc:
             raise FetchError("policy_unavailable", exc.code) from exc
         if not decision.allowed:
             raise FetchError(decision.reason, decision.rule_id)
-        try:
-            addresses = list(self.resolver(host))
-        except FetchError:
-            raise
-        if not addresses:
-            raise FetchError("dns_empty")
-        # all answers must be public: a mixed answer is an SSRF/rebinding signal
-        checked = [_public_ip(a) for a in addresses]
-        pinned = checked[0]
-        if self.connection_factory is None:
-            conn = _PinnedHTTPSConnection(host, pinned, 443, self.timeout, self.context)
-        else:
-            conn = self.connection_factory(host=host, ip=pinned, port=443,
-                                           timeout=self.timeout, context=self.context)
         with self._sem:
-            try:
-                conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
-                conn.putheader("Host", host)
-                conn.endheaders()
-                resp = conn.getresponse()
-                status = resp.status
-                if 300 <= status < 400:
-                    raise FetchError("redirect_denied", str(status))
-                if status < 200 or status >= 300:
-                    raise FetchError("upstream_status", str(status))
-                body = b"" if method == "HEAD" else resp.read(self.max_bytes + 1)
-                if len(body) > self.max_bytes:
-                    raise FetchError("max_bytes_exceeded")
-                return FetchResult(status, body, pinned, origin, method)
-            except FetchError:
-                raise
-            except (OSError, http.client.HTTPException) as exc:
-                raise FetchError("transport_error", str(exc)) from exc
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            return _fetch_chain(
+                request,
+                max_bytes=self.max_bytes,
+                timeout_s=self.timeout,
+                dns=self.resolver,
+                connector=self._connector,
+                exchange=self._exchange,
+                extra_deny=self.extra_deny,
+            )
