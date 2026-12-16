@@ -7,11 +7,16 @@ it before any policy/DNS/network step. The private key never lives in awilu.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
+import ipaddress
 import json
+import math
 import os
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -20,6 +25,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 SCOPE = "web:fetch"
+MAX_TTL_S = 3600.0
+MAX_JTI_LEN = 128
 
 
 class QatumError(Exception):
@@ -52,40 +59,130 @@ def _b64d(value: str) -> bytes:
         raise QatumError("malformed") from exc
 
 
+def canonical_origin(origin: str) -> str:
+    """Канонический origin: https://<host>, нижний регистр, IDNA, без порта/пути."""
+    if not isinstance(origin, str) or not origin or origin != origin.strip():
+        raise QatumError("bad_origin")
+    if not origin.startswith("https://"):
+        raise QatumError("bad_origin")
+    host = origin[len("https://"):]
+    if (not host or "/" in host or "?" in host or "#" in host or "@" in host
+            or ":" in host):
+        raise QatumError("bad_origin")
+    host = host.lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.endswith(".") or ".." in host or host.startswith("."):
+        raise QatumError("bad_origin")
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise QatumError("bad_origin") from exc
+    host = host.lower()
+    if "*" in host or any(c.isspace() for c in host) or "." not in host:
+        raise QatumError("bad_origin")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise QatumError("bad_origin")
+    return f"https://{host}"
+
+
+def canonical_path(path: str) -> str:
+    """Канонический путь: /…, без query/fragment/управляющих символов."""
+    if not isinstance(path, str):
+        raise QatumError("bad_path")
+    p = path or "/"
+    if (not p.startswith("/") or "?" in p or "#" in p
+            or any(ord(c) < 0x20 or ord(c) == 0x7F or c == " " for c in p)):
+        raise QatumError("bad_path")
+    return p
+
+
 def request_hash(method: str, origin: str, path: str) -> str:
     """Bind a qatum to the exact canonical GET/HEAD request (no query)."""
-    m = method.upper()
-    if m not in ("GET", "HEAD") or "?" in path or "#" in path:
+    m = str(method).upper()
+    if m not in ("GET", "HEAD"):
         raise QatumError("bad_request")
-    return hashlib.sha256(f"{m}\n{origin}\n{path}".encode("utf-8")).hexdigest()
+    o = canonical_origin(origin)
+    p = canonical_path(path)
+    return hashlib.sha256(f"{m}\n{o}\n{p}".encode("utf-8")).hexdigest()
+
+
+def _claim_str(payload: dict, key: str, *, max_len: int | None = None,
+               no_space: bool = False) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value:
+        raise QatumError("malformed")
+    if max_len is not None and len(value) > max_len:
+        raise QatumError("malformed")
+    if no_space and any(c.isspace() or ord(c) < 0x20 for c in value):
+        raise QatumError("malformed")
+    return value
 
 
 def _claims(payload: dict) -> QatumClaims:
-    try:
-        return QatumClaims(
-            epishu_id=str(payload["epishu_id"]),
-            incarnation_epoch=int(payload["incarnation_epoch"]),
-            aud=str(payload["aud"]),
-            exp=float(payload["exp"]),
-            jti=str(payload["jti"]),
-            scope=str(payload["scope"]),
-            method=str(payload["method"]).upper(),
-            origin=str(payload["origin"]),
-            request_hash=str(payload["request_hash"]),
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise QatumError("malformed") from exc
+    if not isinstance(payload, dict):
+        raise QatumError("malformed")
+    epishu_id = _claim_str(payload, "epishu_id")
+    aud = _claim_str(payload, "aud")
+    jti = _claim_str(payload, "jti", max_len=MAX_JTI_LEN, no_space=True)
+    scope = _claim_str(payload, "scope")
+    method = _claim_str(payload, "method").upper()
+    origin = _claim_str(payload, "origin")
+    rhash = _claim_str(payload, "request_hash")
+    epoch = payload.get("incarnation_epoch")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise QatumError("malformed")
+    raw_exp = payload.get("exp")
+    if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)):
+        raise QatumError("malformed")
+    exp = float(raw_exp)
+    if not math.isfinite(exp):
+        raise QatumError("malformed")
+    if method not in ("GET", "HEAD"):
+        raise QatumError("bad_method")
+    if canonical_origin(origin) != origin:
+        raise QatumError("bad_origin")
+    return QatumClaims(
+        epishu_id=epishu_id,
+        incarnation_epoch=epoch,
+        aud=aud,
+        exp=exp,
+        jti=jti,
+        scope=scope,
+        method=method,
+        origin=origin,
+        request_hash=rhash,
+    )
 
 
 def issue_qatum(private_key: Ed25519PrivateKey, *, epishu_id: str, incarnation_epoch: int,
                 aud: str, exp: float, jti: str, method: str, origin: str,
                 path: str, now: float | None = None) -> str:
-    if now is not None and exp <= now:
-        raise QatumError("expired")
-    if not jti or not epishu_id or not aud:
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise QatumError("bad_exp")
+    exp = float(exp)
+    if not math.isfinite(exp):
+        raise QatumError("bad_exp")
+    if now is not None:
+        if exp <= now:
+            raise QatumError("expired")
+        if exp - now > MAX_TTL_S:
+            raise QatumError("ttl_too_long")
+    if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI_LEN or any(
+            c.isspace() or ord(c) < 0x20 for c in jti):
         raise QatumError("missing_claim")
-    if method.upper() not in ("GET", "HEAD"):
+    if not isinstance(epishu_id, str) or not epishu_id or not isinstance(aud, str) or not aud:
+        raise QatumError("missing_claim")
+    if isinstance(incarnation_epoch, bool) or not isinstance(incarnation_epoch, int) or incarnation_epoch < 0:
+        raise QatumError("bad_epoch")
+    if str(method).upper() not in ("GET", "HEAD"):
         raise QatumError("bad_method")
+    origin = canonical_origin(origin)
     payload = {
         "epishu_id": epishu_id, "incarnation_epoch": incarnation_epoch, "aud": aud,
         "exp": exp, "jti": jti, "scope": SCOPE, "method": method.upper(),
@@ -115,11 +212,14 @@ class JtiRegistry:
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         self.path = Path(path)
         self.clock = clock
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
+        self._lock = threading.RLock()
         self._used: set[str] = set()
         self._load()
 
     def _load(self) -> None:
         if not self.path.exists():
+            self._used = set()
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -148,11 +248,28 @@ class JtiRegistry:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
+    @contextmanager
+    def _locked(self):
+        """Межпроцессная сериализация read-check-write (flock + RLock)."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
     def use(self, jti: str) -> None:
-        if jti in self._used:
-            raise QatumError("replay")
-        self._used.add(jti)
-        self._save()
+        with self._locked():
+            self._load()
+            if jti in self._used:
+                raise QatumError("replay")
+            self._used.add(jti)
+            self._save()
 
 
 class QatumVerifier:
@@ -181,15 +298,20 @@ class QatumVerifier:
         except (InvalidSignature, ValueError, TypeError) as exc:
             raise QatumError("bad_signature") from exc
         claims = _claims(payload)
+        now = self.clock()
         if claims.jti in self.revoked_jti:
             raise QatumError("revoked")
         if claims.aud != self.audience:
             raise QatumError("bad_audience")
-        if claims.exp <= self.clock():
+        if claims.exp <= now:
             raise QatumError("expired")
+        if claims.exp - now > MAX_TTL_S:
+            raise QatumError("ttl_too_long")
         if claims.scope != SCOPE or claims.method != method.upper():
             raise QatumError("bad_scope")
-        if claims.origin != origin or claims.method != method.upper():
+        canon_origin = canonical_origin(origin)
+        canon_path = canonical_path(path)
+        if claims.origin != canon_origin or claims.method != method.upper():
             raise QatumError("bad_binding")
         try:
             current = self.current_epoch(epishu_id)
@@ -199,7 +321,7 @@ class QatumVerifier:
             raise QatumError("stale_epoch")
         if claims.epishu_id != epishu_id:
             raise QatumError("bad_epishu")
-        if claims.request_hash != request_hash(method, origin, path):
+        if claims.request_hash != request_hash(method, canon_origin, canon_path):
             raise QatumError("bad_request_hash")
         self.registry.use(claims.jti)
         return claims

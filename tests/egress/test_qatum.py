@@ -72,3 +72,120 @@ def test_corrupt_registry_fails_closed(tmp_path):
     (tmp_path / "jti.json").write_text("{bad", encoding="utf-8")
     with pytest.raises(QatumError, match="registry_unavailable"):
         JtiRegistry(tmp_path / "jti.json")
+
+
+import base64
+import json
+import threading
+
+
+def _sign_payload(key, payload):
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    from egress.qatum import _b64e
+    return f"{_b64e(raw)}.{_b64e(key.sign(raw))}"
+
+
+def test_jti_persists_after_restart(tmp_path):
+    reg1 = JtiRegistry(tmp_path / "jti.json")
+    reg1.use("j-restart")
+    reg2 = JtiRegistry(tmp_path / "jti.json")
+    with pytest.raises(QatumError, match="replay"):
+        reg2.use("j-restart")
+
+
+def test_jti_use_serialized_between_registries(tmp_path):
+    """Гонка read-check-write: два экземпляра registry на одном файле."""
+    reg_a = JtiRegistry(tmp_path / "jti.json")
+    reg_b = JtiRegistry(tmp_path / "jti.json")
+    barrier = threading.Barrier(2)
+    results = []
+
+    def worker(reg):
+        barrier.wait(2)
+        try:
+            reg.use("race-jti")
+            results.append("ok")
+        except QatumError as exc:
+            results.append(exc.code)
+
+    t1 = threading.Thread(target=worker, args=(reg_a,))
+    t2 = threading.Thread(target=worker, args=(reg_b,))
+    t1.start(); t2.start(); t1.join(5); t2.join(5)
+    assert sorted(results) == ["ok", "replay"], results
+    data = json.loads((tmp_path / "jti.json").read_text())
+    assert data["used"].count("race-jti") == 1
+
+
+def test_exp_equal_now_ttl_and_nonfinite(tmp_path):
+    key, v = _setup(tmp_path, now=1000.0)
+    with pytest.raises(QatumError, match="expired"):
+        v.verify(_token(key, exp=1000.0), epishu_id="awilu-1", method="GET",
+                 origin="https://example.com", path="/a")
+    from egress.qatum import MAX_TTL_S, issue_qatum
+    with pytest.raises(QatumError, match="ttl_too_long"):
+        issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
+                    exp=1000.0 + MAX_TTL_S + 1, jti="j1", method="GET",
+                    origin="https://example.com", path="/a", now=1000.0)
+    payload = {"epishu_id": "awilu-1", "incarnation_epoch": 3, "aud": "babu",
+               "exp": float("nan"), "jti": "j1", "scope": "web:fetch", "method": "GET",
+               "origin": "https://example.com",
+               "request_hash": request_hash("GET", "https://example.com", "/a")}
+    with pytest.raises(QatumError, match="malformed"):
+        v.verify(_sign_payload(key, payload), epishu_id="awilu-1", method="GET",
+                 origin="https://example.com", path="/a")
+    payload["exp"] = 1100.0 + MAX_TTL_S
+    with pytest.raises(QatumError, match="ttl_too_long"):
+        v.verify(_sign_payload(key, payload), epishu_id="awilu-1", method="GET",
+                 origin="https://example.com", path="/a")
+
+
+def test_bad_jti_rejected(tmp_path):
+    key, v = _setup(tmp_path)
+    from egress.qatum import issue_qatum
+    base = {"epishu_id": "awilu-1", "incarnation_epoch": 3, "aud": "babu",
+            "exp": 1100.0, "scope": "web:fetch", "method": "GET",
+            "origin": "https://example.com",
+            "request_hash": request_hash("GET", "https://example.com", "/a")}
+    for bad in ("", "has space", "x" * 200):
+        payload = dict(base, jti=bad)
+        with pytest.raises(QatumError, match="malformed"):
+            v.verify(_sign_payload(key, payload), epishu_id="awilu-1", method="GET",
+                     origin="https://example.com", path="/a")
+    with pytest.raises(QatumError, match="missing_claim"):
+        issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
+                    exp=1100.0, jti="", method="GET",
+                    origin="https://example.com", path="/a")
+
+
+def test_bad_public_key_rejected(tmp_path):
+    from egress.qatum import load_public_key
+    p = tmp_path / "bad.pub"
+    p.write_bytes(b"not-a-key")
+    with pytest.raises(QatumError, match="bad_key"):
+        load_public_key(p)
+
+
+def test_query_fragment_rejected(tmp_path):
+    for path in ("/a?x=1", "/a#frag"):
+        with pytest.raises(QatumError):
+            request_hash("GET", "https://example.com", path)
+    key, _ = _setup(tmp_path)
+    with pytest.raises(QatumError):
+        _token(key, path="/a?x=1")
+
+
+def test_canonical_origin_and_path(tmp_path):
+    key, v = _setup(tmp_path)
+    from egress.qatum import issue_qatum, canonical_origin, canonical_path
+    assert canonical_origin("https://Example.COM.") == "https://example.com"
+    assert canonical_path("") == "/"
+    for bad in ("http://example.com", "https://example.com:443", "https://1.2.3.4",
+                "https://user@example.com", "https://example.com/x"):
+        with pytest.raises(QatumError):
+            canonical_origin(bad)
+    token = issue_qatum(key, epishu_id="awilu-1", incarnation_epoch=3, aud="babu",
+                        exp=1100.0, jti="jcanon", method="GET",
+                        origin="https://Example.COM.", path="", now=1000.0)
+    claims = v.verify(token, epishu_id="awilu-1", method="GET",
+                      origin="https://Example.COM.", path="/")
+    assert claims.origin == "https://example.com"
