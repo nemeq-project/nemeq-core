@@ -45,12 +45,15 @@ def test_explicit_deny_wins_over_allow(tmp_path):
 
 def test_group_rejects_wildcard_and_deny_all(tmp_path):
     s = _store(tmp_path)
-    with pytest.raises(PolicyError, match="bad hostname"):
+    with pytest.raises(PolicyError) as ei:
         s.put_group("web", _group("https://*"), actor="admin")
-    with pytest.raises(PolicyError, match="forbidden"):
+    assert ei.value.code == "wildcard_origin"
+    with pytest.raises(PolicyError) as ei:
         s.put_group("web", {"allow": [], "deny": ["*"]}, actor="admin")
-    with pytest.raises(PolicyError, match="only GET/HEAD"):
+    assert ei.value.code == "deny_wildcard_forbidden"
+    with pytest.raises(PolicyError) as ei:
         s.put_group("web", _group("https://example.com", methods=("POST",)), actor="admin")
+    assert ei.value.code == "invalid_method"
 
 
 def test_versions_audit_and_rollback(tmp_path):
@@ -90,3 +93,45 @@ def test_policy_unavailable_denies(tmp_path):
     s = _store(tmp_path)
     s.path.write_text("{bad", encoding="utf-8")
     assert s.authorize("awilu-1", "https://example.com", "GET").allowed is False
+
+
+def test_cache_sees_external_change_and_group_returns_copy(tmp_path):
+    s1 = _store(tmp_path)
+    s1.put_group("web", _group("https://example.com"), actor="admin")
+    s1.assign("awilu-1", "web", actor="admin")
+    assert s1.authorize("awilu-1", "https://example.com", "GET").allowed
+    # второй экземпляр меняет политику на диске
+    s2 = PolicyStore(tmp_path / "policy.json", clock=lambda: 200.0)
+    s2.put_group("web", _group("https://docs.python.org"), actor="admin")
+    s2.assign("awilu-1", "web", actor="admin")
+    assert s1.authorize("awilu-1", "https://docs.python.org", "GET").allowed
+    assert not s1.authorize("awilu-1", "https://example.com", "GET").allowed
+    # group() отдаёт копию — мутация результата не меняет store
+    g = s1.group("web")
+    g["allow"].clear()
+    assert s1.group("web")["allow"]
+
+
+def test_invalid_rate_rejected_without_mutation(tmp_path):
+    s = _store(tmp_path)
+    v1 = s.put_group("web", _group("https://example.com"), actor="admin")
+    with pytest.raises(PolicyError) as ei:
+        s.put_group("bad", {"allow": [], "rate": {"rpm": 0}}, actor="admin")
+    assert ei.value.code == "invalid_rate"
+    assert s.export_view()["version"] == v1
+    assert s.group("bad") is None
+    assert [r["action"] for r in s.audit()] == ["group.put"]
+
+
+def test_audit_failure_does_not_leave_policy_without_audit(tmp_path):
+    s = _store(tmp_path)
+    v1 = s.put_group("web", _group("https://example.com"), actor="admin")
+    # ломаем аудит: на месте файла аудита — каталог
+    s.audit_path.unlink()
+    s.audit_path.mkdir()
+    with pytest.raises(PolicyError) as ei:
+        s.put_group("web", _group("https://docs.python.org"), actor="admin")
+    assert ei.value.code == "audit_failed"
+    # политика на диске не изменилась (версия та же), состояние перечитано
+    assert PolicyStore(tmp_path / "policy.json").export_view()["version"] == v1
+    assert s.export_view()["groups"]["web"]["allow"][0]["host"] == "example.com"

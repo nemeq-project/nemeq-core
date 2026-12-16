@@ -93,14 +93,23 @@ class PolicyStore:
         self.audit_path = self.path.with_name("policy-audit.jsonl")
         self.clock = clock
         self._state: dict[str, Any] | None = None
+        self._sig: tuple[int, int] | None = None
 
     # ---------- persistence ----------
+    def _file_sig(self) -> tuple[int, int] | None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
     def _load(self) -> dict[str, Any]:
-        if self._state is not None:
+        sig = self._file_sig()
+        if self._state is not None and sig == self._sig:
             return self._state
-        if not self.path.exists():
+        if sig is None:
             state = {"version": 0, "groups": {}, "assignments": {}, "history": []}
-            self._state = state
+            self._state, self._sig = state, None
             return state
         try:
             state = json.loads(self.path.read_text(encoding="utf-8"))
@@ -108,14 +117,14 @@ class PolicyStore:
             raise PolicyError("policy_unavailable", str(exc)) from exc
         if not isinstance(state, dict) or not isinstance(state.get("groups"), dict):
             raise PolicyError("policy_corrupt", "bad policy shape")
-        self._state = state
+        self._state, self._sig = state, sig
         return state
 
     def _save(self, state: dict[str, Any]) -> None:
         state["version"] = int(state.get("version", 0)) + 1
         _atomic_write(self.path, state)
         self._sync_egress(state)
-        self._state = state
+        self._state, self._sig = state, self._file_sig()
 
     def _audit(self, actor: str, action: str, **fields: Any) -> None:
         row = {"ts": self.clock(), "actor": actor or "unknown", "action": action, **fields}
@@ -124,6 +133,42 @@ class PolicyStore:
             fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+
+    def _audit_rollback(self, prior_size: int | None) -> None:
+        if prior_size is None:
+            try:
+                if self.audit_path.exists():
+                    self.audit_path.unlink()
+            except OSError:
+                pass
+            return
+        try:
+            with self.audit_path.open("r+b") as fh:
+                fh.truncate(prior_size)
+        except OSError:
+            pass
+
+    def _commit(self, state: dict[str, Any], actor: str, action: str,
+                **fields: Any) -> int:
+        """Атомарность политики и аудита: либо оба, либо ничего.
+
+        Аудит пишется до сохранения политики; при сбое записи аудита политика
+        не сохраняется; при сбое сохранения политики строка аудита откатывается.
+        """
+        new_version = int(state.get("version", 0)) + 1
+        prior_size = self.audit_path.stat().st_size if self.audit_path.exists() else None
+        try:
+            self._audit(actor, action, version=new_version, **fields)
+        except OSError as exc:
+            self._state = None
+            raise PolicyError("audit_failed", str(exc)) from exc
+        try:
+            self._save(state)
+        except Exception:
+            self._audit_rollback(prior_size)
+            self._state = None
+            raise
+        return state["version"]
 
     def _sync_egress(self, state: dict[str, Any]) -> None:
         hosts = sorted({
@@ -150,7 +195,8 @@ class PolicyStore:
         }))
 
     def group(self, name: str) -> dict[str, Any] | None:
-        return self._load()["groups"].get(name)
+        g = self._load()["groups"].get(name)
+        return json.loads(json.dumps(g)) if g is not None else None
 
     def assigned_group(self, epishu_id: str) -> str | None:
         return self._load()["assignments"].get(epishu_id)
@@ -201,8 +247,17 @@ class PolicyStore:
         rules = [self._validate_rule(r) for r in allow]
         deny_hosts = [_origin(str(x))[1] for x in deny]
         hosts = sorted({r["host"] for r in rules})
+        rate = group.get("rate", DEFAULT_GROUP["rate"])
+        if not isinstance(rate, dict):
+            raise PolicyError("invalid_rate", "rate must be an object")
+        norm_rate: dict[str, int] = {}
+        for key, default in DEFAULT_GROUP["rate"].items():
+            val = rate.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise PolicyError("invalid_rate", f"{key} must be a positive int")
+            norm_rate[key] = val
         return {"allow": rules, "deny": sorted(set(deny_hosts)),
-                "hosts": hosts, "rate": dict(group.get("rate", DEFAULT_GROUP["rate"]))}
+                "hosts": hosts, "rate": norm_rate}
 
     def _remember(self, state: dict[str, Any]) -> None:
         history = state.setdefault("history", [])
@@ -218,11 +273,11 @@ class PolicyStore:
     def put_group(self, name: str, group: dict[str, Any], *, actor: str) -> int:
         if not name or any(c.isspace() for c in name) or len(name) > 64:
             raise PolicyError("invalid_group_name", name)
+        validated = self._validate_group(group)
         state = self._load()
         self._remember(state)
-        state["groups"][name] = self._validate_group(group)
-        self._save(state)
-        self._audit(actor, "group.put", group=name, version=state["version"])
+        state["groups"][name] = validated
+        self._commit(state, actor or "unknown", "group.put", group=name)
         return state["version"]
 
     def assign(self, epishu_id: str, group: str, *, actor: str) -> int:
@@ -233,9 +288,7 @@ class PolicyStore:
             raise PolicyError("invalid_epishu", "empty")
         self._remember(state)
         state["assignments"][epishu_id] = group
-        self._save(state)
-        self._audit(actor, "assign", epishu=epishu_id, group=group,
-                    version=state["version"])
+        self._commit(state, actor or "unknown", "assign", epishu=epishu_id, group=group)
         return state["version"]
 
     def unassign(self, epishu_id: str, *, actor: str) -> int:
@@ -244,8 +297,7 @@ class PolicyStore:
             raise PolicyError("not_assigned", epishu_id)
         self._remember(state)
         del state["assignments"][epishu_id]
-        self._save(state)
-        self._audit(actor, "unassign", epishu=epishu_id, version=state["version"])
+        self._commit(state, actor or "unknown", "unassign", epishu=epishu_id)
         return state["version"]
 
     def rollback(self, version: int, *, actor: str) -> int:
@@ -257,8 +309,7 @@ class PolicyStore:
         self._remember(state)
         state = {"version": state["version"], "groups": snap["groups"],
                  "assignments": snap["assignments"], "history": state.get("history", [])}
-        self._save(state)
-        self._audit(actor, "rollback", target_version=version, version=state["version"])
+        self._commit(state, actor or "unknown", "rollback", target_version=version)
         return state["version"]
 
     def audit(self, limit: int = 100) -> list[dict[str, Any]]:
