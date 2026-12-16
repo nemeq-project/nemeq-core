@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
-from .ledger import EgressLedger, LedgerError
+from .ledger import Admission, EgressLedger, LedgerError
 from .policy import Decision, PolicyError, PolicyStore
 from .qatum import QatumError, QatumVerifier
 
@@ -389,36 +389,49 @@ class EgressFetcher:
 
     def fetch(self, epishu_id: str, url: str, method: str = "GET", *,
               qatum: str | None = None, ledger: EgressLedger | None = None,
-              request_id: str | None = None) -> FetchResult:
-        """Проверить qatum и политику до DNS и выполнить безопасную цепочку."""
+              request_id: str | None = None,
+              admitted: Admission | None = None) -> FetchResult:
+        """Проверить qatum и политику до DNS и выполнить безопасную цепочку.
+
+        ``admitted`` — результат Babu-шлюза (qatum уже проверен, policy/rate/
+        ledger allow уже записаны). В этом режиме qatum/policy fetcher'а
+        пропускаются; max_bytes/timeout берутся из Admission. Нужен для #330,
+        чтобы qatum проверялся ДО policy и jti не потреблялся дважды.
+        """
         request: FetchRequest | None = None
         self._result_ledger = ledger
         try:
             request = parse_request(url, method)
-            if self.qatum_verifier is None:
-                raise FetchError("qatum_unavailable", "qatum verifier not configured")
-            if not isinstance(qatum, str) or not qatum:
-                raise FetchError("qatum_required", "qatum token required")
-            try:
-                self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
-                                           method=request.method,
-                                           origin=request.origin, path=request.path)
-            except QatumError as exc:
-                raise FetchError("qatum_denied", exc.code) from exc
-            try:
-                decision: Decision = self.policy.authorize(
-                    epishu_id, request.origin, request.method)
-            except PolicyError as exc:
-                raise FetchError("policy_unavailable", exc.code) from exc
-            if not decision.allowed:
-                raise FetchError(decision.reason, decision.rule_id)
-            if not self._sem.acquire(timeout=self.timeout):
+            if admitted is not None:
+                if not admitted.allowed:
+                    raise FetchError("admission_denied", admitted.reason)
+            else:
+                if self.qatum_verifier is None:
+                    raise FetchError("qatum_unavailable", "qatum verifier not configured")
+                if not isinstance(qatum, str) or not qatum:
+                    raise FetchError("qatum_required", "qatum token required")
+                try:
+                    self.qatum_verifier.verify(qatum, epishu_id=epishu_id,
+                                               method=request.method,
+                                               origin=request.origin, path=request.path)
+                except QatumError as exc:
+                    raise FetchError("qatum_denied", exc.code) from exc
+                try:
+                    decision: Decision = self.policy.authorize(
+                        epishu_id, request.origin, request.method)
+                except PolicyError as exc:
+                    raise FetchError("policy_unavailable", exc.code) from exc
+                if not decision.allowed:
+                    raise FetchError(decision.reason, decision.rule_id)
+            eff_max_bytes = admitted.max_bytes if admitted is not None else self.max_bytes
+            eff_timeout = admitted.timeout_s if admitted is not None else self.timeout
+            if not self._sem.acquire(timeout=eff_timeout):
                 raise FetchError("concurrency_timeout", "semaphore")
             try:
                 result = _fetch_chain(
                     request,
-                    max_bytes=self.max_bytes,
-                    timeout_s=self.timeout,
+                    max_bytes=eff_max_bytes,
+                    timeout_s=eff_timeout,
                     dns=self.resolver,
                     connector=self._connector,
                     exchange=self._exchange,
