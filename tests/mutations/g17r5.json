@@ -1,0 +1,58 @@
+[
+  {
+    "name": "G17R5-M1_epoch_fence_lt_instead_of_ne",
+    "file": "massaru/epochs.py",
+    "old": "        if epoch != current.epoch:\n            raise EpochMismatch(\n                \"epoch_mismatch\",\n                f\"epoch {epoch!r} != current {current.epoch}\",\n            )",
+    "new": "        if epoch < current.epoch:\n            raise EpochMismatch(\n                \"epoch_mismatch\",\n                f\"epoch {epoch!r} != current {current.epoch}\",\n            )",
+    "test": "tests/v1/test_harness_bindings.py::test_check_rejects_future_epoch"
+  },
+  {
+    "name": "G17R5-M2_bump_without_cas",
+    "file": "massaru/epochs.py",
+    "old": "        if expected != current.epoch:\n            raise EpochConflict(\n                \"cas_conflict\",\n                f\"expected epoch {expected}, current {current.epoch}\",\n            )",
+    "new": "        if False:\n            raise EpochConflict(\n                \"cas_conflict\",\n                f\"expected epoch {expected}, current {current.epoch}\",\n            )",
+    "test": "tests/v1/test_harness_bindings.py::test_bump_cas_conflict_leaves_file"
+  },
+  {
+    "name": "G17R5-M3_second_attach_on_active_binding",
+    "file": "massaru/bindings.py",
+    "old": "                if prev.harness == harness and prev.host == host:\n                    return self._touch(bindings, prev, session_id)\n                raise SecondAttach(\n                    \"second_attach\",\n                    f\"binding for {epishu_id!r} is active on \"\n                    f\"{prev.harness}/{prev.host}\",\n                )",
+    "new": "                return self._touch(bindings, prev, session_id)",
+    "test": "tests/v1/test_harness_bindings.py::test_second_attach_other_host_rejected"
+  },
+  {
+    "name": "G17R5-M4_reconnect_bumps_generation",
+    "file": "massaru/bindings.py",
+    "old": "        updated = replace(\n            binding,\n            last_seen=self.clock(),\n            session_id=session_id or binding.session_id,\n        )",
+    "new": "        updated = replace(\n            binding,\n            last_seen=self.clock(),\n            generation=binding.generation + 1,\n            session_id=session_id or binding.session_id,\n        )",
+    "test": "tests/v1/test_harness_bindings.py::test_second_attach_same_host_is_reconnect"
+  },
+  {
+    "name": "G17R5-M5_heartbeat_skips_epoch_check",
+    "file": "massaru/bindings.py",
+    "old": "            self.epoch_store.check(\n                epishu_id, epoch=epoch, incarnation_id=incarnation_id\n            )",
+    "new": "            pass",
+    "test": "tests/v1/test_harness_bindings.py::test_heartbeat_rejects_future_epoch"
+  },
+  {
+    "name": "G17R5-M6_expire_never_sleeps",
+    "file": "massaru/bindings.py",
+    "old": "                if now - binding.last_seen <= ttl:\n                    continue",
+    "new": "                if True:\n                    continue",
+    "test": "tests/v1/test_harness_bindings.py::test_expire_auto_sleeps_on_missing_heartbeat"
+  },
+  {
+    "name": "G17R5-M7_revoke_without_epoch_bump",
+    "file": "massaru/bindings.py",
+    "old": "            self.epoch_store.bump(\n                epishu_id,\n                expected=self.epoch_store.current_epoch(epishu_id),\n                incarnation_id=binding.incarnation_id,\n            )",
+    "new": "            pass",
+    "test": "tests/v1/test_harness_bindings.py::test_revoke_blocks_attach_and_bumps_epoch"
+  },
+  {
+    "name": "G17R5-M8_zi_uniqueness_skipped",
+    "file": "massaru/bindings.py",
+    "old": "            if any(item.epishu_id != epishu_id for item in active_for_zi):\n                raise SecondAttach(\n                    \"second_attach\",\n                    f\"awilu {awilu_slug!r} already has an active binding\",\n                )",
+    "new": "            if False:\n                raise SecondAttach(\n                    \"second_attach\",\n                    f\"awilu {awilu_slug!r} already has an active binding\",\n                )",
+    "test": "tests/v1/test_harness_bindings.py::test_second_attach_other_epishu_same_zi_rejected"
+  }
+]
