@@ -141,6 +141,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue_token=route.continue_token,
                     actor=actor,
                 )
+            elif verb == "read_model":
+                result = api.read_model(actor=actor)
             elif verb == "watch":
                 payload = api.watch_page(
                     route.plural,

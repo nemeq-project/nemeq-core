@@ -1,0 +1,72 @@
+[
+  {
+    "name": "G19R4-M1_admin_role_ignored",
+    "file": "apiserver/readmodel.py",
+    "old": "        if spec.get(\"subject\") != actor or spec.get(\"role\") != \"admin\":\n            continue\n",
+    "new": "        if spec.get(\"subject\") != actor:\n            continue\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_read_model_rbac_admin_only"
+  },
+  {
+    "name": "G19R4-M2_admin_scope_ignored",
+    "file": "apiserver/readmodel.py",
+    "old": "        if grant_allows(dict(grant), \"get\", \"*\"):\n            return True\n",
+    "new": "        return True\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_read_model_rbac_admin_only"
+  },
+  {
+    "name": "G19R4-M3_usage_lower_bound_removed",
+    "file": "apiserver/readmodel.py",
+    "old": "    since = _utc_day_start(now)\n",
+    "new": "    since = 0.0\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_admin_read_model_returns_quota_and_hisabu_numbers"
+  },
+  {
+    "name": "G19R4-M4_usage_upper_bound_open",
+    "file": "apiserver/readmodel.py",
+    "old": "    usage = read_hisabu_usage(hisabu_db, since=since, until=now)\n",
+    "new": "    usage = read_hisabu_usage(hisabu_db, since=since, until=now + 10**9)\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_admin_read_model_returns_quota_and_hisabu_numbers"
+  },
+  {
+    "name": "G19R4-M5_null_requests_ignored",
+    "file": "apiserver/readmodel.py",
+    "old": "        request_count = 1 if row[6] is None else _as_int(row[6])\n",
+    "new": "        request_count = _as_int(row[6])\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_usage_window_and_invalid_scope_chain"
+  },
+  {
+    "name": "G19R4-M6_stale_reserved_active",
+    "file": "apiserver/readmodel.py",
+    "old": "        active = state in (\"sent\", \"unknown\") or (\n            state == \"reserved\" and _as_float(expires_at) > now\n        )\n",
+    "new": "        active = state in (\"sent\", \"unknown\", \"reserved\")\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_admin_read_model_returns_quota_and_hisabu_numbers"
+  },
+  {
+    "name": "G19R4-M7_invalid_scope_not_counted",
+    "file": "apiserver/readmodel.py",
+    "old": "        if not scope[\"scope_valid\"]:\n            totals[\"invalid_scope_rows\"] += 1\n",
+    "new": "        if False:\n            totals[\"invalid_scope_rows\"] += 1\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_usage_window_and_invalid_scope_chain"
+  },
+  {
+    "name": "G19R4-M8_quota_list_empty",
+    "file": "apiserver/readmodel.py",
+    "old": "    quotas = [\n        _quota_view(obj) for obj in quota_objects if isinstance(obj, Mapping)\n    ]\n",
+    "new": "    quotas = []\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_admin_read_model_returns_quota_and_hisabu_numbers"
+  },
+  {
+    "name": "G19R4-M9_read_model_mutates_store",
+    "file": "apiserver/handlers.py",
+    "old": "        items = self.store.list(\"quotas/\")[0]\n        return build_admin_read_model(\n",
+    "new": "        items = self.store.list(\"quotas/\")[0]\n        self.store.put(\"audits/read-model\", {\"readModel\": True})\n        return build_admin_read_model(\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_read_model_is_read_only"
+  },
+  {
+    "name": "G19R4-M10_schema_check_removed",
+    "file": "apiserver/readmodel.py",
+    "old": "        if missing_ledger or missing_reservations:\n            missing = [f\"ledger.{name}\" for name in missing_ledger]\n",
+    "new": "        if False:\n            missing = [f\"ledger.{name}\" for name in missing_ledger]\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_usage_schema_mismatch_is_reported"
+  }
+]

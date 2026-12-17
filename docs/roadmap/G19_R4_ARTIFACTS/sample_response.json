@@ -1,0 +1,218 @@
+{
+  "apiVersion": "nemeq.io/v1alpha1",
+  "kind": "AdminReadModel",
+  "readOnly": true,
+  "generatedAt": "2026-12-17T12:00:00Z",
+  "window": {
+    "since": 1797465600.0,
+    "until": 1797508800.0,
+    "sinceUTC": "2026-12-17T00:00:00Z",
+    "untilUTC": "2026-12-17T12:00:00Z"
+  },
+  "quotas": {
+    "source": "apiserver",
+    "total": 2,
+    "items": [
+      {
+        "name": "q-a",
+        "scope": "epishu/aura",
+        "spec": {
+          "scope": "epishu/aura",
+          "tokens": 1000,
+          "cost": 5.0,
+          "concurrency": 2
+        },
+        "status": {
+          "used": {
+            "tokens": 3
+          },
+          "limit": {
+            "tokens": 1000
+          }
+        }
+      },
+      {
+        "name": "q-b",
+        "scope": "agent/mudu",
+        "spec": {
+          "scope": "agent/mudu",
+          "tokens": 2000,
+          "cost": 3.0,
+          "concurrency": 2
+        },
+        "status": {
+          "used": {
+            "tokens": 3
+          },
+          "limit": {
+            "tokens": 2000
+          }
+        }
+      }
+    ]
+  },
+  "usage": {
+    "source": "hisabu",
+    "available": true,
+    "reason": null,
+    "detail": null,
+    "window": {
+      "since": 1797465600.0,
+      "until": 1797508800.0
+    },
+    "totals": {
+      "requests": 3,
+      "prompt_tokens": 160,
+      "completion_tokens": 50,
+      "reasoning_tokens": 10,
+      "cached_tokens": 5,
+      "total_tokens": 220,
+      "cost": 1.75,
+      "currencies": [
+        "RUB"
+      ],
+      "invalid_scope_rows": 0
+    },
+    "items": [
+      {
+        "scope_chain": [
+          {
+            "kind": "installation",
+            "id": "inst-1"
+          },
+          {
+            "kind": "agent",
+            "id": "aura"
+          }
+        ],
+        "scope_chain_raw": "[[\"installation\", \"inst-1\"], [\"agent\", \"aura\"]]",
+        "scope_valid": true,
+        "requests": 2,
+        "prompt_tokens": 120,
+        "completion_tokens": 50,
+        "reasoning_tokens": 10,
+        "cached_tokens": 5,
+        "total_tokens": 180,
+        "cost": 1.5,
+        "currencies": [
+          "RUB"
+        ]
+      },
+      {
+        "scope_chain": [
+          {
+            "kind": "installation",
+            "id": "inst-1"
+          },
+          {
+            "kind": "agent",
+            "id": "mudu"
+          }
+        ],
+        "scope_chain_raw": "[[\"installation\", \"inst-1\"], [\"agent\", \"mudu\"]]",
+        "scope_valid": true,
+        "requests": 1,
+        "prompt_tokens": 40,
+        "completion_tokens": 0,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 40,
+        "cost": 0.25,
+        "currencies": [
+          "RUB"
+        ]
+      }
+    ],
+    "reservations": {
+      "active": {
+        "requests": 3,
+        "tokens": 90
+      },
+      "by_state": {
+        "reserved": {
+          "requests": 1,
+          "tokens": 20
+        },
+        "sent": {
+          "requests": 1,
+          "tokens": 30
+        },
+        "unknown": {
+          "requests": 1,
+          "tokens": 40
+        }
+      },
+      "stale_reserved": {
+        "requests": 1,
+        "tokens": 60
+      },
+      "items": [
+        {
+          "scope_chain": [
+            {
+              "kind": "installation",
+              "id": "inst-1"
+            },
+            {
+              "kind": "agent",
+              "id": "aura"
+            }
+          ],
+          "scope_chain_raw": "[[\"installation\", \"inst-1\"], [\"agent\", \"aura\"]]",
+          "scope_valid": true,
+          "state": "reserved",
+          "requests": 1,
+          "tokens": 20,
+          "stale_requests": 1,
+          "stale_tokens": 60
+        },
+        {
+          "scope_chain": [
+            {
+              "kind": "installation",
+              "id": "inst-1"
+            },
+            {
+              "kind": "agent",
+              "id": "aura"
+            }
+          ],
+          "scope_chain_raw": "[[\"installation\", \"inst-1\"], [\"agent\", \"aura\"]]",
+          "scope_valid": true,
+          "state": "sent",
+          "requests": 1,
+          "tokens": 30,
+          "stale_requests": 0,
+          "stale_tokens": 0
+        },
+        {
+          "scope_chain": [
+            {
+              "kind": "installation",
+              "id": "inst-1"
+            },
+            {
+              "kind": "agent",
+              "id": "mudu"
+            }
+          ],
+          "scope_chain_raw": "[[\"installation\", \"inst-1\"], [\"agent\", \"mudu\"]]",
+          "scope_valid": true,
+          "state": "unknown",
+          "requests": 1,
+          "tokens": 40,
+          "stale_requests": 0,
+          "stale_tokens": 0
+        }
+      ]
+    }
+  },
+  "totals": {
+    "quotas": 2,
+    "requests": 3,
+    "total_tokens": 220,
+    "cost": 1.75,
+    "reserved_requests": 3,
+    "reserved_tokens": 90
+  }
+}
