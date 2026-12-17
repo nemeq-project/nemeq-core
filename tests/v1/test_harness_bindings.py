@@ -524,3 +524,29 @@ def test_crash_between_revoke_bump_and_save_finishes_revoke(tmp_path, monkeypatc
         reg.heartbeat(epishu_id="ep-c2", incarnation_id=b1.incarnation_id,
                       epoch=b1.epoch)
     assert reg.get("ep-c2").status == "revoked"
+
+
+def test_crash_between_journal_and_bump_does_not_bypass_revoke(tmp_path, monkeypatch):
+    """Сбой после journal, до bump: revoke не применился, но и не обходится attach-ом."""
+    from massaru.bindings import BindingRegistry
+
+    reg = BindingRegistry(tmp_path)
+    b1 = reg.attach(epishu_id="ep-c3", awilu_slug="awilu-c3", harness="opencode",
+                    host="host-a", session_id="s1")
+    orig_journal = reg._write_journal
+
+    def boom(*a, **k):
+        raise OSError("simulated crash before journal")
+
+    monkeypatch.setattr(reg, "_write_journal", boom)
+    with pytest.raises(OSError):
+        reg.revoke(epishu_id="ep-c3")
+    monkeypatch.setattr(reg, "_write_journal", orig_journal)
+    # recovery: journal есть, epoch не поднят -> intent снимается; revoke не обошёлся
+    b2 = reg.attach(epishu_id="ep-c3", awilu_slug="awilu-c3", harness="opencode",
+                    host="host-a", session_id="s2")
+    assert b2.generation == b1.generation  # тот же binding (touch), не новая инкарнация
+    with pytest.raises(Exception):
+        reg.attach(epishu_id="ep-c3", awilu_slug="awilu-c3", harness="opencode",
+                   host="host-b", session_id="s3")
+    assert not reg._journal_path.exists()

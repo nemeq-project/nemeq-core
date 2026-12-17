@@ -367,11 +367,6 @@ class BindingRegistry:
             now = self.clock()
             incarnation_id = uuid.uuid4().hex
             expected_epoch = self.epoch_store.current_epoch(epishu_id)
-            epoch = self.epoch_store.bump(
-                epishu_id,
-                expected=expected_epoch,
-                incarnation_id=incarnation_id,
-            ).epoch
             binding = HarnessBinding(
                 epishu_id=epishu_id,
                 awilu_slug=awilu_slug,
@@ -385,13 +380,22 @@ class BindingRegistry:
                 created_at=now,
                 last_seen=now,
                 lease_ttl_s=float(self.lease_ttl_s),
-                epoch=int(epoch),
+                epoch=expected_epoch + 1,
             )
-            del epoch  # авторитетность эпохи — только в EpochStore (binding хранит снимок для recovery)
+            # intent журнала — ДО bump: сбой между bump и save восстановим,
+            # а сбой до bump журнал просто снимется (операция не применялась)
             self._write_journal({
                 "action": "attach", "epishu_id": epishu_id,
                 "epoch": binding.epoch, "binding": asdict(binding),
             })
+            epoch = self.epoch_store.bump(
+                epishu_id,
+                expected=expected_epoch,
+                incarnation_id=incarnation_id,
+            ).epoch
+            if int(epoch) != binding.epoch:
+                self._clear_journal()
+                raise BindError("cas_conflict", "epoch advanced during attach")
             bindings[epishu_id] = binding
             self._save(bindings)
             self._clear_journal()
@@ -481,15 +485,19 @@ class BindingRegistry:
             if binding is None:
                 raise BindingNotFound("not_found", f"no binding for {epishu_id!r}")
             expected_epoch = self.epoch_store.current_epoch(epishu_id)
+            updated = replace(binding, status="revoked", last_seen=self.clock(),
+                              epoch=expected_epoch + 1)
+            # intent журнала — ДО bump: сбой после bump до save восстановит revoke
+            self._write_journal({"action": "revoke", "epishu_id": epishu_id,
+                                 "epoch": updated.epoch})
             epoch = self.epoch_store.bump(
                 epishu_id,
                 expected=expected_epoch,
                 incarnation_id=binding.incarnation_id,
             ).epoch
-            updated = replace(binding, status="revoked", last_seen=self.clock(),
-                              epoch=int(epoch))
-            self._write_journal({"action": "revoke", "epishu_id": epishu_id,
-                                 "epoch": updated.epoch})
+            if int(epoch) != updated.epoch:
+                self._clear_journal()
+                raise BindError("cas_conflict", "epoch advanced during revoke")
             bindings[epishu_id] = updated
             self._save(bindings)
             self._clear_journal()
