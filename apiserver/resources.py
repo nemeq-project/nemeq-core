@@ -15,6 +15,8 @@ RESOURCES: dict[str, str] = {
     "quotas": "Quota",
     "models": "Model",
     "leases": "Lease",
+    "installations": "Installation",
+    "kalams": "Kalam",
 }
 
 PLURALS: dict[str, str] = {v: k for k, v in RESOURCES.items()}
@@ -29,6 +31,8 @@ REQUIRED_SPEC: dict[str, tuple[str, ...]] = {
     "Quota": ("scope",),
     "Model": ("provider", "modelId"),
     "Lease": ("actor", "subject_key", "epishu", "session_id"),
+    "Installation": ("kalam_id", "installation_id", "profile", "state_dir", "run_dir"),
+    "Kalam": ("name", "llm_endpoint", "token_ref"),
 }
 
 GRANT_ROLES: frozenset[str] = frozenset({"admin", "admin_epishu", "ops", "viewer"})
@@ -75,6 +79,8 @@ def defaults(kind: str, spec: dict[str, Any]) -> dict[str, Any]:
     elif kind == "Model":
         out.setdefault("context", 0)
         out.setdefault("price", 0.0)
+    elif kind == "Installation":
+        out.setdefault("epoch", 1)
     return out
 
 
@@ -115,6 +121,26 @@ def validate_spec(kind: str, spec: object) -> dict[str, Any]:
             raise Reject(422, "Invalid", "spec.ttl_s must be > 0")
         leases["ttl_s"] = ttl
         return leases
+
+    if kind == "Installation":
+        epoch = spec.get("epoch", 1)
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+            raise Reject(422, "Invalid", "spec.epoch must be int >= 1")
+        result["epoch"] = epoch
+        for field in ("kalam_id", "installation_id"):
+            try:
+                import uuid
+                uuid.UUID(str(spec.get(field, "")))
+            except (ValueError, AttributeError, TypeError):
+                raise Reject(422, "Invalid", f"spec.{field} must be uuid") from None
+            result[field] = str(spec.get(field))
+        for field in ("profile", "state_dir", "run_dir"):
+            result[field] = str(spec.get(field))
+        if result["profile"] not in ("minimal", "managed", "dev"):
+            raise Reject(422, "Invalid", "spec.profile must be minimal|managed|dev")
+        if not result["state_dir"].startswith("/") or not result["run_dir"].startswith("/"):
+            raise Reject(422, "Invalid", "state_dir/run_dir must be absolute")
+        return result
 
     if kind == "Epishu":
         legacy = bool(spec.get("ziRef")) and bool(spec.get("suRef"))
