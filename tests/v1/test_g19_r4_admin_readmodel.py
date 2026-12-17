@@ -168,6 +168,7 @@ def test_admin_read_model_returns_quota_and_hisabu_numbers(
         "cached_tokens": 5,
         "total_tokens": 220,
         "cost": 1.75,
+        "cost_by_currency": {"RUB": 1.75},
         "currencies": ["RUB"],
         "invalid_scope_rows": 0,
     }
@@ -363,3 +364,58 @@ def test_read_model_matches_real_hisabu(tmp_path: Path):
         {"kind": "installation", "id": "inst-1"},
         {"kind": "agent", "id": "aura"},
     ]
+
+
+
+def test_readmodel_quota_allowlist_no_secrets(tmp_path: Path, start_server):
+    """Секретные/неизвестные поля quota.spec/status не попадают в read-model."""
+    srv, store = start_server(None)
+    store.put("quotas/q-secret", {
+        "name": "q-secret",
+        "spec": {
+            "scope": "agent/x", "tokens": 10, "cost": 1.0, "concurrency": 2,
+            "secret": "s3cr3t", "token": "tok", "api_key": "k",
+            "extra_field": "x", "nested": {"secret": "n", "ok": 1},
+        },
+        "status": {"used": {"tokens": 1}, "limit": {"tokens": 10},
+                   "secret": "s2", "token": "t2"},
+    }, expected_rev=0)
+    store.flush()
+    status, body = call(srv, "GET", READ_MODEL, actor="root")
+    assert status == 200
+    item = next(i for i in body["quotas"]["items"] if i["name"] == "q-secret")
+    dumped = json.dumps(item)
+    assert "s3cr3t" not in dumped and '"s2"' not in dumped and '"tok"' not in dumped
+    assert '"secret"' not in dumped and '"token"' not in dumped and '"api_key"' not in dumped
+    assert set(item["spec"]) == {"scope", "tokens", "cost", "concurrency"}
+    assert set(item["status"]) == {"used", "limit"}
+    assert item["spec"]["tokens"] == 10
+    assert item["status"]["used"] == {"tokens": 1}
+    assert "extra_field" not in item["spec"] and "nested" not in item["spec"]
+
+
+def test_readmodel_cost_by_currency_no_cross_currency_sum(tmp_path: Path, start_server):
+    """USD+RUB не суммируются в одно число: cost=None, cost_by_currency по валютам."""
+    db = tmp_path / "hisabu.sqlite"
+    _make_hisabu_db(db)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO ledger(ts, scope_chain, tokens_prompt, tokens_completion, "
+        "tokens_reasoning, tokens_cached, total_tokens, requests, cost, currency) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (NOW - 1, AURA, 10, 0, 0, 0, 10, 1, 2.0, "USD"),
+    )
+    conn.commit()
+    conn.close()
+    srv, _store = start_server(db)
+    status, body = call(srv, "GET", READ_MODEL, actor="root")
+    assert status == 200
+    totals = body["usage"]["totals"]
+    assert totals["cost"] is None
+    assert totals["cost_by_currency"] == {"RUB": 1.75, "USD": 2.0}
+    assert set(totals["currencies"]) == {"RUB", "USD"}
+    aura = next(i for i in body["usage"]["items"] if i["scope_chain_raw"] == AURA)
+    assert aura["cost"] is None
+    assert aura["cost_by_currency"] == {"RUB": 1.5, "USD": 2.0}
+    # общий cost при смешанных валютах не суммируется
+    assert body["totals"]["cost"] is None

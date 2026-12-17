@@ -8,6 +8,7 @@ module and stores usage in ``hisabu.sqlite`` (``docs/architecture/HISABU_ADR.md`
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
@@ -72,6 +73,7 @@ def _empty_totals() -> dict[str, Any]:
         "cost": 0.0,
         "currencies": [],
         "invalid_scope_rows": 0,
+        "_costs": {},
     }
 
 
@@ -166,6 +168,7 @@ def _read_usage_rows(conn: sqlite3.Connection, since: float,
                 "total_tokens": 0,
                 "cost": 0.0,
                 "_currencies": set(),
+                "_costs": {},
             }
             groups[key] = group
         request_count = 1 if row[6] is None else _as_int(row[6])
@@ -184,6 +187,7 @@ def _read_usage_rows(conn: sqlite3.Connection, since: float,
             target["cached_tokens"] += cached
             target["total_tokens"] += total_tokens
             target["cost"] += cost
+            target["_costs"][currency] = target["_costs"].get(currency, 0.0) + cost
         if currency:
             group["_currencies"].add(currency)
             totals.setdefault("_currencies", set()).add(currency)
@@ -192,9 +196,19 @@ def _read_usage_rows(conn: sqlite3.Connection, since: float,
     items: list[dict[str, Any]] = []
     for group in groups.values():
         currencies = sorted(group.pop("_currencies"))
+        costs = group.pop("_costs")
+        group["cost"] = sum(costs.values()) if len(costs) <= 1 else None
+        group["cost_by_currency"] = {
+            (cur or "unknown"): round(value, 6) for cur, value in sorted(costs.items())
+        }
         items.append({**group, "currencies": currencies})
     items.sort(key=lambda item: (-item["total_tokens"], item["scope_chain_raw"]))
     totals["currencies"] = sorted(totals.pop("_currencies", set()))
+    total_costs = totals.pop("_costs", {})
+    totals["cost"] = sum(total_costs.values()) if len(total_costs) <= 1 else None
+    totals["cost_by_currency"] = {
+        (cur or "unknown"): round(value, 6) for cur, value in sorted(total_costs.items())
+    }
     return totals, items
 
 
@@ -311,14 +325,42 @@ def is_global_admin(grants: Iterable[Mapping[str, Any]], actor: str) -> bool:
     return False
 
 
+_QUOTA_SPEC_FIELDS = ("scope", "tokens", "requests", "cost", "currency", "concurrency",
+                      "context", "readOnly")
+_QUOTA_STATUS_FIELDS = ("used", "limit", "remaining", "reserved", "state", "updatedAt",
+                        "updated_at", "tokens", "cost", "requests", "window")
+_SECRET_KEY_RE = re.compile(r"(secret|token(?!s)|password|passwd|credential|api[_-]?key|private[_-]?key|qatum)", re.I)
+
+
+def _safe_value(value: Any, depth: int = 0) -> Any:
+    """Только безопасные JSON-значения без секретных ключей (вглубь до 4 уровней)."""
+    if depth > 4:
+        return None
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or _SECRET_KEY_RE.search(key):
+                continue
+            out[key] = _safe_value(item, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_safe_value(item, depth + 1) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return None
+
+
 def _quota_view(obj: Mapping[str, Any]) -> dict[str, Any]:
+    """Публичная проекция Quota по allowlist полей (неизвестные/секретные не выводятся)."""
     spec = obj.get("spec")
     status = obj.get("status")
-    spec_dict = dict(spec) if isinstance(spec, Mapping) else {}
-    status_dict = dict(status) if isinstance(status, Mapping) else {}
+    spec_src = spec if isinstance(spec, Mapping) else {}
+    status_src = status if isinstance(status, Mapping) else {}
+    spec_dict = {k: _safe_value(spec_src[k]) for k in _QUOTA_SPEC_FIELDS if k in spec_src}
+    status_dict = {k: _safe_value(status_src[k]) for k in _QUOTA_STATUS_FIELDS if k in status_src}
     return {
         "name": str(obj.get("name") or ""),
-        "scope": str(spec_dict.get("scope") or ""),
+        "scope": str(spec_src.get("scope") or ""),
         "spec": spec_dict,
         "status": status_dict,
     }
