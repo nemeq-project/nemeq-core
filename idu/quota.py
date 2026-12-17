@@ -46,6 +46,7 @@ from hisabu import (
     Usage,
     UsageSummary,
 )
+from hisabu.snapshot import read_policy_snapshot
 
 from .errors import (
     GatewayError,
@@ -89,6 +90,7 @@ class QuotaStore:
         policy_version: str = "",
         default_ttl_s: float = 300.0,
         max_call_timeout_s: float = 120.0,
+        policy_snapshot: str | Path | None = None,
     ) -> None:
         if default is not None and not isinstance(default, Quota):
             raise ValueError("default quota must be Quota")
@@ -113,7 +115,14 @@ class QuotaStore:
         self.db_path = Path(db_path)
         self._installation_scope = Scope("installation", self.installation)
         self._subsystem_scope = Scope("subsystem", self.subsystem)
-        self._build_initial_policies()
+        self._policy_snapshot = Path(policy_snapshot) if policy_snapshot else None
+        if self._policy_snapshot is not None:
+            policies, version = read_policy_snapshot(self._policy_snapshot)
+            self._current_version = version
+            self._policies_by_scope = dict(policies.quotas)
+            self._snapshot = None
+        else:
+            self._build_initial_policies()
         self._hisabu = Hisabu(
             self.db_path,
             policies=Policies(dict(self._policies_by_scope)),
@@ -191,6 +200,13 @@ class QuotaStore:
 
     def _sync_policies(self, agent: str) -> tuple[Scope, ...]:
         with self._lock:
+            if self._policy_snapshot is not None:
+                # read-only client: the snapshot is the single policy source
+                return (
+                    self._installation_scope,
+                    self._subsystem_scope,
+                    Scope("agent", agent),
+                )
             self._known_agents.add(agent)
             base = self._base_snapshot()
             snapshot = (base, tuple(sorted(self._known_agents)))
