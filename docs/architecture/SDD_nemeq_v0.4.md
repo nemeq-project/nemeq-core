@@ -44,7 +44,7 @@ Su без Zi = Subur-«зомби» (без zikru-zi, минимальный qat
 - **body.kind=harness.** Tush описывается URI `harness://<opencode|dsh|hermes>/<host>/<session>`;
   `instance.toml`/`tush.toml` содержат `body.kind`, `incarnation_id`, `generation`, `epoch_ref`.
   Для внешнего тела `su` — образ с digest, `manifest.json` инструментов и `endpoint_class`;
-  `endpoint_class` определяет только Kalam-llm через hostd. Ключи провайдеров в внешнюю среду
+  `endpoint_class` определяет только Kalam-llm через hostd. Ключи провайдеров во внешнюю среду
   не передаются; свой ключ = вне профиля.
 - **binding и инкарнация.** Инкарнация = binding `(awilu, harness, host)`; один активный binding:
   `1 zi ↔ 1 активный epishu ↔ 1 активная инкарнация`. `harness_bindings` — часть записи Massaru
@@ -79,12 +79,12 @@ Su без Zi = Subur-«зомби» (без zikru-zi, минимальный qat
 ## 6. Жизненный цикл
 
 Состояния: `dormant → starting → running → sleeping → dead`, плюс `failed`, `crashed`; `migrating` — reserved (не в v1).
-Сон = commit + остановка (не SIGSTOP), cgroup пуст. Park (Ug) = остановка без commit, тело пакуется. Wake перепроверяет qatum/lease/revoked.
-Fencing: durable bump epoch → kill cgroup (оптимизация) → wait empty → смена владельца → новая generation.
+Сон (body.kind=container) = commit + остановка (не SIGSTOP), cgroup пуст; для внешнего harness-Tush cgroup-инвариант неприменим (§5.1). Park (Ug) = остановка без commit, тело пакуется. Wake перепроверяет qatum/lease/revoked.
+Fencing: durable bump epoch → kill cgroup (оптимизация, body.kind=container) → wait empty (container; для внешнего Tush — отзыв qatum/lease и detach binding) → смена владельца → новая generation.
 
 ## 7. Failure & Security Model (нормативно)
 
-1. **Epoch у каждого sink.** Любой side-effect несёт `(epishu_id, epoch, effect_id,)`; приёмник отклоняет при `epoch < current` (для внешнего Tush — `epoch != current` или несовпадение `incarnation_id`): `llm-gateway`, `awilu-egress`, WAL-writer, settlement, file-writers.
+1. **Epoch у каждого sink.** Любой Kalam-управляемый side-effect (llm-gateway, awilu-egress, WAL-writer, settlement, file-writers) несёт `(epishu_id, epoch, effect_id)`; приёмник отклоняет при `epoch < current` (для внешнего Tush — `epoch != current` или несовпадение `incarnation_id`). Локальные shell/file-эффекты harness вне Kalam в это правило не входят (вне гарантии Kalam, §5.1).
 2. **CAS-хранилище epoch** — `state/installation/epochs/<epishu-id>.json`, запись `tmp+rename+fsync`; bump до kill.
 3. **WAL** — запись `{seq,ts,op,payload,checksum,schema}`; commit — отдельная запись `{seq,op:"commit"}`; torn tail допускается только в **последнем** файле WAL; предыдущие файлы обязаны заканчиваться commit, иначе — повреждение (код 3); при смене суток сначала commit, затем новый файл; checkpoint = последний commit.
 4. **Crash-матрица:** reserve→crash (lease истекает), request→crash (timeout=unknown), settle→crash (идемпотентный повтор), bump→crash до kill (sink отвергнет старый epoch), kill→crash (recovery по epoch/generation).
