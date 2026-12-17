@@ -107,11 +107,17 @@ class CallResult:
 
 
 _METRIC_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+# allowlist известных агентов: произвольные regex-допустимые строки не создают
+# новых рядов метрики (сводятся к "other")
+_METRIC_AGENT_ALLOWLIST = frozenset({
+    "selftest", "awilu", "vera", "mudu", "golem", "harness", "idu", "admin",
+})
 
 
 def _metric_agent(agent: object) -> str:
-    """Нормализация label agent для метрик: конечный безопасный набор значений."""
-    if isinstance(agent, str) and _METRIC_AGENT_RE.match(agent):
+    """Нормализация label agent для метрик: только известные значения, иначе other."""
+    if (isinstance(agent, str) and _METRIC_AGENT_RE.match(agent)
+            and agent in _METRIC_AGENT_ALLOWLIST):
         return agent
     return "other"
 
