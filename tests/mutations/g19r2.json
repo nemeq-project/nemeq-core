@@ -1,0 +1,86 @@
+[
+  {
+    "name": "G19R2-M1_precheck_ignores_active_reservations",
+    "file": "idu/quota.py",
+    "old": "                used_requests = summary.requests + summary.reserved_requests",
+    "new": "                used_requests = summary.requests",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_would_deny_sees_other_process_reservation"
+  },
+  {
+    "name": "G19R2-M2_attempt_id_ignored_in_reserve",
+    "file": "idu/quota.py",
+    "old": "            return self._hisabu.reserve(\n                call_id=call_id,\n                attempt_id=attempt_id,",
+    "new": "            return self._hisabu.reserve(\n                call_id=call_id,\n                attempt_id=0,",
+    "test": "tests/idu/test_quota.py::test_idempotent_attempt_key_returns_same_reservation"
+  },
+  {
+    "name": "G19R2-M3_quota_exceeded_mapped_to_unavailable",
+    "file": "idu/quota.py",
+    "old": "        except HisabuQuotaExceeded as exc:\n            raise self._map_quota_error(exc, agent) from exc",
+    "new": "        except HisabuQuotaExceeded as exc:\n            raise self._unavailable(exc) from exc",
+    "test": "tests/idu/test_quota.py::test_reserve_counts_today"
+  },
+  {
+    "name": "G19R2-M4_policy_snapshot_not_updated",
+    "file": "idu/quota.py",
+    "old": "            if snapshot != self._snapshot:",
+    "new": "            if False:",
+    "test": "tests/idu/test_gateway.py::test_quota_per_call_blocks"
+  },
+  {
+    "name": "G19R2-M5_policy_version_mismatch_not_checked",
+    "file": "idu/quota.py",
+    "old": "                    if db_version is not None and db_version != new_version:",
+    "new": "                    if False:",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_different_policy_config_fails_closed"
+  },
+  {
+    "name": "G19R2-M6_gateway_skips_mark_sent",
+    "file": "idu/gateway.py",
+    "old": "                    self.quota.mark_sent(reservation.reservation_id)",
+    "new": "                    pass",
+    "test": "tests/idu/test_gateway.py::test_timeout_leaves_reservation_unknown"
+  },
+  {
+    "name": "G19R2-M7_http_503_returned_as_502",
+    "file": "idu/server.py",
+    "old": "    if error.code == \"QuotaStoreUnavailable\":\n        return 503",
+    "new": "    if error.code == \"QuotaStoreUnavailable\":\n        return 502",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_quota_store_unavailable_is_fail_closed_and_http_503"
+  },
+  {
+    "name": "G19R2-M8_server_ignores_request_id",
+    "file": "idu/server.py",
+    "old": "            if payload.get(\"request_id\") is not None:",
+    "new": "            if False:",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_server_request_id_and_attempt_id_reach_hisabu"
+  },
+  {
+    "name": "G19R2-M9_legacy_duplicate_check_disabled",
+    "file": "hisabu/legacy.py",
+    "old": "            if duplicate is not None:",
+    "new": "            if False:",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_legacy_ledger_import_parity"
+  },
+  {
+    "name": "G19R2-M10_legacy_priority_not_passed",
+    "file": "idu/quota.py",
+    "old": "            prefer_new=True,",
+    "new": "            prefer_new=False,",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_legacy_import_priority_idu_over_harness"
+  },
+  {
+    "name": "G19R2-M11_outcome_not_passed_to_hisabu",
+    "file": "idu/quota.py",
+    "old": "                outcome=outcome,",
+    "new": "                outcome=None,",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_commit_records_outcome_and_egress_call_id"
+  },
+  {
+    "name": "G19R2-M12_egress_call_id_not_passed",
+    "file": "idu/quota.py",
+    "old": "                egress_call_id=egress_call_id,",
+    "new": "                egress_call_id=None,",
+    "test": "tests/idu/test_g19_r2_idu_hisabu.py::test_commit_records_outcome_and_egress_call_id"
+  }
+]

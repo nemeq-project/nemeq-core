@@ -24,7 +24,34 @@ def build(config: GatewayConfig, capd_path: str | None = None) -> Gateway:
     if capd_path is None and config.capd_state_path is None:
         raise SystemExit("capd state path is required (--capd or gateway.capd_state_path)")
     authorizer = CapdFileAuthorizer(capd_path or config.capd_state_path)
-    quota = QuotaStore(config.ledger_path) if config.ledger_path else None
+    quota = None
+    if config.hisabu_path is not None or config.ledger_path is not None:
+        if config.hisabu_path is not None:
+            db_path = config.hisabu_path
+        else:
+            # Легаси ledger.jsonl остаётся источником импорта; новый ledger —
+            # соседний SQLite-файл, старый файл не перезаписывается.
+            db_path = config.ledger_path.with_suffix(".hisabu.sqlite")
+        fresh = not db_path.exists()
+        max_call_timeout = max(
+            [config.default_timeout_s]
+            + [provider.timeout_s for provider in config.providers.values()]
+        )
+        quota = QuotaStore(
+            db_path,
+            config.quotas,
+            default=config.quota_default,
+            installation=config.installation,
+            subsystem=config.subsystem,
+            default_ttl_s=max(300.0, max_call_timeout),
+            max_call_timeout_s=max_call_timeout,
+        )
+        if fresh and config.ledger_path is not None and config.ledger_path.exists():
+            quota.import_legacy(
+                config.ledger_path,
+                source_id=str(config.ledger_path),
+            )
+        quota.sweep()
     dev = os.environ.get("NEMEQ_IDU_DEV") == "1"
     cache_path = os.environ.get("NEMEQ_IDU_CACHE_PATH")
     pubkey_path = os.environ.get("NEMEQ_IDU_PUBKEY")
@@ -97,6 +124,11 @@ def main(argv: list[str] | None = None) -> int:
                     "default_timeout_s": config.default_timeout_s,
                     "audit": str(config.audit_path) if config.audit_path else None,
                     "ledger": str(config.ledger_path) if config.ledger_path else None,
+                    "hisabu": str(config.hisabu_path) if config.hisabu_path else (
+                        str(config.ledger_path.with_suffix(".hisabu.sqlite"))
+                        if config.ledger_path else None
+                    ),
+                    "quotas": sorted(config.quotas),
                 },
                 ensure_ascii=False,
             )

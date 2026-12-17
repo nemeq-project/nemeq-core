@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import FakeTransport, read_jsonl
+from conftest import FakeTransport, read_jsonl, read_ledger, read_reservations
 from idu.authz import StaticAuthorizer
 from idu.gateway import CallRequest, Gateway, llm_fn
 from idu.quota import Quota, QuotaStore
@@ -27,7 +27,7 @@ def test_ok_call_returns_text_and_usage(gateway):
     assert result.text == "привет"
     assert result.usage.prompt_tokens == 10
     assert result.usage.completion_tokens == 5
-    assert result.usage.total == 15
+    assert result.usage.total_tokens == 15
 
 
 def test_ok_call_writes_audit_without_prompt(gateway, cfg):
@@ -46,10 +46,10 @@ def test_ok_call_writes_audit_without_prompt(gateway, cfg):
 
 def test_ok_call_writes_ledger(gateway, cfg):
     gateway.call(make_request())
-    entries = read_jsonl(cfg.ledger_path)
-    assert len(entries) == 1
-    assert entries[0]["total_tokens"] == 15
-    assert entries[0]["status"] == "ok"
+    rows = read_ledger(cfg.hisabu_path)
+    assert len(rows) == 1
+    assert rows[0]["total_tokens"] == 15
+    assert rows[0]["outcome"] == "ok"
 
 
 def test_denied_by_capability(cfg):
@@ -357,20 +357,38 @@ def test_pending_result_does_not_call_provider(cfg, tmp_path):
     assert transport.calls == []
 
 
-def test_timeout_reserves_quota(gateway, cfg):
+def test_timeout_leaves_reservation_unknown(cfg):
+    """Таймаут после mark_sent: слот не освобождён, ложного факта нет."""
     import urllib.error
-    from conftest import FakeTransport, read_jsonl
+    from conftest import FakeTransport
     from idu.authz import StaticAuthorizer
     from idu.gateway import Gateway
     from idu.quota import QuotaStore
 
     transport = FakeTransport(exc=urllib.error.URLError(TimeoutError("t")))
-    ledger = cfg.ledger_path
-    quota = QuotaStore(ledger, clock=lambda: 1_800_000_000.0)
-    gw = Gateway(cfg, authorizer=StaticAuthorizer({"vera": {"llm.call"}}), transport=transport, quota=quota, clock=lambda: 1_800_000_000.0)
-    gw.call(make_request())
-    entries = read_jsonl(ledger)
-    assert entries[-1]["total_tokens"] > 0
+    quota = QuotaStore(
+        cfg.hisabu_path,
+        {"vera": Quota(max_requests_per_day=1)},
+        clock=lambda: 1_800_000_000.0,
+    )
+    gw = Gateway(
+        cfg,
+        authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
+        transport=transport,
+        quota=quota,
+        clock=lambda: 1_800_000_000.0,
+    )
+    first = gw.call(make_request())
+    assert first.error.code == "TimeoutUnknown"
+    reservations = read_reservations(cfg.hisabu_path)
+    assert len(reservations) == 1
+    assert reservations[0]["state"] == "sent"
+    assert read_ledger(cfg.hisabu_path) == []
+    second = gw.call(make_request(
+        messages=[{"role": "user", "content": "другое значение"}]
+    ))
+    assert second.error.code == "QuotaExceeded"
+    assert len(transport.calls) == 1
 
 
 def test_production_check_fails_without_grant_env(tmp_path, monkeypatch):

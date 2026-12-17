@@ -53,7 +53,7 @@ def make_request(**over):
 def build(cfg, clock, **over):
     quotas = {"vera": Quota(max_requests_per_day=1)}
     quotas.update(over.pop("quotas", {}))
-    quota = QuotaStore(cfg.ledger_path, quotas, clock=clock)
+    quota = QuotaStore(cfg.hisabu_path, quotas, clock=clock)
     return Gateway(
         cfg,
         authorizer=StaticAuthorizer({"vera": {"llm.call"}, "zera": {"llm.call"}}),

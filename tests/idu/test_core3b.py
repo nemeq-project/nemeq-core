@@ -15,14 +15,14 @@ import urllib.error
 
 import pytest
 
-from conftest import FakeTransport, read_jsonl
+from conftest import FakeTransport, read_jsonl, read_ledger
 from idu.authz import StaticAuthorizer
 from idu.effect import EffectStore, args_digest, effect_id
 from idu.epoch import EpochGate
 from idu.errors import QuotaExceeded, ReservationExpired, ReservationUnknown
 from idu.gateway import CallRequest, Gateway
 from idu.lease import LeaseConflict, LeaseStore, LeaseUnknown
-from idu.quota import Quota, QuotaStore
+from idu.quota import Quota, QuotaStore, Usage
 
 DAY = 1_800_000_000.0  # фиксированная метка внутри суток UTC
 MSG = [{"role": "user", "content": "сколько будет 2+2"}]
@@ -116,33 +116,33 @@ def test_lease_expired_does_not_block_and_renew_of_gone_fails():
 
 def _store(tmp_path, clock):
     return QuotaStore(
-        tmp_path / "ledger.jsonl",
+        tmp_path / "hisabu.sqlite",
         {"vera": Quota(max_tokens_per_day=100)},
         clock=clock,
+        max_call_timeout_s=1.0,
     )
 
 
 def test_reservation_commit_closes_reserve(tmp_path):
     clock = Clock()
     store = _store(tmp_path, clock)
-    reservation = store.reserve("vera", 80)
+    reservation = store.reserve("vera", 80, ttl=10, call_id="c1")
     with pytest.raises(QuotaExceeded):
-        store.reserve("vera", 30)  # 80 активен + 30 > 100
-    store.commit_reservation(reservation.reservation_id, 60)
-    store.commit({"ts": DAY, "agent": "vera", "total_tokens": 60})
+        store.reserve("vera", 30, ttl=10, call_id="c2")  # 80 активен + 30 > 100
+    store.commit(reservation.reservation_id, usage=Usage(prompt_tokens=60))
     # Факт в ledger; активный резерв снят: ровно 100 проходит.
-    store.reserve("vera", 40)
+    store.reserve("vera", 40, ttl=10, call_id="c3")
 
 
 def test_reservation_rollback_frees_quota(tmp_path):
     clock = Clock()
     store = _store(tmp_path, clock)
-    reservation = store.reserve("vera", 80)
+    reservation = store.reserve("vera", 80, ttl=10, call_id="c1")
     with pytest.raises(QuotaExceeded):
-        store.reserve("vera", 30)
-    store.rollback(reservation.reservation_id)
+        store.reserve("vera", 30, ttl=10, call_id="c2")
+    store.abort(reservation.reservation_id)
     # Откачен → место свободно.
-    store.reserve("vera", 30)
+    store.reserve("vera", 30, ttl=10, call_id="c3")
 
 
 def test_lease_to_dict_roundtrip():
@@ -156,20 +156,17 @@ def test_lease_to_dict_roundtrip():
     assert dumped["expires_at"] == lease.expires_at
 
 
-def test_quota_ledger_tolerates_broken_and_foreign_lines(tmp_path):
+def test_quota_ledger_is_scoped_by_agent_and_window(tmp_path):
     clock = Clock()
     store = _store(tmp_path, clock)
-    store.commit({"ts": DAY, "agent": "vera", "total_tokens": 10})
-    # Битая строка и чужой агент/старое окно — не должны ронять учёт.
-    with store.ledger_path.open("a", encoding="utf-8") as handle:
-        handle.write("\n")  # пустая строка
-        handle.write("{не json\n")
-        handle.write(json.dumps({"ts": DAY - 100_000, "agent": "vera",
-                                 "total_tokens": 999}) + "\n")
-        handle.write(json.dumps({"ts": DAY, "agent": "pavel",
-                                 "total_tokens": 7}) + "\n")
+    first = store.reserve("vera", 10, ttl=10, call_id="c1")
+    store.commit(first.reservation_id, usage=Usage(prompt_tokens=10))
+    foreign = store.reserve("pavel", 7, ttl=10, call_id="c2")
+    store.commit(foreign.reservation_id, usage=Usage(prompt_tokens=7))
     requests, tokens = store.usage_since("vera", _day_start(DAY))
     assert (requests, tokens) == (1, 10)
+    assert store.usage_since("pavel", _day_start(DAY)) == (1, 7)
+    assert store.usage_since("vera", DAY + 1) == (0, 0)
 
 
 def _day_start(now: float) -> float:
@@ -181,23 +178,23 @@ def _day_start(now: float) -> float:
 def test_reservation_unknown_and_expiry(tmp_path):
     clock = Clock()
     store = _store(tmp_path, clock)
-    reservation = store.reserve("vera", 80, ttl=10)
+    reservation = store.reserve("vera", 80, ttl=10, call_id="c1")
     with pytest.raises(ReservationUnknown):
-        store.rollback("res_nope")
+        store.abort("res_nope")
     with pytest.raises(ReservationUnknown):
-        store.commit_reservation("res_nope", 1)
+        store.commit("res_nope", usage=Usage(prompt_tokens=1))
     clock.now += 11
     with pytest.raises(ReservationExpired):
-        store.commit_reservation(reservation.reservation_id, 1)
-    # После истёкшего commit резерв снят: rollback уже недействителен.
-    with pytest.raises(ReservationUnknown):
-        store.rollback(reservation.reservation_id)
-    fresh = store.reserve("vera", 10, ttl=5)
+        store.commit(reservation.reservation_id, usage=Usage(prompt_tokens=1))
+    # expired-резерв не откатывается и не откатывается в aborted.
+    with pytest.raises(ReservationExpired):
+        store.abort(reservation.reservation_id)
+    fresh = store.reserve("vera", 10, ttl=5, call_id="c2")
     clock.now += 6
     with pytest.raises(ReservationExpired):
-        store.rollback(fresh.reservation_id)
+        store.abort(fresh.reservation_id)
     # Истёкший резерв в квоте не числится.
-    store.reserve("vera", 95)
+    store.reserve("vera", 95, ttl=10, call_id="c3")
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +244,7 @@ def test_repeat_effect_not_duplicated(gateway, cfg):
     assert second.text == first.text
     # Провайдер вызван один раз; ledger — одна запись.
     assert len(gateway.transport.calls) == 1
-    assert len(read_jsonl(cfg.ledger_path)) == 1
+    assert len(read_ledger(cfg.hisabu_path)) == 1
 
 
 def test_repeat_after_epoch_change_runs_again(cfg):
@@ -294,7 +291,7 @@ def test_transport_errors_are_502_and_not_cached(cfg):
             cfg,
             authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
             transport=transport,
-            quota=QuotaStore(cfg.ledger_path, clock=clock),
+            quota=QuotaStore(cfg.hisabu_path, clock=clock),
             clock=clock,
         )
         first = gw.call(make_request())
@@ -312,7 +309,7 @@ def test_provider_error_with_quota_rolls_back(cfg):
         cfg,
         authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
         transport=transport,
-        quota=QuotaStore(cfg.ledger_path, clock=clock),
+        quota=QuotaStore(cfg.hisabu_path, clock=clock),
         clock=clock,
     )
     first = gw.call(make_request())
@@ -354,7 +351,7 @@ def test_lease_conflict_rolls_back_reservation(cfg):
         cfg,
         authorizer=StaticAuthorizer({"vera": {"llm.call"}, "pavel": {"llm.call"}}),
         transport=transport,
-        quota=QuotaStore(cfg.ledger_path,
+        quota=QuotaStore(cfg.hisabu_path,
                          {"vera": Quota(max_tokens_per_day=100),
                           "pavel": Quota(max_tokens_per_day=100)},
                          clock=clock),
@@ -379,7 +376,7 @@ def test_lease_conflict_rolls_back_reservation(cfg):
 
 
 def test_expired_reservation_does_not_break_call(cfg):
-    """Резерв истёк до commit: вызов не падает, ledger записан."""
+    """Резерв истёк до commit после mark_sent: поздний commit пишет факт."""
     clock = Clock()
 
     class SlowTransport(FakeTransport):
@@ -387,18 +384,20 @@ def test_expired_reservation_does_not_break_call(cfg):
             clock.now += 1000  # резерв (ttl=timeout_s) истёк
             return super().post_json(url, headers, payload, timeout)
 
+    store = QuotaStore(cfg.hisabu_path, clock=clock)
     gw = Gateway(
         cfg,
         authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
         transport=SlowTransport(),
-        quota=QuotaStore(cfg.ledger_path, clock=clock),
+        quota=store,
         clock=clock,
     )
     result = gw.call(make_request())
     assert result.ok
-    entries = read_jsonl(cfg.ledger_path)
-    assert len(entries) == 1
-    assert entries[0]["status"] == "ok"
+    rows = read_ledger(cfg.hisabu_path)
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "reconciled"
+    assert rows[0]["total_tokens"] == 15
 
 
 def test_close_reservation_tolerates_missing_and_no_price(cfg):
@@ -410,7 +409,7 @@ def test_close_reservation_tolerates_missing_and_no_price(cfg):
         clock=lambda: DAY,
     )
     gw._close_reservation(None)  # no резерва — no-op
-    store = QuotaStore(cfg.ledger_path, clock=lambda: DAY)
+    store = QuotaStore(cfg.hisabu_path, clock=lambda: DAY)
     gw2 = Gateway(
         cfg,
         authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
@@ -421,7 +420,7 @@ def test_close_reservation_tolerates_missing_and_no_price(cfg):
     reservation = store.reserve("vera", 10)
     clock = Clock()
     clock.now += 1000
-    gw2.quota = QuotaStore(cfg.ledger_path, clock=clock)
+    gw2.quota = QuotaStore(cfg.hisabu_path, clock=clock)
     gw2._close_reservation(reservation)  # истёк — проглочено, не падает
     from idu.config import ProviderConfig, Secret
     from idu.quota import Usage
@@ -433,23 +432,24 @@ def test_ledger_without_text_and_with_ids(cfg):
     clock = Clock()
     lease = LeaseStore(clock=clock)
     transport = FakeTransport()
+    store = QuotaStore(cfg.hisabu_path, clock=clock)
     gw = Gateway(
         cfg,
         authorizer=StaticAuthorizer({"vera": {"llm.call"}}),
         transport=transport,
-        quota=QuotaStore(cfg.ledger_path, clock=clock),
+        quota=store,
         lease=lease,
         clock=clock,
     )
     gw.call(make_request(messages=[{"role": "user", "content": "секрет 2+2"}]))
-    entries = read_jsonl(cfg.ledger_path)
-    assert len(entries) == 1
-    entry = entries[0]
-    assert entry["request_id"].startswith("req_")
-    assert entry["lease_id"].startswith("lease_")
-    assert entry["cost_rub"] is not None
+    rows = read_ledger(cfg.hisabu_path)
+    assert len(rows) == 1
+    entry = rows[0]
+    assert entry["call_id"].startswith("req_")
+    assert json.loads(entry["scope_chain"])[-1] == ["agent", "vera"]
+    assert entry["cost"] > 0
     assert entry["total_tokens"] == 15
-    dumped = cfg.ledger_path.read_text(encoding="utf-8")
+    dumped = json.dumps(rows, ensure_ascii=False)
     # P-01/MET-02: ни текста промпта, ни ключа провайдера.
     assert "секрет" not in dumped
     assert "2+2" not in dumped

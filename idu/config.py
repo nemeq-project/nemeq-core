@@ -13,6 +13,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hisabu import Quota
+
 
 class ConfigError(ValueError):
     pass
@@ -85,8 +87,15 @@ class GatewayConfig:
     max_tokens_per_call: int = 131_072
     lease_ttl_s: float = 30.0
     audit_path: Path | None = None
+    # Легаси JSONL-ledger (только источник импорта/сверки, не запись).
     ledger_path: Path | None = None
     capd_state_path: Path | None = None
+    # Новый единственный ledger/резервы (SQLite WAL).
+    hisabu_path: Path | None = None
+    installation: str = "nemeq"
+    subsystem: str = "idu"
+    quotas: dict[str, Quota] = field(default_factory=dict)
+    quota_default: Quota | None = None
 
     def provider(self, name: str) -> ProviderConfig:
         try:
@@ -136,6 +145,23 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> G
             tags=tuple(str(t) for t in spec.get("tags", ())),
         )
 
+    quotas: dict[str, Quota] = {}
+    quotas_raw = gate.get("quotas", {})
+    if not isinstance(quotas_raw, dict):
+        raise ConfigError("gateway.quotas must be a table")
+    for agent, spec in quotas_raw.items():
+        if not isinstance(agent, str) or not agent:
+            raise ConfigError("gateway.quotas keys must be non-empty agent names")
+        if not isinstance(spec, dict):
+            raise ConfigError(f"gateway.quotas.{agent} must be a table")
+        quotas[agent] = _quota_from_table(spec, f"gateway.quotas.{agent}")
+    quota_default = None
+    default_raw = gate.get("quota_default")
+    if default_raw is not None:
+        if not isinstance(default_raw, dict):
+            raise ConfigError("gateway.quota_default must be a table")
+        quota_default = _quota_from_table(default_raw, "gateway.quota_default")
+
     return GatewayConfig(
         providers=providers,
         default_timeout_s=float(gate.get("default_timeout_s", 300.0)),
@@ -144,4 +170,29 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> G
         audit_path=Path(gate["audit_path"]) if gate.get("audit_path") else None,
         ledger_path=Path(gate["ledger_path"]) if gate.get("ledger_path") else None,
         capd_state_path=Path(gate["capd_state_path"]) if gate.get("capd_state_path") else None,
+        hisabu_path=Path(gate["hisabu_path"]) if gate.get("hisabu_path") else None,
+        installation=str(gate.get("installation", "nemeq")),
+        subsystem=str(gate.get("subsystem", "idu")),
+        quotas=quotas,
+        quota_default=quota_default,
     )
+
+
+def _quota_from_table(spec: dict, where: str) -> Quota:
+    allowed = {"max_tokens_per_day", "max_requests_per_day", "max_tokens_per_call"}
+    unknown = set(spec) - allowed
+    if unknown:
+        raise ConfigError(f"{where}: unknown fields {sorted(unknown)}")
+    values = {}
+    for key in allowed:
+        value = spec.get(key)
+        if value is None:
+            values[key] = None
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ConfigError(f"{where}.{key} must be non-negative int")
+        values[key] = value
+    try:
+        return Quota(**values)
+    except Exception as exc:  # InvalidConfig/Limit validation
+        raise ConfigError(f"{where}: {exc}") from exc

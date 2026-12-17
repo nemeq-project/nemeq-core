@@ -455,6 +455,9 @@ class Hisabu:
         pricing_version: str,
         outcome: str,
         now: float,
+        *,
+        egress_call_id: str | None = None,
+        legacy_ref: str | None = None,
     ) -> None:
         attempt_key = f"{reservation_row['call_id']}:{int(reservation_row['attempt_id'])}"
         self._conn.execute(
@@ -471,8 +474,8 @@ class Hisabu:
                 reservation_row["reservation_id"],
                 reservation_row["call_id"],
                 attempt_key,
-                None,
-                None,
+                egress_call_id,
+                legacy_ref,
                 reservation_row["scope_chain"],
                 int(usage.prompt_tokens),
                 int(usage.completion_tokens),
@@ -671,6 +674,8 @@ class Hisabu:
         *,
         usage: Usage,
         pricing_version: str = "",
+        outcome: str | None = None,
+        egress_call_id: str | None = None,
     ) -> None:
         """Записать факт расхода и закрыть резерв.
 
@@ -684,6 +689,12 @@ class Hisabu:
         _validate_str(
             "pricing_version", pricing_version, error=InvalidConfig, allow_empty=True, max_length=256
         )
+        if outcome is not None and outcome not in {
+            "ok", "failed", "cached", "reconciled",
+        }:
+            raise InvalidConfig("outcome must be ok|failed|cached|reconciled")
+        if egress_call_id is not None:
+            _validate_str("egress_call_id", egress_call_id, error=InvalidConfig, max_length=512)
         now = self._now()
         pending: ReservationExpired | None = None
         with self._tx():
@@ -711,16 +722,24 @@ class Hisabu:
                     )
                     pending = ReservationExpired(reservation_id)
                 else:
-                    outcome = self._commit_outcome(state, False, usage)
-                    self._insert_ledger(row, usage, pricing_version, outcome, now)
+                    final_outcome = outcome or self._commit_outcome(state, False, usage)
+                    self._insert_ledger(
+                        row, usage, pricing_version, final_outcome, now,
+                        egress_call_id=egress_call_id,
+                    )
                     self._conn.execute(
                         "UPDATE reservations SET state = 'committed' WHERE reservation_id = ?",
                         (reservation_id,),
                     )
             elif state in ("sent", "unknown"):
                 late = state == "unknown" or now >= float(row["expires_at"])
-                outcome = self._commit_outcome(state, late, usage)
-                self._insert_ledger(row, usage, pricing_version, outcome, now)
+                final_outcome = "reconciled" if late else (
+                    outcome or self._commit_outcome(state, late, usage)
+                )
+                self._insert_ledger(
+                    row, usage, pricing_version, final_outcome, now,
+                    egress_call_id=egress_call_id,
+                )
                 self._conn.execute(
                     "UPDATE reservations SET state = 'committed' WHERE reservation_id = ?",
                     (reservation_id,),
