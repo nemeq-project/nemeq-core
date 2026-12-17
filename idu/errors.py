@@ -155,3 +155,29 @@ class ReservationExpired(GatewayError):
             retryable=False,
         )
         self.reservation_id = reservation_id
+
+
+class ReservationConflict(GatewayError):
+    """Повтор операции с другим исходом или запрещённый переход состояния."""
+
+    def __init__(self, reservation_id: str, reason: str = "") -> None:
+        detail = f": {reason}" if reason else ""
+        super().__init__(
+            code="ReservationConflict",
+            message=f"reservation {reservation_id!r} conflict{detail}",
+            retryable=False,
+        )
+        self.reservation_id = reservation_id
+        self.reason = reason
+
+
+class QuotaStoreUnavailable(GatewayError):
+    """Hisabu/политики недоступны: новые платные вызовы запрещены (fail-closed)."""
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(
+            code="QuotaStoreUnavailable",
+            message=f"quota store unavailable: {detail}" if detail else "quota store unavailable",
+            retryable=True,
+        )
+        self.detail = detail

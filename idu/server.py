@@ -105,20 +105,30 @@ class Handler(BaseHTTPRequestHandler):
                 if "agent" in payload and str(payload["agent"]) != bound_agent:
                     return self._json(403, {"code": "QatumDenied", "message": "token is bound to another agent"})
                 payload["agent"] = bound_agent
-            request = CallRequest(
-                agent=str(payload["agent"]),
-                messages=payload["messages"],
-                provider=str(payload["provider"]),
-                model=str(payload["model"]),
-                tools=payload.get("tools"),
-                max_tokens=payload.get("max_tokens"),
-                timeout_s=payload.get("timeout_s"),
-                idempotency_key=payload.get("idempotency_key"),
-                grant_token=self.headers.get("X-Nemeq-Grant"),
-                epoch=int(payload.get("epoch", 0) or 0),
-                runtime_generation=int(payload.get("runtime_generation", 0) or 0),
-                package_revision=int(payload.get("package_revision", 0) or 0),
-            )
+            request_kwargs = {
+                "agent": str(payload["agent"]),
+                "messages": payload["messages"],
+                "provider": str(payload["provider"]),
+                "model": str(payload["model"]),
+                "tools": payload.get("tools"),
+                "max_tokens": payload.get("max_tokens"),
+                "timeout_s": payload.get("timeout_s"),
+                "idempotency_key": payload.get("idempotency_key"),
+                "grant_token": self.headers.get("X-Nemeq-Grant"),
+                "epoch": int(payload.get("epoch", 0) or 0),
+                "runtime_generation": int(payload.get("runtime_generation", 0) or 0),
+                "package_revision": int(payload.get("package_revision", 0) or 0),
+            }
+            if payload.get("request_id") is not None:
+                request_id = payload["request_id"]
+                if not isinstance(request_id, str) or not request_id:
+                    return self._json(400, {"code": "BadRequest", "message": "request_id must be a non-empty string"})
+                request_kwargs["request_id"] = request_id
+            attempt_raw = payload.get("attempt_id", 0)
+            if isinstance(attempt_raw, bool) or not isinstance(attempt_raw, int) or attempt_raw < 0:
+                return self._json(400, {"code": "BadRequest", "message": "attempt_id must be a non-negative integer"})
+            request_kwargs["attempt_id"] = attempt_raw
+            request = CallRequest(**request_kwargs)
         except (KeyError, TypeError) as exc:
             return self._json(400, {"code": "BadRequest", "message": f"missing field: {exc}"})
 
@@ -147,11 +157,20 @@ def _http_status(error: GatewayError | None) -> int:
         return 403
     if error.code == "QuotaExceeded":
         return 429
+    if error.code == "QuotaStoreUnavailable":
+        return 503
     if error.code == "BudgetDenied":
         return 402
     if error.code == "TimeoutUnknown":
         return 504
-    if error.code in ("IdempotencyConflict", "StaleEpoch", "LeaseConflict"):
+    if error.code in (
+        "IdempotencyConflict",
+        "StaleEpoch",
+        "LeaseConflict",
+        "ReservationConflict",
+        "ReservationExpired",
+        "ReservationUnknown",
+    ):
         return 409
     return 502
 

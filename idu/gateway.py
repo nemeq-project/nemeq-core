@@ -60,6 +60,7 @@ class CallRequest:
     max_tokens: int | None = None
     timeout_s: float | None = None
     request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:16]}")
+    attempt_id: int = 0
     idempotency_key: str | None = None
     grant_token: str | None = None
     epoch: int = 0
@@ -531,8 +532,14 @@ class Gateway:
         reservation = None
         if self.quota is not None:
             try:
-                reservation = self.quota.reserve(request.agent, estimate, ttl=timeout_s)
-            except QuotaExceeded as exc:
+                reservation = self.quota.reserve(
+                    request.agent,
+                    estimate,
+                    ttl=timeout_s,
+                    call_id=request.request_id,
+                    attempt_id=request.attempt_id,
+                )
+            except GatewayError as exc:
                 return finish(exc, status="quota")
 
         # egress (W2-2): lease + reservation ДО вызова провайдера.
@@ -546,6 +553,7 @@ class Gateway:
                     request.agent, ttl_s=self.config.lease_ttl_s,
                 )
             except EgressConflict as exc:
+                self._abort_reservation(reservation)
                 return finish(
                     LeaseConflict(request.provider, request.model,
                                   str(exc.detail.get("owner") or "?")),
@@ -557,12 +565,14 @@ class Gateway:
                     self._estimate_cost(request.provider, estimate),
                 )
             except EgressQuotaExceeded:
+                self._abort_reservation(reservation)
                 self._release_egress(egress_lease, None)
                 return finish(
                     QuotaExceeded(request.agent, "egress_tokens", 0, estimate),
                     status="quota",
                 )
             except EgressBudgetExceeded as exc:
+                self._abort_reservation(reservation)
                 self._release_egress(egress_lease, None)
                 return finish(BudgetDenied(request.agent, str(exc)),
                               status="budget")
@@ -576,11 +586,16 @@ class Gateway:
                     ttl=self.config.lease_ttl_s,
                 )
             except LeaseConflict as exc:
-                if reservation is not None:
-                    self._close_reservation(reservation)
+                self._abort_reservation(reservation)
                 return finish(exc, status="lease")
 
         try:
+            if reservation is not None:
+                try:
+                    self.quota.mark_sent(reservation.reservation_id)
+                except GatewayError as exc:
+                    self._abort_reservation(reservation)
+                    return finish(exc, status="quota")
             with self._lock:
                 self._inflight += 1
                 self.metrics.gauge("nq_idu_llm_in_flight", float(self._inflight))
@@ -593,47 +608,31 @@ class Gateway:
                     timeout_s=timeout_s,
                 )
             except TimeoutError:
-                # Исход неизвестен: провайдер мог списать — резерв закрывается
-                # оценкой, факт придёт в ledger со статусом timeout_unknown.
-                if reservation is not None:
-                    self._close_reservation(reservation, estimate)
-                self._ledger(
-                    request, Usage(prompt_tokens=estimate), "timeout_unknown",
-                    cost=self._cost(provider_cfg, Usage(prompt_tokens=estimate)),
-                    lease_id=lease.lease_id if lease is not None else None,
-                )
+                # Исход неизвестен и mark_sent уже был: слот не освобождаем
+                # (резерв дойдёт до unknown по TTL/reconcile), ложный факт
+                # в ledger не пишем. Это консервативно и durable.
                 return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
             except LLMError as exc:
-                if reservation is not None:
-                    self._close_reservation(reservation)
-                self._ledger(
-                    request, Usage(), "error",
-                    lease_id=lease.lease_id if lease is not None else None,
+                self._quota_commit(
+                    reservation, Usage(), outcome="failed",
+                    egress_call_id=egress_reservation.reservation_id
+                    if egress_reservation is not None else None,
                 )
                 return finish(exc, status="error")
             except urllib.error.URLError as exc:
                 if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                    if reservation is not None:
-                        self._close_reservation(reservation, estimate)
-                    self._ledger(
-                        request, Usage(prompt_tokens=estimate), "timeout_unknown",
-                        cost=self._cost(provider_cfg, Usage(prompt_tokens=estimate)),
-                        lease_id=lease.lease_id if lease is not None else None,
-                    )
                     return finish(TimeoutUnknown(timeout_s), status="timeout_unknown")
-                if reservation is not None:
-                    self._close_reservation(reservation)
-                self._ledger(
-                    request, Usage(), "error",
-                    lease_id=lease.lease_id if lease is not None else None,
+                self._quota_commit(
+                    reservation, Usage(), outcome="failed",
+                    egress_call_id=egress_reservation.reservation_id
+                    if egress_reservation is not None else None,
                 )
                 return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
             except OSError as exc:
-                if reservation is not None:
-                    self._close_reservation(reservation)
-                self._ledger(
-                    request, Usage(), "error",
-                    lease_id=lease.lease_id if lease is not None else None,
+                self._quota_commit(
+                    reservation, Usage(), outcome="failed",
+                    egress_call_id=egress_reservation.reservation_id
+                    if egress_reservation is not None else None,
                 )
                 return finish(LLMError(502, f"transport failure: {exc}", retryable=True), status="error")
             else:
@@ -651,13 +650,12 @@ class Gateway:
                 # следующий вызов получает "lease already held".
                 self._release_egress(egress_lease, egress_reservation)
 
-            # 3. Факт: резерв закрывается фактическим расходом
-            if reservation is not None:
-                self._close_reservation(reservation, reply.usage.total)
-            self._ledger(
-                request, reply.usage, "ok",
-                cost=self._cost(provider_cfg, reply.usage),
-                lease_id=lease.lease_id if lease is not None else None,
+            # 3. Факт: резерв закрывается фактическим расходом (единый ledger)
+            self._quota_commit(
+                reservation, reply.usage,
+                cost=self._cost(provider_cfg, reply.usage) or 0.0,
+                egress_call_id=egress_reservation.reservation_id
+                if egress_reservation is not None else None,
             )
             result.text = reply.text
             result.tool_calls = reply.tool_calls
@@ -672,31 +670,34 @@ class Gateway:
             if lease is not None:
                 self.lease.release(lease.lease_id)
 
-    def _ledger(self, request: CallRequest, usage: Usage, status: str, *,
-                cost: float | None = None, lease_id: str | None = None) -> None:
-        """Append-only учёт расхода: токены, стоимость, лиз, request_id.
+    def _quota_commit(self, reservation, usage: Usage, *,
+                      outcome: str | None = None, cost: float = 0.0,
+                      egress_call_id: str | None = None) -> None:
+        """Факт/отказ в единый Hisabu ledger (не роняет уже выполненный вызов).
 
-        Ни промптов, ни ответов, ни ключей — только числа и идентификаторы.
+        `outcome=None` для успеха: Hisabu сам отличит обычный commit от
+        позднего (reconciled) после TTL.
         """
-        if self.quota is None:
+        if reservation is None or self.quota is None:
             return
-        self.quota.commit(
-            {
-                "ts": self.clock(),
-                "request_id": request.request_id,
-                "agent": request.agent,
-                "provider": request.provider,
-                "model": request.model,
-                "status": status,
-                "total_tokens": usage.total,
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "reasoning_tokens": usage.reasoning_tokens,
-                "cached_tokens": usage.cached_tokens,
-                "cost_rub": cost,
-                "lease_id": lease_id,
-            }
-        )
+        try:
+            self.quota.commit(
+                reservation.reservation_id,
+                usage=usage,
+                outcome=outcome,
+                cost=cost,
+                egress_call_id=egress_call_id,
+            )
+        except GatewayError:
+            pass
+
+    def _abort_reservation(self, reservation) -> None:
+        if reservation is None or self.quota is None:
+            return
+        try:
+            self.quota.abort(reservation.reservation_id)
+        except GatewayError:
+            pass
 
     def _release_egress(self, lease, reservation) -> None:
         """Снять резерв (если ещё активен) и лиз — в любом исходе вызова."""
@@ -738,18 +739,22 @@ class Gateway:
         return None
 
     def _close_reservation(self, reservation, tokens: int | None = None) -> None:
-        """Закрыть резерв фактом (tokens) или откатом.
+        """Легаси-обёртка: без tokens — abort, с tokens — commit оценки.
 
-        Истёкший/чужой резерв не должен ронять вызов: исход уже зафиксирован
-        в ledger, резерв лишь предварительная оценка.
+        В новом потоке не используется (факт пишет `_quota_commit`), но
+        оставлена для внешних вызывающих и тестов совместимости.
         """
         if reservation is None or self.quota is None:
             return
+        if tokens is None:
+            self._abort_reservation(reservation)
+            return
         try:
-            if tokens is None:
-                self.quota.rollback(reservation.reservation_id)
-            else:
-                self.quota.commit_reservation(reservation.reservation_id, tokens)
+            self.quota.commit(
+                reservation.reservation_id,
+                usage=Usage(prompt_tokens=tokens),
+                outcome="reconciled",
+            )
         except GatewayError:
             pass
 

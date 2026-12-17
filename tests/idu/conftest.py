@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -69,6 +70,7 @@ def cfg(tmp_path):
         default_timeout_s=30.0,
         audit_path=tmp_path / "audit.jsonl",
         ledger_path=tmp_path / "ledger.jsonl",
+        hisabu_path=tmp_path / "hisabu.sqlite",
     )
 
 
@@ -76,7 +78,7 @@ def cfg(tmp_path):
 def gateway(cfg):
     transport = FakeTransport()
     quota = QuotaStore(
-        cfg.ledger_path,
+        cfg.hisabu_path,
         {"vera": Quota(max_tokens_per_day=10_000, max_requests_per_day=100)},
         clock=lambda: 1_800_000_000.0,
     )
@@ -99,3 +101,25 @@ def read_jsonl(path):
         for line in path.read_text(encoding="utf-8").splitlines()
         if line
     ]
+
+
+def read_ledger(db_path):
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        return [dict(row) for row in connection.execute(
+            "SELECT * FROM ledger ORDER BY seq"
+        )]
+    finally:
+        connection.close()
+
+
+def read_reservations(db_path):
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        return [dict(row) for row in connection.execute(
+            "SELECT * FROM reservations ORDER BY created_at, reservation_id"
+        )]
+    finally:
+        connection.close()
