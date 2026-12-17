@@ -9,6 +9,7 @@ import pytest
 from hisabu import Policies, Quota, Scope, write_policy_snapshot, read_policy_snapshot
 from hisabu.errors import InvalidConfig
 from idu.quota import QuotaStore
+from idu.errors import QuotaStoreUnavailable
 
 
 def _snapshot(path, version="shared-1"):
@@ -50,7 +51,7 @@ def test_snapshot_missing_agent_fails_closed(tmp_path):
     path = tmp_path / "hisabu-policy.json"
     _snapshot(path)
     q = QuotaStore(tmp_path / "hisabu.sqlite", policy_snapshot=path)
-    with pytest.raises(Exception):
+    with pytest.raises(QuotaStoreUnavailable):
         q.reserve("unknown-agent", 10)
 
 
