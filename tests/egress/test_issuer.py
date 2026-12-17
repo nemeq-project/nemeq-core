@@ -351,3 +351,30 @@ def test_qatum_error_code_propagates(priv, method, origin, path):
     with pytest.raises(IssuerError) as ie:
         iss.issue(EID, origin, method, path)
     assert ie.value.code == qe.value.code
+
+
+def test_load_private_key_uses_nofollow_and_same_fd(tmp_path, monkeypatch):
+    """Ключ открывается с O_NOFOLLOW, проверка fstat и чтение — тот же дескриптор."""
+    priv = Ed25519PrivateKey.generate()
+    path = _write_key(tmp_path, "same-fd", base64.b64encode(_raw(priv)))
+    real_open, real_fstat = os.open, os.fstat
+    seen: dict[str, object] = {}
+
+    def spy_open(p, flags, *args, **kwargs):
+        seen["flags"] = flags
+        fd = real_open(p, flags, *args, **kwargs)
+        seen["fd"] = fd
+        return fd
+
+    fds: list[int] = []
+
+    def spy_fstat(fd):
+        fds.append(fd)
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "fstat", spy_fstat)
+    key = load_private_key(path)
+    assert isinstance(key, Ed25519PrivateKey)
+    assert int(seen["flags"]) & getattr(os, "O_NOFOLLOW", 0), "нужен O_NOFOLLOW"
+    assert fds and fds[0] == seen["fd"], "fstat должен быть на том же fd, что и open"

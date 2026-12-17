@@ -63,19 +63,29 @@ def load_private_key(path: str | os.PathLike[str]) -> Ed25519PrivateKey:
     Fail-closed: права шире 0600 -> bad_key_mode; symlink/не регулярный или
     битый/не-Ed25519 -> bad_key; OSError -> key_unavailable. Без логов.
     """
+    # O_NOFOLLOW + fstat/read того же дескриптора: без TOCTOU-окна, подмена
+    # файла на symlink между проверкой и чтением невозможна.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.lstat(path)
-    except OSError:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 40), getattr(os, "EMLINK", 31)):
+            raise IssuerError("bad_key") from None
         raise IssuerError("key_unavailable") from None
-    if not stat.S_ISREG(st.st_mode):
-        raise IssuerError("bad_key")
-    if stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
-        raise IssuerError("bad_key_mode")
     try:
-        with open(path, "rb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IssuerError("bad_key")
+        if stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
+            raise IssuerError("bad_key_mode")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             data = fh.read()
     except OSError:
         raise IssuerError("key_unavailable") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if data.lstrip().startswith(_PEM_MARK):
         try:
             key = serialization.load_pem_private_key(data, password=None)
