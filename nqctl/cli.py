@@ -147,6 +147,27 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     watch.add_argument("--from-rev", type=int, default=0)
     watch.add_argument("--limit", type=int, default=100)
     watch.set_defaults(remote_api=True, action="watch")
+
+    # G17-R5 / #348: реестр внешних инкарнаций (harness_bindings).
+    awilu = sub.add_parser("awilu", help="external harness incarnations (G17-R5)")
+    awilu.add_argument(
+        "awilu_action",
+        choices=(
+            "attach", "reconnect", "heartbeat", "detach",
+            "revoke", "expire", "list", "incarnations",
+        ),
+    )
+    awilu.add_argument("--state-root", default=None, help="var-root (default: from layout resolver)")
+    awilu.add_argument("--epishu-id", default=None)
+    awilu.add_argument("--awilu-slug", default=None)
+    awilu.add_argument("--harness", default=None)
+    awilu.add_argument("--host", default=None)
+    awilu.add_argument("--workspace", default=None)
+    awilu.add_argument("--session-id", default=None)
+    awilu.add_argument("--incarnation-id", default=None)
+    awilu.add_argument("--epoch", type=int, default=None)
+    awilu.add_argument("--status", default=None)
+    awilu.set_defaults(local_awilu=True)
     return parser
 
 
@@ -311,6 +332,10 @@ def _all_epishus(client: Client) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     """Точка входа: HTTP-команды в _remote, локальные store-команды здесь."""
     args = build_parser().parse_args(argv)
+    if getattr(args, "local_awilu", False):
+        from .awilu import print_cli_awilu
+
+        return print_cli_awilu(args)
     if getattr(args, "local_kisib", False):
         return _kisib(args)
     if getattr(args, "local_kisib_cap", False):
