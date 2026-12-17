@@ -106,7 +106,30 @@ def _write_result(path: str, claim: dict[str, Any]) -> None:
     os.replace(tmp, target)
 
 
+def _check_netns() -> None:
+    """If BROWSERD_NETNS is set, refuse unless already inside that netns."""
+    wanted = os.environ.get("BROWSERD_NETNS", "")
+    if not wanted:
+        return
+    target = Path("/var/run/netns") / wanted
+    try:
+        here = os.stat("/proc/self/ns/net")
+        there = os.stat(target)
+    except OSError as exc:
+        raise BrowserError("netns_missing", str(exc), 503) from exc
+    if (here.st_dev, here.st_ino) != (there.st_dev, there.st_ino):
+        raise BrowserError("netns_required", f"not in {wanted}", 503)
+
+
 def main() -> int:
+    try:
+        _check_netns()
+    except BrowserError as exc:
+        claim = {"status": "failed", "summary": exc.code, "reason": str(exc.code)}
+        path = os.environ.get("NEMEQ_WORKER_RESULT_PATH", "")
+        if path:
+            _write_result(path, claim)
+        return 1
     task = os.environ.get("NEMEQ_WORKER_TASK", "")
     context_path = os.environ.get("NEMEQ_WORKER_CONTEXT_PATH", "")
     result_path = os.environ.get("NEMEQ_WORKER_RESULT_PATH", "")
