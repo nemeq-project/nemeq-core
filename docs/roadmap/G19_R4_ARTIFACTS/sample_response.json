@@ -71,7 +71,10 @@
       "currencies": [
         "RUB"
       ],
-      "invalid_scope_rows": 0
+      "invalid_scope_rows": 0,
+      "cost_by_currency": {
+        "RUB": 1.75
+      }
     },
     "items": [
       {
@@ -94,6 +97,9 @@
         "cached_tokens": 5,
         "total_tokens": 180,
         "cost": 1.5,
+        "cost_by_currency": {
+          "RUB": 1.5
+        },
         "currencies": [
           "RUB"
         ]
@@ -118,6 +124,9 @@
         "cached_tokens": 0,
         "total_tokens": 40,
         "cost": 0.25,
+        "cost_by_currency": {
+          "RUB": 0.25
+        },
         "currencies": [
           "RUB"
         ]
