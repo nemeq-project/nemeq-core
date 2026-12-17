@@ -75,7 +75,7 @@
 |---|---|---|---|
 | G22-D1 | `#388` | этот ADR + таблица классификации | документ, ревью Ады |
 | G22-R1 | `#389` | модель навыков: `zi/skills/<name>/skill.toml`, реестр в манифесте Zi, admission (`tools[]`/qatum) | навык не запускает скрытый цикл; tools[] существуют; qatum совпадает |
-| G22-R2 | `#390` | browser_fetch пилот: tool + Subur browser worker + skill | запрещённый origin/SSRF → deny (IP после DNS-резолва; проверка на каждом соединении, редиректах/подресурсах; **тест DNS rebinding** — смена A-записи на приватный IP → deny); капча → `captcha_required`; один egress-журнал с web_fetch; v1 read-only |
+| G22-R2 | `#390` | browser_fetch пилот: tool + Subur browser worker + skill | запрещённый origin/SSRF → deny (IP после DNS-резолва; проверка на каждом соединении, редиректах/подресурсах; **тест DNS rebinding** — смена A- и AAAA-записи на приватный/loopback IP → deny); капча → `captcha_required`; один egress-журнал с web_fetch; v1 read-only |
 | G22-R3 | `#391` | Subur-воркер (субагент): контракт поверх Spawn/reap | права ⊆ родителя; нет zi/zikru; бюджет/аудит; orphan reap; лимит ≤4 |
 | G22-R4 | `#392` | рантайм-классификация: STT, film→text, facts/recent, spend/health (read-tools), body_guard (enforcement-хук runtime/guard), rooms/telegram | каждая функция на своём месте; body_guard — enforcement не tool; send — явное решение |
 | G22-V1 | `#393` | приёмка | отчёт с числами (browser_fetch, Subur-воркер, skill-реестр) |
