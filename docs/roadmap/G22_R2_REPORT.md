@@ -1,7 +1,7 @@
 # G22-R2 (#390) — browser_fetch пилот
 
 **Дата:** 2026-12-17
-**Репозиторий:** nemeq-core, ветка `feat/g22-r2-browser-fetch` (PR #137); база — main `e5e4423` (уже с G22-R3/#391, PR #134)
+**Репозиторий:** nemeq-core, ветка `feat/g22-r2-browser-fetch` (PR #137); база — main `b4e7fdc` (уже с G22-R1/#389 и G22-R3/#391)
 **Артефакт отчёта:** `docs/roadmap/G22_R2_REPORT.md` (этот файл); сырые логи —
 `/home/daedalus/work/g22r2-artifacts/`.
 **Основание:** `docs/architecture/CLASSIFICATION_ADR.md` v1.1 (§3, G22-R2),
@@ -38,10 +38,12 @@
   fake-Playwright (без установленного браузера).
 - **Qatum:** `web.browser.fetch` — отдельный scope в
   `egress/qatum.py`/`egress/issuer.py`; `web:fetch` по умолчанию сохранён.
-- **Skill-заготовка:** `zi/skills/web_sources/skill.toml` + `SKILL.md`
-  (когда `web_fetch`, когда `browser_fetch`, как возвращать источники,
-  капча/SSRF — граница). Digest считается по `SKILL.md`; реестр/адmission
-  навыков — зона G22-R1 (#389).
+- **Skill:** `zi/skills/web-sources/skill.toml` + `SKILL.md` (когда
+  `web_fetch`, когда `browser_fetch`, как возвращать источники,
+  капча/SSRF — граница). Формат соответствует G22-R1 (`instructions`,
+  `tools[]{name,qatum}`, `knowledge[]`, digest по `SKILL.md`); навык
+  проходит `apiserver.skills.validate_skill_registry` с каталогом
+  `web_fetch→web:fetch`, `browser_fetch→web.browser.fetch`.
 
 ## DoD → замер
 
@@ -58,13 +60,14 @@
 | PDF/zip — недоверенный ввод | `test_content.py::test_untrusted_*`, `test_worker.py::test_zip_*` | лимиты членов/размера, path traversal/symlink → deny, без исполнения |
 | Пул 1–2 + idle-reap | `test_pool.py` | **10 тестов passed**; size 1..2, timeout, reuse, TTL-reap, failed start |
 | Manifest + capability + qatum scope | `test_manifest.py`, `test_qatum_scope.py` | **12 + 12 тестов passed**; web:fetch и web.browser.fetch взаимно не принимаются |
+| Skill проходит R1-модель и admission tools/qatum | `test_manifest.py::test_skill_seed_matches_r1_model_and_tool_catalog` | `validate_skill_registry` принял навык; без `browser_fetch` в каталоге → отказ |
 
 ## Тесты и проверки
 
 - `python3 -m pytest tests/browserd tests/egress` → **301 passed**, exit 0.
 - `python3 -m pytest tests/browserd` → **93 passed**, exit 0.
-- `python3 -m pytest` (полный прогон) → **2 failed, 1367 passed, 30 skipped, 1 deselected**, exit 1. Оба падения — `tests/v1/test_harness_bindings.py` (`multiprocessing` SemLock, `PermissionError`), воспроизводятся на `origin/main` `e5e4423`; PR их не вносит.
-- `python3 tools/lint.py` → **262 files ok**, exit 0.
+- `python3 -m pytest` (полный прогон) → **2 failed, 1483 passed, 30 skipped, 2 deselected**, exit 1. Оба падения — `tests/v1/test_harness_bindings.py` (`multiprocessing` SemLock, `PermissionError`), воспроизводятся на `origin/main` `b4e7fdc`; PR их не вносит.
+- `python3 tools/lint.py` → **276 files ok**, exit 0.
 - `python3 tools/mutation_run_g22r2.py` → **killed 12/12, errors 0**, exit 0.
 - Тесты мутантов: `tests/mutations/g22r2.json` (12 мутантов: policy deny,
   DNS-фильтр, SSRF-код, read-only, ledger fail-closed, капча, zip-лимит,
@@ -80,11 +83,13 @@
 - **UID/cgroup/netns-изоляция воркера** не разворачивалась (нужен
   root/systemd и отдельная сетевая топология с прокси/Babu); в пилоте
   проверена логика прокси/pinned IP. Это остаётся для установщика/приёмки.
-- **R1 (#389) skill-реестр/admission** ещё не реализован: `zi/skills/...`
-  — заготовка с digest; регистрация в манифесте Zi и проверка admission —
-  после R1.
-- **R3 (#391)** контракт Subur-воркера влит параллельно (`nemeq-core#134`,
-  main `e5e4423`), но `browserd` ещё не подключён к `subur.worker`:
+- **R1 (#389) модель/реестр/admission** влиты параллельно
+  (`nemeq-core#136`): seed-навык проходит `validate_skill_registry`.
+  Заполнение `Su.spec.manifest.tools` в установщике/API (передать
+  `browser_fetch→web.browser.fetch`) остаётся за инфраструктурой; в
+  тесте каталог собран из `manifest.toml`.
+- **R3 (#391)** контракт Subur-воркера влит параллельно
+  (`nemeq-core#134`), но `browserd` ещё не подключён к `subur.worker`:
   `BrowserWorker` — библиотечный data-plane; UDS/сервисная обвязка и
   отдельные UID/cgroup/netns — следующий шаг/инфраструктура.
 - WebSocket в v1 запрещён (deny) как отдельный класс назначений; в пилоте
@@ -94,12 +99,11 @@
 ## Умману
 
 Журнал `work/ummanu/correspondence/2026-12-17.jsonl`: вызовов по G22-R2
-в этом цикле **нет** (0 записей). Причина: на момент написания кода не
-было готового контракта R1, а R3 влит уже после (main `e5e4423`), при этом
-задача шла под автоконтролем с требованием быстрого отчёта; код и тесты
-пилота подготовлены Дедалом.
+в этом цикле **нет** (0 записей). Причина: R1 и R3 влиты уже после
+написания кода (main `b4e7fdc`), а задача шла под автоконтролем с
+требованием быстрого отчёта; код и тесты пилота подготовлены Дедалом.
 
-- `retained_ummanu_lines / total_added_lines = 0 / 3692 = 0%` (код+тесты: 3380 строк)
+- `retained_ummanu_lines / total_added_lines = 0 / 3748 = 0%` (код+тесты: 3432 строки)
 - **Дедал 100% / Умману 0%** — отклонение от порога ≥80% зафиксировано;
   следующий шаг (сервисная обвязка/реальный движок после стабилизации
   контракта R1/R3) передавать Умману.

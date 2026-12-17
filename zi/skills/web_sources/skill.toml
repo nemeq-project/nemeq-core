@@ -1,6 +1,0 @@
-schema_version = 1
-name = "web_sources"
-version = "1.0.0"
-digest = "sha256:e7bad9d3c3259939ff3c4ad59bf616c3b396d243ef23f13c6aadf80bfdb717c9"
-tools = ["web_fetch", "browser_fetch"]
-knowledge = []

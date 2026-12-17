@@ -19,7 +19,7 @@ from browserd.manifest import (
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "su" / "tools" / "browser_fetch" / "manifest.toml"
-SKILL_DIR = ROOT / "zi" / "skills" / "web_sources"
+SKILL_DIR = ROOT / "zi" / "skills" / "web-sources"
 
 
 def _manifest() -> dict:
@@ -104,14 +104,26 @@ def test_validate_manifest_does_not_mutate_input():
     assert data == before
 
 
-def test_skill_seed_has_digest_and_references_tools():
+def test_skill_seed_matches_r1_model_and_tool_catalog():
+    from apiserver.skills import SkillError, validate_skill_registry
+
     with (SKILL_DIR / "skill.toml").open("rb") as handle:
         skill = tomllib.load(handle)
-    body = (SKILL_DIR / "SKILL.md").read_bytes()
-    expected = "sha256:" + hashlib.sha256(body).hexdigest()
-    assert skill["name"] == "web_sources"
+    body = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    expected = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    assert skill["name"] == "web-sources"
     assert skill["version"] == "1.0.0"
     assert skill["digest"] == expected
-    assert set(skill["tools"]) == {"web_fetch", "browser_fetch"}
-    assert "browser_fetch" in body.decode("utf-8")
-    assert "captcha_required" in body.decode("utf-8")
+    assert skill["instructions"].strip() == body.strip()
+    assert skill["knowledge"] == []
+    assert [tool["name"] for tool in skill["tools"]] == ["web_fetch", "browser_fetch"]
+    assert "browser_fetch" in body and "captcha_required" in body
+
+    manifest = load_manifest(MANIFEST)
+    catalog = {"web_fetch": "web:fetch", manifest["name"]: manifest["capability"]}
+    accepted = validate_skill_registry([skill], catalog)
+    assert accepted[0]["name"] == "web-sources"
+
+    # Без каталога с browser_fetch навык отклоняется (R1 fail-closed).
+    with pytest.raises(SkillError):
+        validate_skill_registry([skill], {"web_fetch": "web:fetch"})
