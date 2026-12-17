@@ -571,3 +571,27 @@ def test_journal_write_and_clear_fsync_directory(tmp_path, monkeypatch):
     before = len(calls)
     reg._clear_journal()
     assert len(calls) > before, "journal unlink must fsync directory"
+
+
+def test_journal_fsync_open_error_aborts_before_bump(tmp_path, monkeypatch):
+    """Ошибка открытия каталога для journal-fsync: операция прерывается до bump."""
+    from massaru.bindings import BindingRegistry
+
+    reg = BindingRegistry(tmp_path)
+    b1 = reg.attach(epishu_id="ep-fs", awilu_slug="awilu-fs", harness="opencode",
+                    host="host-a", session_id="s1")
+    reg.detach(epishu_id="ep-fs", incarnation_id=b1.incarnation_id)  # sleep
+    epoch_before = reg.epoch_store.current_epoch("ep-fs")
+
+    def boom(path, *, strict=False):
+        raise OSError("directory fsync unavailable")
+
+    monkeypatch.setattr(BindingRegistry, "_fsync_dir", staticmethod(boom))
+    with pytest.raises(Exception):
+        reg.attach(epishu_id="ep-fs", awilu_slug="awilu-fs", harness="opencode",
+                   host="host-b", session_id="s2")
+    assert reg.epoch_store.current_epoch("ep-fs") == epoch_before  # bump не выполнялся
+    monkeypatch.undo()
+    b2 = reg.attach(epishu_id="ep-fs", awilu_slug="awilu-fs", harness="opencode",
+                    host="host-b", session_id="s2")
+    assert b2.generation == b1.generation + 1 and b2.host == "host-b"
