@@ -53,6 +53,8 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, path)
+        # idu reads the registry under its own UID; share it via group nemeq.
+        os.chmod(path, 0o640)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
