@@ -1,7 +1,7 @@
 # G22-R2 (#390) — browser_fetch пилот
 
 **Дата:** 2026-12-17
-**Репозиторий:** nemeq-core, ветка `feat/g22-r2-browser-fetch` (PR — см. Gitea); база — main `e5e4423` (уже с G22-R3/#391, PR #134)
+**Репозиторий:** nemeq-core, ветка `feat/g22-r2-browser-fetch` (PR #137); база — main `e5e4423` (уже с G22-R3/#391, PR #134)
 **Артефакт отчёта:** `docs/roadmap/G22_R2_REPORT.md` (этот файл); сырые логи —
 `/home/daedalus/work/g22r2-artifacts/`.
 **Основание:** `docs/architecture/CLASSIFICATION_ADR.md` v1.1 (§3, G22-R2),
