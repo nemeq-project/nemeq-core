@@ -68,5 +68,26 @@
     "old": "        if missing_ledger or missing_reservations:\n            missing = [f\"ledger.{name}\" for name in missing_ledger]\n",
     "new": "        if False:\n            missing = [f\"ledger.{name}\" for name in missing_ledger]\n",
     "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_usage_schema_mismatch_is_reported"
+  },
+  {
+    "name": "G19R4-M11_quota_allowlist_bypassed",
+    "file": "apiserver/readmodel.py",
+    "old": "    spec_dict = {k: _safe_value(spec_src[k]) for k in _QUOTA_SPEC_FIELDS if k in spec_src}\n    status_dict = {k: _safe_value(status_src[k]) for k in _QUOTA_STATUS_FIELDS if k in status_src}\n",
+    "new": "    spec_dict = {k: _safe_value(v) for k, v in spec_src.items()}\n    status_dict = {k: _safe_value(v) for k, v in status_src.items()}\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_readmodel_quota_allowlist_no_secrets"
+  },
+  {
+    "name": "G19R4-M12_mixed_currency_cost_summed",
+    "file": "apiserver/readmodel.py",
+    "old": "        group[\"cost\"] = sum(costs.values()) if len(costs) <= 1 else None\n",
+    "new": "        group[\"cost\"] = sum(costs.values())\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_readmodel_cost_by_currency_no_cross_currency_sum"
+  },
+  {
+    "name": "G19R4-M13_nested_access_tokens_allowed",
+    "file": "apiserver/readmodel.py",
+    "old": "_SECRET_KEY_RE = re.compile(r\"(secret|token|password|passwd|credential|api[_-]?key|private[_-]?key|qatum)\", re.I)\n",
+    "new": "_SECRET_KEY_RE = re.compile(r\"(secret|token(?!s)|password|passwd|credential|api[_-]?key|private[_-]?key|qatum)\", re.I)\n",
+    "test": "tests/v1/test_g19_r4_admin_readmodel.py::test_readmodel_quota_allowlist_no_secrets"
   }
 ]

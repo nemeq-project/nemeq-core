@@ -1,10 +1,10 @@
 # G19-R4 / #372 — admin read-model квот/расхода
 
-**Дата:** 2026-12-17, 14:30–14:55 UTC · **Автор:** Дедал · **Репозиторий:** `nemeq-core`
+**Дата:** 2026-12-17, 14:30–15:15 UTC · **Автор:** Дедал · **Репозиторий:** `nemeq-core`
 **Задача:** `nemeq-runtime#372` (G19-R4, P1)
 **Основание:** `docs/architecture/HISABU_ADR.md` v1.4 §2, §3.2, §7;
 `docs/acceptance/V1_CHECKLISTS.md` §2 п.10
-**Код:** PR `nemeq-core#138` (ветка `feat/g19-r4-admin-readmodel`, код-коммит `e7a8fdd`)
+**Код:** PR `nemeq-core#138` (ветка `feat/g19-r4-admin-readmodel`, код-коммиты `e7a8fdd`, `fb48664`, `352b135`)
 **Артефакт:** `docs/roadmap/G19_R4_REPORT.md`; доказательства —
 `docs/roadmap/G19_R4_ARTIFACTS/README.md`
 
@@ -18,7 +18,7 @@ GET /apis/nemeq.io/v1alpha1/admin/read-model
 
 Одним ответом он отдаёт:
 
-- **apiserver quotas** — объекты `Quota` из store (`spec`/`status`, сортировка по имени);
+- **apiserver quotas** — публичная проекция `Quota` (allowlist `spec`/`status`, сортировка по имени);
 - **Hisabu usage** — расход из `hisabu.sqlite` (схема `HISABU_ADR.md` §3.2) за текущие
   UTC-сутки и активные резервы;
 - **totals** — количество квот, запросы, токены, стоимость, зарезервированные
@@ -30,24 +30,29 @@ GET /apis/nemeq.io/v1alpha1/admin/read-model
 Hisabu-БД endpoint остаётся доступным и отдаёт квоты с `usage.available=false`
 (причина в `usage.reason`), а не 500.
 
+По ревью Ады: `Quota.spec`/`status` проходят allowlist с рекурсивным фильтром
+секретных ключей (точный `tokens` разрешён; `access_tokens`/`refresh_tokens`
+отсекаются); при смешанных валютах `usage.totals.cost = null`, разбивка —
+`cost_by_currency`.
+
 ## 2. Код
 
 | Файл | Строк | Содержание |
 |---|---:|---|
-| `apiserver/readmodel.py` | 364 | SQLite-reader Hisabu (`mode=ro`), валидация схемы/scope-chain, агрегация ledger/reservations, `is_global_admin`, сборка ответа |
+| `apiserver/readmodel.py` | 408 | SQLite-reader Hisabu (`mode=ro`), валидация схемы/scope-chain, агрегация ledger/reservations, allowlist `Quota`, `cost_by_currency`, `is_global_admin`, сборка ответа |
 | `apiserver/handlers.py` | +17 | `Api.read_model`; опции `hisabu_db`, `clock` |
 | `apiserver/routes.py` | +8 | псевдо-ресурс `/admin/read-model`, `GET`-only |
 | `apiserver/server.py` | +2 | диспетчеризация `read_model` |
 | `apiserver/__main__.py` | +1 | проводка `NEMEQ_HISABU_DB` |
 | `apiserver/openapi.py` | +12 | путь и операция `getAdminReadModel` |
 | `API_SCHEMA.md` | +3 | контракт endpoint |
-| `tests/v1/test_g19_r4_admin_readmodel.py` | 365 | 9 тестов: числа, RBAC/401, read-only, отсутствие/битая БД, границы окна, invalid scope, интеграция с реальным Hisabu |
-| `tests/mutations/g19r4.json` | 72 | 10 мутантов |
+| `tests/v1/test_g19_r4_admin_readmodel.py` | 424 | 11 тестов: числа, RBAC/401, read-only, отсутствие/битая БД, границы окна, invalid scope, allowlist секретов, смешанные валюты, интеграция с реальным Hisabu |
+| `tests/mutations/g19r4.json` | 93 | 13 мутантов |
 | `tools/mutation_run_g19r4.py` | 116 | раннер мутантов G19-R4 |
 | `tests/p0/test_openapi.py`, `test_api_http.py` | +2/−1 | счётчик путей 17→18 и проверка нового пути |
 
-Итого по PR: **+964 / −2**, из них 9 новых тестов (включая интеграцию с реальным
-Hisabu после merge G19-R1).
+Код+тесты+мутанты/раннер (без `docs/roadmap` и `API_SCHEMA.md`): **+1085 / −2**,
+из них 11 новых тестов и 13 мутантов.
 
 ## 3. Соответствие DoD #372 и приёмке V1 §2 п.10
 
@@ -57,19 +62,25 @@ Hisabu после merge G19-R1).
 | только admin | `is_global_admin`: `role=admin`, `scope=*`, verb `get` | `test_read_model_rbac_admin_only`: `root-get` → 200; `vera` (`ops`), `opsadmin` (`admin_epishu`), `scoped` (admin на `epishu/aura`), unknown → 403 |
 | без сессии 401 | общий BFF-auth до обработчика | `test_read_model_requires_bff_session`: без `Authorization` → 401; admin-токен → 200; user-токен → 403 |
 | read-only, мутаций нет | `mode=ro`; в `Api.read_model` нет `store.put`; резервы только читаются | `test_read_model_is_read_only`: `rev`, sha256 всех файлов store и sha256 `hisabu.sqlite` до/после совпадают |
-| Hisabu usage | читает `ledger`/`reservations` по ADR-схеме; UTC-полночь; активные резервы как в Hisabu | `test_admin_read_model_returns_quota_and_hisabu_numbers`; интеграция с реальным `hisabu` — 9 passed |
+| Hisabu usage | читает `ledger`/`reservations` по ADR-схеме; UTC-полночь; активные резервы как в Hisabu | `test_admin_read_model_returns_quota_and_hisabu_numbers`; интеграция с реальным `hisabu` — 11 passed |
 | read-only семантика HTTP | `POST /admin/read-model` → 405 | `test_read_model_rbac_admin_only` |
 | пустая/битая БД не роняет экран | `available=false` + `reason`/`detail`, `200` | `test_read_model_without_hisabu_db_still_lists_quotas`, `test_usage_schema_mismatch_is_reported` |
+| ревью Ады: секреты/неизвестные поля `Quota` не выводятся | allowlist `spec`/`status` + `_safe_value` (глубина ≤4, ключи secret/token/password/api_key/qatum) | `test_readmodel_quota_allowlist_no_secrets`: ровно allowlist-поля, `secret`/`token`/`api_key`/`extra_field` отсутствуют |
+| ревью Ады: смешанные валюты не суммируются | `cost=null` при >1 валюте, `cost_by_currency` по валютам | `test_readmodel_cost_by_currency_no_cross_currency_sum`: RUB+USD → `cost: null`, `{"RUB": 1.75, "USD": 2.0}` |
+| ревью Ады (раунд 2): вложенные `access_tokens`/`refresh_tokens` отсекаются | точный ключ `tokens` разрешён; остальные ключи с подстрокой `token` фильтруются | `test_readmodel_quota_allowlist_no_secrets`: `AT-SECRET`/`RT-SECRET` отсутствуют, `used` = `{"tokens": 1}` |
 
 ## 4. Замеры
 
+Замеры — на head PR #138 (`352b135`), после merge G19-R1; последующие
+merge в main (G19-R2) код R4 не меняли.
+
 | Проверка | Команда | Результат |
 |---|---|---|
-| Целевые (R4 + OpenAPI + HTTP + arch_paths) | `python3 -m pytest -o addopts="" -q tests/v1/test_g19_r4_admin_readmodel.py tests/p0/test_openapi.py tests/p0/test_api_http.py tests/p0/test_arch_paths.py` | **40 passed**, exit 0 |
-| R4 с реальным Hisabu (G19-R1 уже в main) | `python3 -m pytest -o addopts="" -q tests/v1/test_g19_r4_admin_readmodel.py` | **9 passed**, exit 0 |
-| Полный non-slow | `python3 -m pytest -o addopts="" -q -m "not slow"` | **1494 passed, 2 failed, 30 skipped, 2 deselected** (125.79 s) |
+| Целевые (R4 + OpenAPI + HTTP + arch_paths) | `python3 -m pytest -o addopts="" -q tests/v1/test_g19_r4_admin_readmodel.py tests/p0/test_openapi.py tests/p0/test_api_http.py tests/p0/test_arch_paths.py` | **42 passed**, exit 0 |
+| R4 с реальным Hisabu (G19-R1 уже в main) | `python3 -m pytest -o addopts="" -q tests/v1/test_g19_r4_admin_readmodel.py` | **11 passed**, exit 0 |
+| Полный non-slow | `python3 -m pytest -o addopts="" -q -m "not slow"` | **1496 passed, 2 failed, 30 skipped, 2 deselected** (123.09 s) |
 | Baseline-падения | те же 2 теста на чистом `main` (`nc-g22r3-core`, `bb8caeb`) | **2 failed**; `PermissionError` в `multiprocessing.synchronize` (`test_harness_bindings`) |
-| Мутанты G19-R4 | `python3 tools/mutation_run_g19r4.py` | **10/10 killed, errors 0**, exit 0 |
+| Мутанты G19-R4 | `python3 tools/mutation_run_g19r4.py` | **13/13 killed, errors 0**, exit 0 |
 | Lint | `python3 tools/lint.py` | **279 files ok**, exit 0 |
 
 Оба падения полного прогона — среда (семафоры `multiprocessing` недоступны),
@@ -92,7 +103,8 @@ Hisabu после merge G19-R1).
     "source": "hisabu", "available": true, "reason": null, "detail": null,
     "totals": {"requests": 3, "prompt_tokens": 160, "completion_tokens": 50,
                "reasoning_tokens": 10, "cached_tokens": 5, "total_tokens": 220,
-               "cost": 1.75, "currencies": ["RUB"], "invalid_scope_rows": 0},
+               "cost": 1.75, "cost_by_currency": {"RUB": 1.75},
+               "currencies": ["RUB"], "invalid_scope_rows": 0},
     "items": [],
     "reservations": {"active": {"requests": 3, "tokens": 90},
                      "by_state": {}, "stale_reserved": {"requests": 1, "tokens": 60},
@@ -111,6 +123,10 @@ Hisabu после merge G19-R1).
   просроченные `reserved` — отдельно в `stale_reserved`.
 - Схема проверяется (`ledger`/`reservations`); при расхождении —
   `usage.available=false`, `reason="schema"`, в `detail` список колонок.
+- `quotas.items` — публичная проекция: только allowlist полей `spec`/`status`
+  (секретные и неизвестные ключи вглубь до 4 уровней отбрасываются).
+- `cost` — сумма только при одной валюте; при смешанных валютах `cost=null`,
+  разбивка — `cost_by_currency`.
 - Источник: `NEMEQ_HISABU_DB` (apiserver). Если переменная не задана/файла нет —
   `available=false`, остальной ответ сохраняется.
 
@@ -145,7 +161,8 @@ Hisabu после merge G19-R1).
 |---|---|---|---|---|
 | 1 | 2026-12-17 14:42:35 (241.2 s) | `ses_d7b8f33deffeuFUTquB9xTZTFS` | `apiserver/readmodel.py` | timeout, ответа 0 строк |
 
-`retained_ummanu_lines / total_added_lines = 0 / 964` → **Дедал 100% / Умману 0%**.
+`retained_ummanu_lines / total_added_lines = 0 / 1085` → **Дедал 100% / Умману 0%**
+(в знаменателе — код+тесты+мутанты/раннер; правки ревью `fb48664`/`352b135` не от Умману).
 Цель ≥80% не выполнена по внешней причине: `ummanu-dev` не вернул ответа за
 241.2 s; параллельные ТЗ в тот же период также завершались timeout (журнал).
 После timeout работа декомпозирована и реализована Дедалом; повтор той же задачи
@@ -154,10 +171,10 @@ Hisabu после merge G19-R1).
 ## 8. Артефакты
 
 - `docs/roadmap/G19_R4_ARTIFACTS/README.md` — карта доказательств и команды;
-- `pytest_targeted.log` — 39 passed, 1 skipped;
-- `pytest_r4.log` — 9 passed, включая интеграцию с реальным Hisabu;
-- `pytest_full_nonslow.log` — 1494 passed, 2 failed (baseline), 30 skipped, 2 deselected;
-- `pytest_failures_clean_main.log` — воспроизведение baseline на `main`;
-- `mutants.log` — 10/10;
-- `lint.log` — 249 files ok;
+- `pytest_targeted.txt` — 42 passed;
+- `pytest_r4.txt` — 11 passed, включая интеграцию с реальным Hisabu;
+- `pytest_full_nonslow.txt` — 1496 passed, 2 failed (baseline), 30 skipped, 2 deselected (123.09 s);
+- `pytest_failures_clean_main.txt` — воспроизведение baseline на `main`;
+- `mutants.txt` — 13/13;
+- `lint.txt` — 279 files ok;
 - `sample_response.json` — пример ответа endpoint.

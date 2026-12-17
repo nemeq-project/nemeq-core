@@ -1,0 +1,135 @@
+..........................................s............................. [  4%]
+........................................................................ [  9%]
+........................................................................ [ 14%]
+........................................................................ [ 18%]
+........................................................................ [ 23%]
+........................................................................ [ 28%]
+........................................................................ [ 32%]
+..........sssssss....................................................... [ 37%]
+........................................................................ [ 42%]
+...........................s............................................ [ 47%]
+........................................................................ [ 51%]
+.........................................s...........................s.. [ 56%]
+..sss....................sssss.......................................... [ 61%]
+........................................................................ [ 65%]
+........................................................................ [ 70%]
+............................ssss........................................ [ 75%]
+........................................................................ [ 80%]
+...............................................F..F..................... [ 84%]
+..........................................................ssss.s..ss.... [ 89%]
+........................................................................ [ 94%]
+........................................................................ [ 98%]
+................                                                         [100%]
+=================================== FAILURES ===================================
+________________ test_epoch_bump_is_serialized_across_processes ________________
+
+tmp_path = PosixPath('/tmp/nqt-vr8zndj5/test_epoch_bump_is_serialized_0')
+
+    def test_epoch_bump_is_serialized_across_processes(tmp_path):
+        """Параллельные bump на одной эпохе (разные процессы): ровно один CAS успешен."""
+        import multiprocessing as mp
+        from massaru.epochs import EpochConflict, EpochStore
+    
+        def worker(queue):
+            store = EpochStore(tmp_path)
+            try:
+                store.bump("ep-conc", expected=0, incarnation_id="inc-a")
+                queue.put("ok")
+            except EpochConflict as exc:
+                queue.put(exc.code)
+    
+        ctx = mp.get_context("fork")
+>       queue = ctx.Queue()
+                ^^^^^^^^^^^
+
+tests/v1/test_harness_bindings.py:400: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/lib/python3.14/multiprocessing/context.py:103: in Queue
+    return Queue(maxsize, ctx=self.get_context())
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/multiprocessing/queues.py:41: in __init__
+    self._rlock = ctx.Lock()
+                  ^^^^^^^^^^
+/usr/lib/python3.14/multiprocessing/context.py:68: in Lock
+    return Lock(ctx=self.get_context())
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/multiprocessing/synchronize.py:176: in __init__
+    SemLock.__init__(self, SEMAPHORE, 1, 1, ctx=ctx)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Lock(owner=unknown)>, kind = 1, value = 1, maxvalue = 1
+
+    def __init__(self, kind, value, maxvalue, *, ctx):
+        if ctx is None:
+            ctx = context._default_context.get_context()
+        self._is_fork_ctx = ctx.get_start_method() == 'fork'
+        unlink_now = sys.platform == 'win32' or self._is_fork_ctx
+        for i in range(100):
+            try:
+>               sl = self._semlock = _multiprocessing.SemLock(
+                    kind, value, maxvalue, self._make_name(),
+                    unlink_now)
+E                   PermissionError: [Errno 13] Permission denied
+
+/usr/lib/python3.14/multiprocessing/synchronize.py:56: PermissionError
+____________________ test_epoch_lock_blocks_second_process _____________________
+
+tmp_path = PosixPath('/tmp/nqt-vr8zndj5/test_epoch_lock_blocks_second_0')
+
+    def test_epoch_lock_blocks_second_process(tmp_path):
+        """flock: второй процесс ждёт, пока первый держит lock эпохи."""
+        import multiprocessing as mp
+        import time
+        from massaru.epochs import EpochStore
+    
+        def hold(queue):
+            store = EpochStore(tmp_path)
+            with store._locked("ep-lock"):
+                queue.put("held")
+                time.sleep(0.7)
+    
+        def wait_measure(queue):
+            time.sleep(0.1)
+            store = EpochStore(tmp_path)
+            started = time.monotonic()
+            with store._locked("ep-lock"):
+                queue.put(time.monotonic() - started)
+    
+        ctx = mp.get_context("fork")
+>       queue = ctx.Queue()
+                ^^^^^^^^^^^
+
+tests/v1/test_harness_bindings.py:459: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/lib/python3.14/multiprocessing/context.py:103: in Queue
+    return Queue(maxsize, ctx=self.get_context())
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/multiprocessing/queues.py:41: in __init__
+    self._rlock = ctx.Lock()
+                  ^^^^^^^^^^
+/usr/lib/python3.14/multiprocessing/context.py:68: in Lock
+    return Lock(ctx=self.get_context())
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/multiprocessing/synchronize.py:176: in __init__
+    SemLock.__init__(self, SEMAPHORE, 1, 1, ctx=ctx)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Lock(owner=unknown)>, kind = 1, value = 1, maxvalue = 1
+
+    def __init__(self, kind, value, maxvalue, *, ctx):
+        if ctx is None:
+            ctx = context._default_context.get_context()
+        self._is_fork_ctx = ctx.get_start_method() == 'fork'
+        unlink_now = sys.platform == 'win32' or self._is_fork_ctx
+        for i in range(100):
+            try:
+>               sl = self._semlock = _multiprocessing.SemLock(
+                    kind, value, maxvalue, self._make_name(),
+                    unlink_now)
+E                   PermissionError: [Errno 13] Permission denied
+
+/usr/lib/python3.14/multiprocessing/synchronize.py:56: PermissionError
+=========================== short test summary info ============================
+FAILED tests/v1/test_harness_bindings.py::test_epoch_bump_is_serialized_across_processes
+FAILED tests/v1/test_harness_bindings.py::test_epoch_lock_blocks_second_process
+2 failed, 1496 passed, 30 skipped, 2 deselected in 123.09s (0:02:03)

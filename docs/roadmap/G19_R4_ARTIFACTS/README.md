@@ -1,17 +1,19 @@
 # G19-R4 / #372 — доказательства и логи
 
-**Дата:** 2026-12-17 · **Репозиторий:** `nemeq-core` · **PR:** #138
-**Ветка:** `feat/g19-r4-admin-readmodel` · **Код-коммит:** `e7a8fdd`
+**Дата:** 2026-12-17 · **Репозиторий:** `nemeq-core` · **PR:** #138 (замеры на head `352b135`)
+**Ветка:** `feat/g19-r4-admin-readmodel` · **Код-коммиты:** `e7a8fdd`, `fb48664`, `352b135`
 
 | Файл | Что внутри |
 |---|---|
-| `pytest_targeted.log` | R4 + OpenAPI + HTTP + arch_paths: **40 passed**, exit 0 |
-| `pytest_r4.log` | R4 с реальным `hisabu` (G19-R1 в main, merge `b4e7fdc` + fix #139 `7aa956c`): **9 passed**, exit 0 |
-| `pytest_full_nonslow.log` | Полный non-slow прогон: **1494 passed, 2 failed, 30 skipped, 2 deselected** (125.79 s); оба падения — baseline `test_harness_bindings` (PermissionError multiprocessing) |
-| `pytest_failures_clean_main.log` | Те же 2 падения воспроизводятся на чистом `main` (`nc-g22r3-core`, `bb8caeb`) |
-| `mutants.log` | G19-R4 мутанты: **10/10 killed, errors 0**, exit 0 |
-| `lint.log` | `python3 tools/lint.py`: **279 files ok**, exit 0 |
-| `sample_response.json` | Пример ответа read-model (фикстура, `now=2026-12-17T12:00:00Z`): 2 квоты, 3 запроса, 220 токенов, 90 токенов в активных резервах |
+| `pytest_targeted.txt` | R4 + OpenAPI + HTTP + arch_paths: **42 passed**, exit 0 |
+| `pytest_r4.txt` | R4 с реальным `hisabu` (G19-R1 в main, merge `b4e7fdc` + fix #139 `7aa956c`): **11 passed**, exit 0 |
+| `pytest_full_nonslow.txt` | Полный non-slow прогон: **1496 passed, 2 failed, 30 skipped, 2 deselected** (123.09 s); оба падения — baseline `test_harness_bindings` (PermissionError multiprocessing) |
+| `pytest_failures_clean_main.txt` | Те же 2 падения воспроизводятся на чистом `main` (`nc-g22r3-core`, `bb8caeb`) |
+| `mutants.txt` | G19-R4 мутанты (13, включая allowlist Quota, mixed-currency cost и точный ключ tokens): **13/13 killed, errors 0**, exit 0 |
+| `lint.txt` | `python3 tools/lint.py`: **279 files ok**, exit 0 |
+| `sample_response.json` | Пример ответа read-model (фикстура, `now=2026-12-17T12:00:00Z`): 2 квоты, 3 запроса, 220 токенов, 90 токенов в активных резервах, `cost_by_currency` |
+
+Логи лежат в репозитории с расширением `.txt` (в `.gitignore` — `*.log`).
 
 Команды:
 
