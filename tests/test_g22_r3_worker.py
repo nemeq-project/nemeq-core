@@ -474,3 +474,15 @@ def test_failed_claim_with_usage_commits_used_budget(manager, hisabu):
     assert record["claim"]["reason"] == "boom"
     assert hisabu.commits == [("res-1", {"tokens": 4})]
     assert hisabu.aborts == []
+
+
+def test_child_env_preserves_runtime_loader_paths(manager, monkeypatch):
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/ci/lib")
+    monkeypatch.setenv("PYTHONHOME", "/ci/python")
+    env = manager._child_env(
+        worker_id="w1", parent_epishu="ep-1", task="t", trace_id="tr",
+        scratch="/tmp/s", context_path="/tmp/s/c.json", result_path="/tmp/s/r.json",
+        qatum=frozenset(), extra=None,
+    )
+    assert env["LD_LIBRARY_PATH"] == "/ci/lib"
+    assert env["PYTHONHOME"] == "/ci/python"

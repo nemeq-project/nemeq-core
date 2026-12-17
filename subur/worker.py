@@ -411,7 +411,7 @@ class SuburWorkerManager:
         env: dict[str, str] = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin")
         }
-        for key in ("LANG", "LC_ALL"):
+        for key in ("LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONHOME"):
             if key in os.environ:
                 env[key] = os.environ[key]
         if extra is not None:

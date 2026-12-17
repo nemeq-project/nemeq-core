@@ -45,6 +45,7 @@ def build(config: GatewayConfig, capd_path: str | None = None) -> Gateway:
             subsystem=config.subsystem,
             default_ttl_s=max(300.0, max_call_timeout),
             max_call_timeout_s=max_call_timeout,
+            policy_snapshot=config.hisabu_policy_snapshot,
         )
         if fresh and config.ledger_path is not None and config.ledger_path.exists():
             quota.import_legacy(

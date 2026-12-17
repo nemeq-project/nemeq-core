@@ -92,6 +92,7 @@ class GatewayConfig:
     capd_state_path: Path | None = None
     # Новый единственный ledger/резервы (SQLite WAL).
     hisabu_path: Path | None = None
+    hisabu_policy_snapshot: Path | None = None
     installation: str = "nemeq"
     subsystem: str = "idu"
     quotas: dict[str, Quota] = field(default_factory=dict)

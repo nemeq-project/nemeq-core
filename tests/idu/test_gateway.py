@@ -396,7 +396,7 @@ def test_production_check_fails_without_grant_env(tmp_path, monkeypatch):
     from idu.__main__ import main
 
     config = tmp_path / "idu.toml"
-    config.write_text('[gateway]\naudit_path = "/tmp/a.jsonl"\nledger_path = "/tmp/l.jsonl"\ncapd_state_path = "/tmp/c.json"\n[providers.xray]\nbase_url = "http://127.0.0.1:1"\napi_key_env = "X"\n', encoding="utf-8")
+    config.write_text(f'[gateway]\naudit_path = "{tmp_path / "a.jsonl"}"\nledger_path = "{tmp_path / "l.jsonl"}"\ncapd_state_path = "{tmp_path / "c.json"}"\n[providers.xray]\nbase_url = "http://127.0.0.1:1"\napi_key_env = "X"\n', encoding="utf-8")
     monkeypatch.setenv("X", "1")
     monkeypatch.delenv("NEMEQ_IDU_DEV", raising=False)
     monkeypatch.delenv("NEMEQ_IDU_REQUIRE_GRANT", raising=False)
