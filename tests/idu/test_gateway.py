@@ -410,3 +410,15 @@ def test_metric_includes_agent_label(gateway):
     gateway.call(make_request())
     rendered = gateway.metrics.render()
     assert 'nq_idu_llm_requests_total{agent="vera"' in rendered
+
+
+def test_metric_agent_label_is_normalized(tmp_path):
+    """Произвольный/длинный agent не плодит ряды метрики: label нормализуется в other."""
+    from idu.gateway import _metric_agent
+    assert _metric_agent("selftest") == "selftest"
+    assert _metric_agent("vera-1") == "vera-1"
+    assert _metric_agent("a" * 100) == "other"
+    assert _metric_agent("bad agent") == "other"
+    assert _metric_agent("UPPER") == "other"
+    assert _metric_agent(None) == "other"
+    assert _metric_agent("x" * 33) == "other"

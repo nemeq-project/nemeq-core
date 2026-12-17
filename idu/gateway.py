@@ -11,6 +11,7 @@ audit → metrics. Никаких решений о сессии: gateway не �
 from __future__ import annotations
 
 import contextlib
+import re
 import socket
 import threading
 import urllib.error
@@ -103,6 +104,16 @@ class CallResult:
         if self.error is not None:
             payload["error"] = self.error.to_dict()
         return payload
+
+
+_METRIC_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+
+def _metric_agent(agent: object) -> str:
+    """Нормализация label agent для метрик: конечный безопасный набор значений."""
+    if isinstance(agent, str) and _METRIC_AGENT_RE.match(agent):
+        return agent
+    return "other"
 
 
 class Gateway:
@@ -324,7 +335,7 @@ class Gateway:
         hit = replace(self._result_from_dict(cached), request_id=request.request_id)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "dedup"},
+            {"agent": _metric_agent(request.agent), "provider": request.provider, "model": request.model, "status": "dedup"},
         )
         self.audit.write({
             "request_id": request.request_id,
@@ -366,7 +377,7 @@ class Gateway:
                     hit = replace(self._result_from_dict(cached_payload), request_id=request.request_id)
                     self.metrics.inc(
                         "nq_idu_llm_requests_total",
-                        {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "cached"},
+                        {"agent": _metric_agent(request.agent), "provider": request.provider, "model": request.model, "status": "cached"},
                     )
                     self.audit.write({
                         "request_id": request.request_id,
@@ -396,7 +407,7 @@ class Gateway:
         result.duration_ms = int((self.clock() - started) * 1000)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "conflict"},
+            {"agent": _metric_agent(request.agent), "provider": request.provider, "model": request.model, "status": "conflict"},
         )
         self.metrics.inc(
             "nq_idu_llm_errors_total",
@@ -422,7 +433,7 @@ class Gateway:
         result.duration_ms = int((self.clock() - started) * 1000)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": status},
+            {"agent": _metric_agent(request.agent), "provider": request.provider, "model": request.model, "status": status},
         )
         self.metrics.inc(
             "nq_idu_llm_errors_total",
@@ -449,7 +460,7 @@ class Gateway:
         result.duration_ms = int((self.clock() - started) * 1000)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "denied"},
+            {"agent": _metric_agent(request.agent), "provider": request.provider, "model": request.model, "status": "denied"},
         )
         self.metrics.inc(
             "nq_idu_llm_errors_total",
@@ -483,7 +494,7 @@ class Gateway:
             result.cost_rub = self._cost(provider_cfg, result.usage) if usage else None
             self.metrics.inc(
                 "nq_idu_llm_requests_total",
-                {"agent": request.agent, "provider": request.provider, "model": request.model, "status": status},
+                {"agent": _metric_agent(request.agent), "provider": request.provider, "model": request.model, "status": status},
             )
             if usage is not None:
                 for kind, value in (
