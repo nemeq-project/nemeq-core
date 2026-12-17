@@ -24,6 +24,11 @@ def build_init_manifests(config_dir: str | Path) -> tuple[dict, dict]:
     conf = Path(config_dir)
     kalam = tomllib.loads((conf / "kalam.toml").read_text(encoding="utf-8"))
     kalam_llm = tomllib.loads((conf / "kalam_llm.toml").read_text(encoding="utf-8"))
+    # token_ref указывает на NEMEQ_KALAM_TOKEN в secrets/ui.env — проверяем
+    # наличие ключа (значение в API не передаём), иначе Kalam будет без токена
+    env = _env(conf / "secrets" / "ui.env")
+    if not env.get("NEMEQ_KALAM_TOKEN"):
+        raise ValueError("NEMEQ_KALAM_TOKEN missing in secrets/ui.env")
     name = str(kalam["name"])
     installation = {
         "apiVersion": "nemeq.io/v1alpha1", "kind": "Installation",
@@ -62,7 +67,12 @@ def run_init(config_dir: str | Path, client) -> tuple[int, dict]:
             out[key] = client.create(plural, body)
         except ApiError as exc:
             if exc.status == 409:
-                out[key] = client.get(plural, body["metadata"]["name"])
+                existing = client.get(plural, body["metadata"]["name"])
+                # 409 не маскирует drift: сверяем spec, расхождение — ошибка
+                if isinstance(existing, dict) and existing.get("spec") != body["spec"]:
+                    return 1, {"title": "InitConflict",
+                               "detail": f"{key} exists with different spec"}
+                out[key] = existing
             else:
                 return 1, {"title": "InitFailed", "detail": str(exc)}
         except Exception as exc:  # noqa: BLE001
