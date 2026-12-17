@@ -8,6 +8,8 @@ from .resources import RESOURCES, STATUS_SUBRESOURCE
 from .errors import REASONS
 
 API_PREFIX: str = "/apis/nemeq.io/v1alpha1"
+ADMIN_READ_MODEL_PLURAL: str = "admin-read-model"
+ADMIN_READ_MODEL_PATH: str = API_PREFIX + "/admin/read-model"
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,8 @@ class Route:
 
 
 def parse_path(path: str) -> tuple[str, str | None, str | None]:
+    if path == ADMIN_READ_MODEL_PATH:
+        return ADMIN_READ_MODEL_PLURAL, None, None
     if not path.startswith(API_PREFIX + "/"):
         raise Problem(404, "NotFound", f"unknown prefix for {path!r}")
     remainder = path[len(API_PREFIX) + 1:]
@@ -87,6 +91,10 @@ def parse_request(method: str, path: str, query: dict[str, list[str]]) -> tuple[
                   watch=q["watch"], from_rev=q["from_rev"],
                   limit=q["limit"], continue_token=q["continue"],
                   dry_run=q["dry_run"])
+    if plural == ADMIN_READ_MODEL_PLURAL:
+        if method != "GET":
+            raise Problem(405, "MethodNotAllowed", "admin read-model is read-only")
+        return route, "read_model"
     if method == "GET":
         if q["watch"] and name is None:
             return route, "watch"

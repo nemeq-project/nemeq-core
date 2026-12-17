@@ -22,8 +22,9 @@ def test_openapi(server):
     status, body = call(server, "GET", "/openapi.json")
     assert status == 200
     assert body["openapi"] == "3.0.3"
-    assert len(body["paths"]) == 17
+    assert len(body["paths"]) == 18
     assert f"{API}/epishus/{{name}}/status" in body["paths"]
+    assert f"{API}/admin/read-model" in body["paths"]
     assert f"{API}/zis" in body["paths"]
 
 

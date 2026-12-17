@@ -11,13 +11,14 @@ def test_openapi_top_level():
 
 def test_openapi_paths_count_and_status():
     paths = build_openapi()["paths"]
-    assert len(paths) == 17
+    assert len(paths) == 18
     prefix = "/apis/nemeq.io/v1alpha1"
     for p in ("zis", "sus", "epishus", "sessions", "grants", "quotas", "models"):
         assert f"{prefix}/{p}" in paths
         assert f"{prefix}/{p}/{{name}}" in paths
     for p in ("epishus", "sessions", "quotas"):
         assert f"{prefix}/{p}/{{name}}/status" in paths
+    assert f"{prefix}/admin/read-model" in paths
 
 
 def test_openapi_components_problem():

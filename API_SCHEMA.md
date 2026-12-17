@@ -135,6 +135,9 @@ Admission-denied requests are audited; no secret values are logged.
 - Routes: `/healthz`, `/openapi.json`, `/metrics`,
   `/apis/nemeq.io/v1alpha1/{zis,sus,epishus,sessions,grants,quotas,models}`,
   `/{name}`, and `/{name}/status` for `epishus|sessions|quotas`.
+- `GET /apis/nemeq.io/v1alpha1/admin/read-model` — admin-only read-only read-model:
+  apiserver `Quota` policies plus Hisabu usage from SQLite (`NEMEQ_HISABU_DB`).
+  Requires a global `role=admin` grant; non-admin is `403`, no mutations.
 - `?watch=1&fromRev=N&limit=L` (alias `from_rev`) returns
   `{"items":[...],"metadata":{"nextRev","fromRev","limit"}}` with
   `{type,rev,object}`; DELETED carries `object=null`.

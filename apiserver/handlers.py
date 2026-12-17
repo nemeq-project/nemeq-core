@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -56,6 +58,8 @@ class Api:
         lease_root: str | Path | None = None,
         session_limits: SessionLimitStore | None = None,
         tools_provider: Any = None,
+        hisabu_db: str | Path | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.store = store
         self.grants_provider = grants_provider
@@ -63,6 +67,8 @@ class Api:
         self.lease_root = Path(lease_root) if lease_root else self.staging_root
         self.session_limits = session_limits
         self.tools_provider = tools_provider
+        self.hisabu_db = Path(hisabu_db) if hisabu_db else None
+        self._clock = clock or time.time
         self._lease_ctl: LeaseController | None = None
         self._deny_seq: int = 0
 
@@ -198,6 +204,17 @@ class Api:
             except SkillError:
                 return None
         return catalog
+
+    def read_model(self, actor: str = "") -> dict:
+        """Admin-only read-model: apiserver quotas + Hisabu usage (read-only)."""
+        actor = require_actor(actor)
+        from .readmodel import build_admin_read_model, is_global_admin
+        if not is_global_admin(self._grants(), actor):
+            raise Problem(403, "Forbidden", "admin role required")
+        items = self.store.list("quotas/")[0]
+        return build_admin_read_model(
+            items, hisabu_db=self.hisabu_db, now=float(self._clock()),
+        )
 
     def get(self, plural: str, name: str, actor: str = "") -> dict:
         """Прочитать объект с проверкой scope."""

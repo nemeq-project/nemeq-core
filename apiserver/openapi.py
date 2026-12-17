@@ -142,5 +142,17 @@ def build_openapi() -> dict[str, Any]:
                 "put": _method_item(kind, "status", f"replaceStatus{kind}",
                                     f"Replace status of {kind}")
             }
+    paths[f"{PREFIX}/admin/read-model"] = {
+        "get": {
+            "summary": "Admin read-model: quotas and Hisabu usage (read-only)",
+            "operationId": "getAdminReadModel",
+            "responses": {
+                "200": {"description": "OK", "content": {
+                    "application/json": {"schema": {"type": "object"}}
+                }},
+                **ERROR_RESPONSES,
+            },
+        }
+    }
     return {"openapi": "3.0.3", "info": {"title": "Nemeq API", "version": "v1alpha1"},
             "paths": paths, "components": _components()}

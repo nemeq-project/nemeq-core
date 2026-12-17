@@ -150,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         staging_root=staging_root,
         lease_root=lease_root,
         session_limits=SessionLimitStore(limit=session_limit),
+        hisabu_db=os.environ.get("NEMEQ_HISABU_DB"),
     )
     identity, status = identity_snapshot()
     bff_auth = None
