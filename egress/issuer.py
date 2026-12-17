@@ -13,7 +13,7 @@ from collections.abc import Callable
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .qatum import MAX_TTL_S, QatumError, issue_qatum
+from .qatum import MAX_SCOPE_LEN, MAX_TTL_S, SCOPE, QatumError, issue_qatum
 
 __all__ = ["IssuerError", "QatumIssuer", "issue_for_request", "load_private_key"]
 
@@ -46,6 +46,11 @@ def _valid_jti(v: object) -> bool:
 
 def _valid_epoch(v: object) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _valid_scope(v: object) -> bool:
+    return (isinstance(v, str) and bool(v) and len(v) <= MAX_SCOPE_LEN
+            and not any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in v))
 
 
 def _validated_ttl(v: object) -> float:
@@ -118,6 +123,7 @@ class QatumIssuer:
         clock: Callable[[], float] = time.time,
         ttl_s: float = 300.0,
         jti_factory: Callable[[], str] | None = None,
+        scope: str = SCOPE,
     ) -> None:
         if not isinstance(private_key, Ed25519PrivateKey):
             raise IssuerError("invalid_config", "private_key must be Ed25519")
@@ -132,12 +138,15 @@ class QatumIssuer:
             jti_factory = _default_jti
         elif not callable(jti_factory):
             raise IssuerError("invalid_config", "jti_factory must be callable")
+        if not _valid_scope(scope):
+            raise IssuerError("invalid_config", "scope must be a non-empty token")
         self._private_key = private_key
         self.audience = audience
         self.current_epoch = current_epoch
         self.clock = clock
         self.ttl_s = ttl
         self.jti_factory = jti_factory
+        self.scope = scope
 
     def __repr__(self) -> str:
         return f"QatumIssuer(audience={self.audience!r}, ttl_s={self.ttl_s!r})"
@@ -199,6 +208,7 @@ class QatumIssuer:
                 origin=origin,
                 path=path,
                 now=now_eff,
+                scope=self.scope,
             )
         except QatumError as exc:
             raise IssuerError(exc.code, getattr(exc, "detail", "")) from None

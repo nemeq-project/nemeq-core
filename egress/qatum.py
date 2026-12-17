@@ -25,7 +25,9 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 SCOPE = "web:fetch"
+BROWSER_SCOPE = "web.browser.fetch"
 MAX_TTL_S = 3600.0
+MAX_SCOPE_LEN = 128
 MAX_JTI_LEN = 128
 
 
@@ -162,7 +164,7 @@ def _claims(payload: dict) -> QatumClaims:
 
 def issue_qatum(private_key: Ed25519PrivateKey, *, epishu_id: str, incarnation_epoch: int,
                 aud: str, exp: float, jti: str, method: str, origin: str,
-                path: str, now: float | None = None) -> str:
+                path: str, now: float | None = None, scope: str = SCOPE) -> str:
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         raise QatumError("bad_exp")
     exp = float(exp)
@@ -183,9 +185,12 @@ def issue_qatum(private_key: Ed25519PrivateKey, *, epishu_id: str, incarnation_e
     if str(method).upper() not in ("GET", "HEAD"):
         raise QatumError("bad_method")
     origin = canonical_origin(origin)
+    if (not isinstance(scope, str) or not scope or len(scope) > MAX_SCOPE_LEN
+            or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in scope)):
+        raise QatumError("bad_scope")
     payload = {
         "epishu_id": epishu_id, "incarnation_epoch": incarnation_epoch, "aud": aud,
-        "exp": exp, "jti": jti, "scope": SCOPE, "method": method.upper(),
+        "exp": exp, "jti": jti, "scope": scope, "method": method.upper(),
         "origin": origin, "request_hash": request_hash(method, origin, path),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -278,12 +283,14 @@ class QatumVerifier:
     def __init__(self, public_key: Ed25519PublicKey, *, audience: str,
                  current_epoch: Callable[[str], int],
                  registry: JtiRegistry, revoked_jti: set[str] | None = None,
+                 scope: str = SCOPE,
                  clock: Callable[[], float] = time.time) -> None:
         self.public_key = public_key
         self.audience = audience
         self.current_epoch = current_epoch
         self.registry = registry
         self.revoked_jti = set(revoked_jti or ())
+        self.scope = scope
         self.clock = clock
 
     def verify(self, token: str, *, epishu_id: str, method: str, origin: str,
@@ -309,7 +316,7 @@ class QatumVerifier:
             raise QatumError("expired")
         if claims.exp - now > MAX_TTL_S:
             raise QatumError("ttl_too_long")
-        if claims.scope != SCOPE or claims.method != method.upper():
+        if claims.scope != self.scope or claims.method != method.upper():
             raise QatumError("bad_scope")
         canon_origin = canonical_origin(origin)
         canon_path = canonical_path(path)

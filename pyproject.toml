@@ -17,9 +17,10 @@ classifiers = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5"]
 yaml = ["pyyaml>=6"]
+browser = ["playwright>=1.50"]
 
 [tool.setuptools]
-packages = ["apiserver", "nqctl", "massaru", "kernel", "agents", "idu", "himem", "egress", "subur", "hisabu"]
+packages = ["apiserver", "nqctl", "massaru", "kernel", "agents", "idu", "himem", "egress", "subur", "hisabu", "browserd"]
 
 [tool.pytest.ini_options]
 testpaths = ["kernel", "agents", "tests"]
