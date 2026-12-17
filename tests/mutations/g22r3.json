@@ -1,0 +1,93 @@
+[
+  {
+    "name": "G22R3-M1_qatum_escalation_not_rejected",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_qatum_is_parent_and_allowlist_intersection",
+    "old": "            extra = sorted(requested - ceiling)\n            if extra:\n                raise WorkerRightsError(\n                    \"qatum exceeds parent qatum or task allowlist: \"\n                    + \",\".join(extra)\n                )",
+    "new": "            extra = sorted(requested - ceiling)\n            if False:\n                raise WorkerRightsError(\n                    \"qatum exceeds parent qatum or task allowlist: \"\n                    + \",\".join(extra)\n                )"
+  },
+  {
+    "name": "G22R3-M2_forbidden_explicit_capability_not_rejected",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_qatum_is_parent_and_allowlist_intersection",
+    "old": "            forbidden = sorted(requested & FORBIDDEN_CAPABILITIES)\n            if forbidden:\n                raise ForbiddenCapability(\n                    \"worker qatum contains forbidden capabilities: \"\n                    + \",\".join(forbidden)\n                )",
+    "new": "            forbidden = sorted(requested & FORBIDDEN_CAPABILITIES)\n            if False:\n                raise ForbiddenCapability(\n                    \"worker qatum contains forbidden capabilities: \"\n                    + \",\".join(forbidden)\n                )"
+  },
+  {
+    "name": "G22R3-M3_persona_context_key_not_rejected",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_context_persona_fields_are_rejected",
+    "old": "                if lowered in FORBIDDEN_CONTEXT_KEYS or lowered.startswith(\"zikru\"):\n                    raise ForbiddenWorkerField(",
+    "new": "                if False:\n                    raise ForbiddenWorkerField("
+  },
+  {
+    "name": "G22R3-M4_worker_limit_not_enforced",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_worker_limit_four_and_release_after_reap",
+    "old": "            if active >= self.max_workers_per_parent:\n                raise WorkerLimitExceeded(",
+    "new": "            if False:\n                raise WorkerLimitExceeded("
+  },
+  {
+    "name": "G22R3-M5_default_limit_is_five",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_worker_limit_four_and_release_after_reap",
+    "old": "DEFAULT_MAX_WORKERS_PER_PARENT = 4",
+    "new": "DEFAULT_MAX_WORKERS_PER_PARENT = 5"
+  },
+  {
+    "name": "G22R3-M6_ttl_ignored_by_sweep",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_sweep_ttl_orphans_worker",
+    "old": "                if worker[\"state\"] in ACTIVE_STATES\n                and (\n                    worker[\"expires_at\"] <= moment\n                    or worker[\"parent_epishu\"] in self._lost_parents\n                )",
+    "new": "                if worker[\"state\"] in ACTIVE_STATES\n                and (\n                    False\n                    or worker[\"parent_epishu\"] in self._lost_parents\n                )"
+  },
+  {
+    "name": "G22R3-M7_parent_lost_ignored_by_sweep",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_parent_lost_orphans_and_blocks_new_spawn",
+    "old": "                    worker[\"expires_at\"] <= moment\n                    or worker[\"parent_epishu\"] in self._lost_parents",
+    "new": "                    worker[\"expires_at\"] <= moment\n                    or False"
+  },
+  {
+    "name": "G22R3-M8_cancel_does_not_enter_cancelling",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_cancel_is_idempotent_and_blocks_completion",
+    "old": "            worker[\"state\"] = \"cancelling\"\n            worker[\"reason\"] = reason",
+    "new": "            worker[\"state\"] = \"running\"\n            worker[\"reason\"] = reason"
+  },
+  {
+    "name": "G22R3-M9_child_env_inherits_parent_secrets",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_spawn_context_env_scratch_and_claim",
+    "old": "        env: dict[str, str] = {\n            \"PATH\": os.environ.get(\"PATH\", \"/usr/bin:/bin\")\n        }",
+    "new": "        env: dict[str, str] = dict(os.environ)"
+  },
+  {
+    "name": "G22R3-M10_completed_budget_not_committed",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_budget_reserve_commit_and_abort",
+    "old": "                if terminal == \"completed\" or usage is not None:\n                    self.hisabu.commit(",
+    "new": "                if False:\n                    self.hisabu.commit("
+  },
+  {
+    "name": "G22R3-M11_claim_sources_requirement_removed",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_validate_claim_rejects",
+    "old": "    if status == \"completed\" and not sources:\n        raise WorkerContractError(\"completed result requires non-empty sources\")",
+    "new": "    if False:\n        raise WorkerContractError(\"completed result requires non-empty sources\")"
+  },
+  {
+    "name": "G22R3-M12_forbidden_caps_not_filtered_by_default",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_spawn_context_env_scratch_and_claim",
+    "old": "            effective = ceiling - FORBIDDEN_CAPABILITIES",
+    "new": "            effective = ceiling"
+  },
+  {
+    "name": "G22R3-M13_unsafe_identifier_not_rejected",
+    "file": "subur/worker.py",
+    "test": "tests/test_g22_r3_worker.py::test_unsafe_identifiers_are_rejected",
+    "old": "def _safe_id(value: Any, label: str) -> str:\n    if not isinstance(value, str) or not _SAFE_ID.fullmatch(value):",
+    "new": "def _safe_id(value: Any, label: str) -> str:\n    if False:"
+  }
+]
