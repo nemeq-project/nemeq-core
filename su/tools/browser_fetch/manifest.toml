@@ -1,0 +1,31 @@
+schema_version = 1
+name = "browser_fetch"
+capability = "web.browser.fetch"
+qatum_scope = "web.browser.fetch"
+endpoint = "unix:///run/nemeq/browserd.sock"
+endpoint_class = "subur.browser.worker"
+read_only = true
+methods = ["GET"]
+description = "JS-рендеринг страницы через Subur browser worker; v1 только GET, egress через прокси/Babu"
+
+[args_schema]
+type = "object"
+additionalProperties = false
+required = ["url"]
+
+[args_schema.properties.url]
+type = "string"
+format = "uri"
+pattern = "^https://[^?#@]+$"
+
+[limits]
+max_bytes = 1048576
+timeout_s = 15.0
+max_zip_members = 64
+max_zip_uncompressed_bytes = 4194304
+
+[egress]
+mode = "proxy"
+proxy = "babu"
+direct = false
+journal = "egress-ledger"

@@ -1,0 +1,86 @@
+[
+  {
+    "name": "G22R2-M1_forbidden_origin_allowed",
+    "file": "browserd/guard.py",
+    "old": "        if not decision.allowed:\n            self._deny(",
+    "new": "        if False:\n            self._deny(",
+    "test": "tests/browserd/test_guard.py::test_forbidden_origin_denied_before_dns"
+  },
+  {
+    "name": "G22R2-M2_dns_filter_bypassed",
+    "file": "browserd/guard.py",
+    "old": "            addresses = resolve_public(\n                target.host,\n                dns=self.dns,\n                extra_deny=self.extra_deny,\n                timeout_s=self.dns_timeout_s,\n                executor=self.executor,\n            )",
+    "new": "            addresses = [\"93.184.216.34\"]",
+    "test": "tests/browserd/test_guard.py::test_ssrf_after_dns_is_denied"
+  },
+  {
+    "name": "G22R2-M3_ssrf_code_becomes_dns_error",
+    "file": "browserd/guard.py",
+    "old": "            if exc.code in _SSRF_CODES:\n                raise BrowserError(\"ssrf_denied\", exc.code, http_status=403) from exc",
+    "new": "            if False:\n                raise BrowserError(\"ssrf_denied\", exc.code, http_status=403) from exc",
+    "test": "tests/browserd/test_guard.py::test_dns_rebinding_a_public_then_private_denied"
+  },
+  {
+    "name": "G22R2-M4_read_only_method_bypassed",
+    "file": "browserd/guard.py",
+    "old": "    m = str(value or \"GET\").upper()",
+    "new": "    m = \"GET\"",
+    "test": "tests/browserd/test_guard.py::test_read_only_rejects_post_before_any_dns"
+  },
+  {
+    "name": "G22R2-M5_ledger_allow_fail_open",
+    "file": "browserd/guard.py",
+    "old": "            if decision == \"allow\":\n                raise BrowserError(\"ledger_unavailable\",",
+    "new": "            if False:\n                raise BrowserError(\"ledger_unavailable\",",
+    "test": "tests/browserd/test_guard.py::test_ledger_failure_fails_closed_for_allow"
+  },
+  {
+    "name": "G22R2-M6_captcha_widgets_ignored",
+    "file": "browserd/content.py",
+    "old": "    if any(marker in lowered for marker in _CAPTCHA_WIDGETS):\n        return True",
+    "new": "    if False:\n        return True",
+    "test": "tests/browserd/test_content.py::test_captcha_markers_detected"
+  },
+  {
+    "name": "G22R2-M7_zip_member_limit_ignored",
+    "file": "browserd/content.py",
+    "old": "        if len(infos) > max_members:\n            raise BrowserError(\"untrusted_content\", \"too many zip members\")",
+    "new": "        if False:\n            raise BrowserError(\"untrusted_content\", \"too many zip members\")",
+    "test": "tests/browserd/test_content.py::test_zip_limits_members_uncompressed_and_traversal"
+  },
+  {
+    "name": "G22R2-M8_size_cap_not_applied",
+    "file": "browserd/content.py",
+    "old": "    return raw[:max_bytes], True",
+    "new": "    return raw, True",
+    "test": "tests/browserd/test_content.py::test_cap_body_truncates_and_validates_limit"
+  },
+  {
+    "name": "G22R2-M9_manifest_read_only_not_enforced",
+    "file": "browserd/manifest.py",
+    "old": "    if data.get(\"read_only\") is not True:",
+    "new": "    if False:",
+    "test": "tests/browserd/test_manifest.py::test_manifest_security_fields_rejected"
+  },
+  {
+    "name": "G22R2-M10_proxy_connects_to_hostname_not_pinned_ip",
+    "file": "browserd/proxy.py",
+    "old": "                    destination.ip, port, CONNECT_TIMEOUT_S,",
+    "new": "                    destination.host, port, CONNECT_TIMEOUT_S,",
+    "test": "tests/browserd/test_proxy.py::test_guard_receives_ip_not_hostname_from_connector"
+  },
+  {
+    "name": "G22R2-M11_worker_qatum_required_bypassed",
+    "file": "browserd/worker.py",
+    "old": "        if not isinstance(qatum, str) or not qatum:",
+    "new": "        if False:",
+    "test": "tests/browserd/test_worker.py::test_qatum_required_before_starting_browser"
+  },
+  {
+    "name": "G22R2-M12_qatum_scope_not_checked",
+    "file": "egress/qatum.py",
+    "old": "        if claims.scope != self.scope or claims.method != method.upper():",
+    "new": "        if claims.method != method.upper():",
+    "test": "tests/egress/test_qatum_scope.py::test_web_fetch_scope_rejected_by_browser_verifier"
+  }
+]
