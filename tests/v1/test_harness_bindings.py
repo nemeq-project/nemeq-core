@@ -466,3 +466,61 @@ def test_epoch_lock_blocks_second_process(tmp_path):
     first.join(5)
     second.join(5)
     assert waited >= 0.4, f"second process did not wait on flock: {waited:.2f}s"
+
+
+def test_crash_between_attach_bump_and_save_recovers(tmp_path, monkeypatch):
+    """Crash attach: journal + bump, сбой _save — следующий attach завершает операцию."""
+    from massaru.bindings import BindingRegistry
+
+    reg = BindingRegistry(tmp_path)
+    b1 = reg.attach(epishu_id="ep-c1", awilu_slug="awilu-c1", harness="opencode",
+                    host="host-a", session_id="s1")
+    reg.detach(epishu_id="ep-c1", incarnation_id=b1.incarnation_id)  # sleep -> разрешён новый attach
+    fail = {"on": True}
+    orig_save = reg._save
+
+    def flaky(bindings):
+        if fail["on"]:
+            raise OSError("simulated crash after bump")
+        return orig_save(bindings)
+
+    monkeypatch.setattr(reg, "_save", flaky)
+    with pytest.raises(OSError):
+        reg.attach(epishu_id="ep-c1", awilu_slug="awilu-c1", harness="opencode",
+                   host="host-b", session_id="s2")
+    fail["on"] = False
+    # recovery доводит прерванный attach (host-b), затем повторный attach к тому же host
+    b2 = reg.attach(epishu_id="ep-c1", awilu_slug="awilu-c1", harness="opencode",
+                    host="host-b", session_id="s2")
+    assert b2.status == "active" and b2.host == "host-b"
+    assert b2.generation == b1.generation + 1
+    assert b2.epoch == reg.epoch_store.current_epoch("ep-c1")
+
+
+def test_crash_between_revoke_bump_and_save_finishes_revoke(tmp_path, monkeypatch):
+    """Crash revoke: следующий attach отклонён (отзыв завершён), старый incarnation fenced."""
+    from massaru.bindings import BindingRegistry, BindingRevoked
+
+    reg = BindingRegistry(tmp_path)
+    b1 = reg.attach(epishu_id="ep-c2", awilu_slug="awilu-c2", harness="opencode",
+                    host="host-a", session_id="s1")
+    fail = {"on": True}
+    orig_save = reg._save
+
+    def flaky(bindings):
+        if fail["on"]:
+            raise OSError("simulated crash after bump")
+        return orig_save(bindings)
+
+    monkeypatch.setattr(reg, "_save", flaky)
+    with pytest.raises(OSError):
+        reg.revoke(epishu_id="ep-c2")
+    fail["on"] = False
+    with pytest.raises(BindingRevoked):
+        reg.attach(epishu_id="ep-c2", awilu_slug="awilu-c2", harness="opencode",
+                   host="host-a", session_id="s2")
+    # старый incarnation fenced: heartbeat со старым epoch/incarnation отклонён
+    with pytest.raises(Exception):
+        reg.heartbeat(epishu_id="ep-c2", incarnation_id=b1.incarnation_id,
+                      epoch=b1.epoch)
+    assert reg.get("ep-c2").status == "revoked"

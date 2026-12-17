@@ -215,6 +215,89 @@ class BindingRegistry:
         except OSError:
             pass
 
+    @property
+    def _journal_path(self) -> Path:
+        return self._base_dir / "harness-bindings.journal.json"
+
+    def _write_journal(self, payload: dict) -> None:
+        text = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+        self._base_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix=".journal-", dir=str(self._base_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, self._journal_path)
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    def _clear_journal(self) -> None:
+        try:
+            self._journal_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise BindError("corrupt", "cannot remove bindings journal") from exc
+
+    def _recover(self, bindings: dict[str, HarnessBinding]) -> None:
+        """Завершить прерванную операцию (attach/revoke) по journal (crash-recovery).
+
+        Вызывается только под flock. Journal пишется ДО bump эпохи; если эпоха
+        уже поднята до journal.epoch — операция завершается (attach: записать
+        binding; revoke: выставить revoked), иначе journal просто удаляется.
+        """
+        try:
+            raw = self._journal_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except (OSError, UnicodeDecodeError) as exc:
+            raise BindError("corrupt", "unreadable bindings journal") from exc
+        try:
+            journal = json.loads(raw)
+        except ValueError as exc:
+            raise BindError("corrupt", "bad bindings journal json") from exc
+        if not isinstance(journal, dict):
+            raise BindError("corrupt", "bindings journal is not an object")
+        action = journal.get("action")
+        epishu_id = journal.get("epishu_id")
+        target_epoch = journal.get("epoch")
+        if action not in ("attach", "revoke") or not isinstance(epishu_id, str):
+            raise BindError("corrupt", "bad bindings journal payload")
+        if isinstance(target_epoch, bool) or not isinstance(target_epoch, int):
+            raise BindError("corrupt", "bad journal epoch")
+        current = self.epoch_store.current_epoch(epishu_id)
+        if current < target_epoch:
+            # bump не прошёл — операция не применялась
+            self._clear_journal()
+            return
+        if current > target_epoch:
+            raise BindError("corrupt", "journal epoch is behind current epoch")
+        if action == "revoke":
+            binding = bindings.get(epishu_id)
+            if binding is None:
+                self._clear_journal()
+                return
+            bindings[epishu_id] = replace(
+                binding, status="revoked", last_seen=self.clock(), epoch=current
+            )
+            self._save(bindings)
+            self._clear_journal()
+            return
+        raw_binding = journal.get("binding")
+        try:
+            binding = _binding_from_dict(raw_binding)
+        except BindError:
+            raise
+        binding = replace(binding, epoch=current)
+        bindings[binding.epishu_id] = binding
+        self._save(bindings)
+        self._clear_journal()
+
     # -- внутренние переходы ---------------------------------------------
 
     def _touch(
@@ -250,6 +333,7 @@ class BindingRegistry:
         _require_text(host, "host")
         with self._locked():
             bindings = self._load()
+            self._recover(bindings)
             prev = bindings.get(epishu_id)
             active_for_zi = [
                 item
@@ -282,9 +366,10 @@ class BindingRegistry:
                     )
             now = self.clock()
             incarnation_id = uuid.uuid4().hex
+            expected_epoch = self.epoch_store.current_epoch(epishu_id)
             epoch = self.epoch_store.bump(
                 epishu_id,
-                expected=self.epoch_store.current_epoch(epishu_id),
+                expected=expected_epoch,
                 incarnation_id=incarnation_id,
             ).epoch
             binding = HarnessBinding(
@@ -303,8 +388,13 @@ class BindingRegistry:
                 epoch=int(epoch),
             )
             del epoch  # авторитетность эпохи — только в EpochStore (binding хранит снимок для recovery)
+            self._write_journal({
+                "action": "attach", "epishu_id": epishu_id,
+                "epoch": binding.epoch, "binding": asdict(binding),
+            })
             bindings[epishu_id] = binding
             self._save(bindings)
+            self._clear_journal()
             return binding
 
     def reconnect(
@@ -320,6 +410,7 @@ class BindingRegistry:
         _require_text(host, "host")
         with self._locked():
             bindings = self._load()
+            self._recover(bindings)
             binding = bindings.get(epishu_id)
             if binding is None:
                 raise BindingNotFound("not_found", f"no binding for {epishu_id!r}")
@@ -345,6 +436,7 @@ class BindingRegistry:
         safe_epishu_id(epishu_id)
         with self._locked():
             bindings = self._load()
+            self._recover(bindings)
             binding = bindings.get(epishu_id)
             if binding is None:
                 raise BindingNotFound("not_found", f"no binding for {epishu_id!r}")
@@ -366,6 +458,7 @@ class BindingRegistry:
         safe_epishu_id(epishu_id)
         with self._locked():
             bindings = self._load()
+            self._recover(bindings)
             binding = bindings.get(epishu_id)
             if binding is None:
                 raise BindingNotFound("not_found", f"no binding for {epishu_id!r}")
@@ -383,17 +476,23 @@ class BindingRegistry:
         safe_epishu_id(epishu_id)
         with self._locked():
             bindings = self._load()
+            self._recover(bindings)
             binding = bindings.get(epishu_id)
             if binding is None:
                 raise BindingNotFound("not_found", f"no binding for {epishu_id!r}")
-            updated = replace(binding, status="revoked", last_seen=self.clock())
-            self.epoch_store.bump(
+            expected_epoch = self.epoch_store.current_epoch(epishu_id)
+            epoch = self.epoch_store.bump(
                 epishu_id,
-                expected=self.epoch_store.current_epoch(epishu_id),
+                expected=expected_epoch,
                 incarnation_id=binding.incarnation_id,
-            )
+            ).epoch
+            updated = replace(binding, status="revoked", last_seen=self.clock(),
+                              epoch=int(epoch))
+            self._write_journal({"action": "revoke", "epishu_id": epishu_id,
+                                 "epoch": updated.epoch})
             bindings[epishu_id] = updated
             self._save(bindings)
+            self._clear_journal()
             return updated
 
     def expire(self) -> list[HarnessBinding]:
@@ -401,6 +500,7 @@ class BindingRegistry:
         ttl = float(self.lease_ttl_s) * int(self.lease_misses)
         with self._locked():
             bindings = self._load()
+            self._recover(bindings)
             expired: list[HarnessBinding] = []
             for key, binding in sorted(bindings.items()):
                 if binding.status != "active":
