@@ -83,6 +83,10 @@ def validate_spec(kind: str, spec: object) -> dict[str, Any]:
         raise Reject(422, "Invalid", "spec must be object")
 
     result: dict[str, Any] = {}
+    if kind in ("Zi", "Su"):
+        manifest = spec.get("manifest")
+        if manifest is not None and not isinstance(manifest, dict):
+            raise Reject(422, "Invalid", "spec.manifest must be object")
     required = REQUIRED_SPEC.get(kind, ())
 
     for field in required:

@@ -17,6 +17,7 @@ from .resources import RESOURCES, STATUS_SUBRESOURCE, key_for, Reject
 from .envelope import to_envelope, from_envelope, to_list, status_envelope
 from .admission import admit
 from .rbac import scope_for
+from .skills import SkillError, normalize_tool_catalog
 from .authz import (
     STATUS_VERB,
     allows_collection,
@@ -54,12 +55,14 @@ class Api:
         staging_root: str | Path | None = None,
         lease_root: str | Path | None = None,
         session_limits: SessionLimitStore | None = None,
+        tools_provider: Any = None,
     ) -> None:
         self.store = store
         self.grants_provider = grants_provider
         self.staging_root = Path(staging_root) if staging_root else None
         self.lease_root = Path(lease_root) if lease_root else self.staging_root
         self.session_limits = session_limits
+        self.tools_provider = tools_provider
         self._lease_ctl: LeaseController | None = None
         self._deny_seq: int = 0
 
@@ -166,6 +169,36 @@ class Api:
         except (TypeError, KeyError):
             return []
 
+    def _tools(self) -> dict[str, str] | None:
+        """Каталог инструментов (name -> qatum) для admission навыков.
+
+        Источник — манифесты Su в store: `spec.manifest.tools`.  Явный
+        провайдер (например, runtime/установщик) имеет приоритет.  Любой
+        битый реестр — None (fail-closed), а не «пустой инструмент».
+        """
+        if self.tools_provider is not None:
+            try:
+                return self.tools_provider()
+            except (TypeError, KeyError):
+                return None
+        try:
+            items, _ = self.store.list("sus/")
+        except (AttributeError, TypeError, KeyError):
+            return None
+        catalog: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            spec = item.get("spec")
+            manifest = spec.get("manifest") if isinstance(spec, dict) else None
+            if not isinstance(manifest, dict) or "tools" not in manifest:
+                continue
+            try:
+                catalog.update(normalize_tool_catalog(manifest["tools"]))
+            except SkillError:
+                return None
+        return catalog
+
     def get(self, plural: str, name: str, actor: str = "") -> dict:
         """Прочитать объект с проверкой scope."""
         actor = require_actor(actor)
@@ -203,7 +236,7 @@ class Api:
         validated = from_envelope(kind, body)
         name = validated["name"]
         decision = admit(kind, body, verb="create", grants=self._grants(),
-                         quotas=[], actor=actor)
+                         quotas=[], actor=actor, tools=self._tools())
         if not decision.allowed:
             self.audit_deny(plural, name, "create", actor, decision.status,
                             decision.reason, decision.detail)
@@ -274,7 +307,7 @@ class Api:
                             "not visible", redacted=True)
             raise Problem(403, "Forbidden", f"{kind}/{name} not visible")
         decision = admit(kind, body, verb="update", grants=self._grants(),
-                         quotas=[], actor=actor, prev=old)
+                         quotas=[], actor=actor, prev=old, tools=self._tools())
         if not decision.allowed:
             self.audit_deny(plural, name, "update", actor, decision.status,
                             decision.reason, decision.detail)
