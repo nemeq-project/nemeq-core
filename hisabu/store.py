@@ -45,6 +45,7 @@ from .model import (
     Usage,
     UsageSummary,
     decode_scope_chain,
+    encode_scope_chain,
     validate_scope_chain,
 )
 
@@ -87,7 +88,10 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
 def _validate_finite(name: str, value: Any, *, error: type[Exception]) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise error(f"{name} must be a finite number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise error(f"{name} must be a finite number") from None
     if not math.isfinite(number):
         raise error(f"{name} must be a finite number")
     return number
@@ -552,7 +556,16 @@ class Hisabu:
                 (call_id, attempt_id),
             ).fetchone()
             if existing is not None:
-                return self._row_to_reservation(existing)
+                saved = self._row_to_reservation(existing)
+                # Повтор с той же парой (call_id, attempt_id) должен совпадать по
+                # параметрам: иначе это конфликт (нельзя обойти квоту, подменив
+                # estimate/scope и получив прежний резерв).
+                if saved.estimated_tokens != estimated_tokens or encode_scope_chain(saved.scope_chain) != encode_scope_chain(chain):
+                    raise ReservationConflict(
+                        saved.reservation_id,
+                        "reserve parameters mismatch for (call_id, attempt_id)",
+                    )
+                return saved
 
             if self._policies is None:
                 raise PolicyMissing(None)

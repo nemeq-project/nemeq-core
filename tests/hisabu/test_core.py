@@ -113,8 +113,10 @@ def test_reserve_commit_ledger_and_usage(tmp_path, clock):
     assert row["outcome"] == "ok"
 
     # Ретрай reserve/commit не создаёт второй резерв и вторую строку ledger.
+    with pytest.raises(ReservationConflict):
+        h.reserve(call_id="req-1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=999)
     again = h.reserve(
-        call_id="req-1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=999
+        call_id="req-1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=100
     )
     assert again.reservation_id == reservation.reservation_id
     assert again.state == "committed"
@@ -152,7 +154,9 @@ def test_idempotent_attempt_and_new_attempt(tmp_path, clock):
     assert h.usage(AGENT).requests == 1
     assert h.usage(AGENT).reserved_requests == 1
     assert h.usage(AGENT).reserved_tokens == 50
-    again = h.reserve(call_id="same", attempt_id=0, scope_chain=SHORT_CHAIN, estimated_tokens=1)
+    with pytest.raises(ReservationConflict):
+        h.reserve(call_id="same", attempt_id=0, scope_chain=SHORT_CHAIN, estimated_tokens=1)
+    again = h.reserve(call_id="same", attempt_id=0, scope_chain=SHORT_CHAIN, estimated_tokens=100)
     assert again.reservation_id == first.reservation_id
     assert again.state == "committed"
 
@@ -749,3 +753,35 @@ def test_two_instances_share_one_ledger(tmp_path, clock):
     assert h1.usage(AGENT).requests == 2
     assert h1.usage(AGENT).total_tokens == 15
     assert len(_ledger_rows(h1)) == 2
+
+
+def test_reserve_same_key_different_params_is_conflict(tmp_path):
+    """Повтор (call_id, attempt_id) с другим estimated_tokens/scope_chain — конфликт, не обход квоты."""
+    clock = Clock()
+    h = make_hisabu(tmp_path, clock=clock)
+    first = h.reserve(call_id="c-1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=100)
+    # тот же ключ и те же параметры — идемпотентно
+    again = h.reserve(call_id="c-1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=100)
+    assert again.reservation_id == first.reservation_id
+    with pytest.raises(ReservationConflict) as exc:
+        h.reserve(call_id="c-1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=10)
+    assert exc.value.reservation_id == first.reservation_id
+    with pytest.raises(ReservationConflict):
+        h.reserve(call_id="c-1", attempt_id=0, scope_chain=SHORT_CHAIN, estimated_tokens=100)
+    # новый attempt_id — новая платная попытка (резерв создаётся)
+    nxt = h.reserve(call_id="c-1", attempt_id=1, scope_chain=CHAIN, estimated_tokens=100)
+    assert nxt.reservation_id != first.reservation_id
+
+
+def test_huge_int_values_raise_hisabu_errors_not_overflow(tmp_path):
+    """Огромные int (10**10000) в ttl/часах/cost не роняют OverflowError."""
+    clock = Clock()
+    h = make_hisabu(tmp_path, clock=clock)
+    huge = 10 ** 10000
+    with pytest.raises(InvalidConfig):
+        h.reserve(call_id="c-h1", attempt_id=0, scope_chain=CHAIN, estimated_tokens=10, ttl_s=huge)
+    with pytest.raises(InvalidUsage):
+        Usage(cost=huge)
+    bad_clock = Hisabu(tmp_path / "badclock.sqlite", policies=make_policies(), clock=lambda: huge)
+    with pytest.raises(InvalidConfig):
+        bad_clock.reserve(call_id="c-h2", attempt_id=0, scope_chain=CHAIN, estimated_tokens=10)
