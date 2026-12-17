@@ -54,6 +54,7 @@ def _code_for(exc: BaseException) -> int:
 
 
 _REQUIRED = {
+    "digest": (),
     "attach": ("epishu_id", "awilu_slug", "harness", "host"),
     "reconnect": ("epishu_id", "harness", "host"),
     "heartbeat": ("epishu_id", "incarnation_id", "epoch"),
@@ -70,6 +71,18 @@ def run_cli_awilu(state_root: str | Path | None = None, **kwargs: Any) -> tuple[
     action = str(kwargs.get("awilu_action") or "")
     if action not in _REQUIRED:
         return EXIT_INPUT, {"title": "InvalidInput", "detail": f"unknown action: {action}"}
+    if action == "digest":
+        path = kwargs.get("package_path")
+        if not isinstance(path, str) or not path:
+            return EXIT_INPUT, {"title": "InvalidInput", "detail": "package directory required"}
+        try:
+            manifest = json.loads((Path(path) / "manifest.json").read_text(encoding="utf-8"))
+            from massaru.awilu_package import load_package
+            digest, validated = load_package(manifest, Path(path))
+            return EXIT_OK, {"id": validated["id"], "digest": digest,
+                             "display_name": validated.get("display_name", "")}
+        except Exception as exc:  # noqa: BLE001 - local CLI error
+            return EXIT_INPUT, {"title": "InvalidInput", "detail": str(exc)}
     missing = [name for name in _REQUIRED[action]
                if kwargs.get(name) is None or kwargs.get(name) == ""]
     if missing:
@@ -173,6 +186,7 @@ def print_cli_awilu(args: Any) -> int:
         incarnation_id=getattr(args, "incarnation_id", None),
         epoch=getattr(args, "epoch", None),
         status=getattr(args, "status", None),
+        package_path=getattr(args, "path", None),
     )
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return code

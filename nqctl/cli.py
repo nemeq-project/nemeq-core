@@ -42,6 +42,10 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     verify.add_argument("--remote", default=None, help="off-host watermark dir")
     actions.add_parser("snapshot", help="take a state snapshot")
 
+    init = sub.add_parser("init", help="initialize Installation/Kalam resources from /etc/nemeq")
+    init.add_argument("--config-dir", default="/etc/nemeq")
+    init.set_defaults(local_init=True)
+
     health = sub.add_parser("health", help="check apiserver health")
     health.set_defaults(remote_api=True, action="health")
 
@@ -153,7 +157,7 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     awilu.add_argument(
         "awilu_action",
         choices=(
-            "attach", "reconnect", "heartbeat", "detach",
+            "digest", "attach", "reconnect", "heartbeat", "detach",
             "revoke", "expire", "list", "incarnations",
         ),
     )
@@ -167,6 +171,8 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     awilu.add_argument("--incarnation-id", default=None)
     awilu.add_argument("--epoch", type=int, default=None)
     awilu.add_argument("--status", default=None)
+    awilu.add_argument("path", nargs="?", default=None,
+                       help="package directory for digest")
     awilu.set_defaults(local_awilu=True)
     return parser
 
@@ -450,6 +456,13 @@ def main(argv: list[str] | None = None) -> int:
             purge=args.purge,
         )
         print(json.dumps(payload, ensure_ascii=False))
+        return code
+    if getattr(args, "local_init", False):
+        from .init import run_init
+        config = load_config()
+        client = Client(resolve_url(args.api_url, config), resolve_actor(args.actor, config))
+        code, payload = run_init(args.config_dir, client)
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return code
     if getattr(args, "remote_api", False):
         return _remote(args)
