@@ -1,12 +1,12 @@
 # SDD Nemeq v0.4 — среда исполнения Awilu
 
-**Статус:** draft for handoff (v0.1/v0.2: ревью; v0.4 закрывает текстовые остатки ревью v0.3) · **Дата:** 2026-11-23 · **Автор:** Верста
+**Статус:** draft for handoff (v0.1/v0.2: ревью; v0.4 закрывает текстовые остатки ревью v0.3; 2026-12-17: G17-D1b amendment for external harness Tush) · **Дата:** 2026-11-23 (amended 2026-12-17) · **Автор:** Верста
 **Основание:** `02a`, `02b` (ред. 9), `nemeq_token_metrics_v0.1`, ревью Opus/Sonnet/GPT/DeepSeek.
 
 ## 1. Scope и термины
 
 Nemeq — harness/«ОС для агентов»: Libbu (6 примитивов), Subur (service), Awilu (zi+su). В v1 — запуск/сон/смерть, память, права, метрики. Вне v1: маркетплейс, миграция Kalam, группы, embeddings.
-zi/anima — душа-образ; su/body — тело-образ; epishu — агент; Tush — инкарнация; Kalam — инстанс Libbu; qatum — право; paqidutu — handoff; Ug/Zinuntu — смерть тела/анимы; zikru-zi/su — память души/тела.
+zi/anima — душа-образ; su/body — тело-образ; epishu — агент; Tush — инкарнация (тело; вид `body.kind=container|harness`); Kalam — инстанс Libbu; qatum — право; paqidutu — handoff; Ug/Zinuntu — смерть тела/анимы; zikru-zi/su — память души/тела.
 
 ## 2. Зоны (4)
 
@@ -35,15 +35,56 @@ Su без Zi = Subur-«зомби» (без zikru-zi, минимальный qat
 
 `epishu_id` — UUID инстанса; `incarnation_id` — UUID пары; `generation` — счётчик перезапусков; `incarnation_epoch` — монотонный, хранится в `/var/nemeq/state/installation/epochs/<epishu-id>.json` (CAS + fsync). Связь: epishu 1—0..N incarnation 1—0..N generation.
 
+## 5.1. Внешний harness как Tush (G17-D1b, ADR v1.1)
+
+Нормативное дополнение для внешних harness (OpenCode в MVP; DSH/Hermes после V1). Термин
+"harness-awilu" не вводится: внешняя инкарнация остаётся Tush, а harness — её недоверенная
+среда исполнения.
+
+- **body.kind=harness.** Tush описывается URI `harness://<opencode|dsh|hermes>/<host>/<session>`;
+  `instance.toml`/`tush.toml` содержат `body.kind`, `incarnation_id`, `generation`, `epoch_ref`.
+  Для внешнего тела `su` — образ с digest, `manifest.json` инструментов и `endpoint_class`;
+  `endpoint_class` определяет только Kalam-llm через hostd. Ключи провайдеров во внешнюю среду
+  не передаются; свой ключ = вне профиля.
+- **binding и инкарнация.** Инкарнация = binding `(awilu, harness, host)`; один активный binding:
+  `1 zi ↔ 1 активный epishu ↔ 1 активная инкарнация`. `harness_bindings` — часть записи Massaru
+  об инкарнации, **не второй источник epoch**: `{epishu_id, awilu_slug, harness, host, workspace,
+  session_id, incarnation_id, generation, status, last_seen}`; epoch остаётся в
+  `/var/nemeq/state/installation/epochs/<epishu-id>.json`. `install != инкарнация`; heartbeat и
+  reconnect не меняют binding; `generation+1` — только на re-attach binding (смена host/процесса).
+- **tush_session.** Сессия harness — подтранзакция инкарнации (`tush_session`), разделяет epoch
+  и ledger; новая сессия не bump generation/epoch. `detach/revoke/expire` завершают binding;
+  следующий attach — новая generation и bump epoch.
+- **lease/TTL.** binding имеет lease с TTL; пропавший heartbeat (TTL×N) → auto-sleep/dead.
+  Внешний sleep = commit + прекращение lease/отзыв; эффекты в состоянии unknown подлежат
+  reconciliation. Massaru сериализует `run` и `attach` по zi (CAS по zi, эквивалент CAS по
+  epishu для обычного тела).
+- **epoch и identity.** Sink требует `epoch == current` и совпадение `incarnation_id` (не только
+  `>=`); старый или «будущий» epoch отклоняется. qatum короткий, обязателен refresh; `jti` —
+  идентификатор токена для отзыва/аудита, одноразовый bootstrap; идемпотентность повторов —
+  `effect_id`/`request_id`.
+- **Память.** Kalam — единственный авторитетный zikru и WAL-writer; remote recall/remember с
+  идемпотентным `request_id`. Локальный zikru-su не создаётся; локальный транскрипт harness —
+  копия с TTL. При потере связи модель, запись и необратимые эффекты останавливаются.
+- **Недоверенная среда.** Внешний harness не является доверенным (видит промпт/ответ). Модель
+  идёт только через Kalam-llm; egress — только Abul; секреты — в hostd/Kalam. Локальные
+  shell/file-эффекты OpenCode не проходят Kalam sink: это явное ограничение MVP (Kalam-mediated
+  tool broker или доверие — отдельное решение); негативный сценарий входит в V1.
+- **Изоляция.** Для внешнего тела cgroup-инвариант "cgroup пуст после sleep" неприменим;
+  управляемый профиль harness должен иметь отдельный UID/mount-ns/cgroup, приватное состояние и
+  сетевой default deny. Миграция OpenCode→DSH внутри одного Kalam — смена Tush, не миграция
+  Kalam; H1-перенос — вне MVP. DSH/Hermes — после V1; оффлайн-записи и параллельные сессии —
+  вне MVP.
+
 ## 6. Жизненный цикл
 
 Состояния: `dormant → starting → running → sleeping → dead`, плюс `failed`, `crashed`; `migrating` — reserved (не в v1).
-Сон = commit + остановка (не SIGSTOP), cgroup пуст. Park (Ug) = остановка без commit, тело пакуется. Wake перепроверяет qatum/lease/revoked.
-Fencing: durable bump epoch → kill cgroup (оптимизация) → wait empty → смена владельца → новая generation.
+Сон (body.kind=container) = commit + остановка (не SIGSTOP), cgroup пуст; для внешнего harness-Tush cgroup-инвариант неприменим (§5.1). Park (Ug) = остановка без commit, тело пакуется. Wake перепроверяет qatum/lease/revoked.
+Fencing: durable bump epoch → kill cgroup (оптимизация, body.kind=container) → wait empty (container; для внешнего Tush — отзыв qatum/lease и detach binding) → смена владельца → новая generation.
 
 ## 7. Failure & Security Model (нормативно)
 
-1. **Epoch у каждого sink.** Любой side-effect несёт `(epishu_id, epoch, effect_id)`; приёмник отклоняет при `epoch < current`: `llm-gateway`, `awilu-egress`, WAL-writer, settlement, file-writers.
+1. **Epoch у каждого sink.** Любой Kalam-управляемый side-effect (llm-gateway, awilu-egress, WAL-writer, settlement, file-writers) несёт `(epishu_id, epoch, effect_id)`; приёмник отклоняет при `epoch < current` (для внешнего Tush — `epoch != current` или несовпадение `incarnation_id`). Локальные shell/file-эффекты harness вне Kalam в это правило не входят (вне гарантии Kalam, §5.1).
 2. **CAS-хранилище epoch** — `state/installation/epochs/<epishu-id>.json`, запись `tmp+rename+fsync`; bump до kill.
 3. **WAL** — запись `{seq,ts,op,payload,checksum,schema}`; commit — отдельная запись `{seq,op:"commit"}`; torn tail допускается только в **последнем** файле WAL; предыдущие файлы обязаны заканчиваться commit, иначе — повреждение (код 3); при смене суток сначала commit, затем новый файл; checkpoint = последний commit.
 4. **Crash-матрица:** reserve→crash (lease истекает), request→crash (timeout=unknown), settle→crash (идемпотентный повтор), bump→crash до kill (sink отвергнет старый epoch), kill→crash (recovery по epoch/generation).
