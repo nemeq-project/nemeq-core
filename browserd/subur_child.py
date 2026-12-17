@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -17,12 +18,43 @@ from typing import Any
 from .errors import BrowserError
 
 
+_SECRET_PARAM_RE = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|key)=([^\s&]+)")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_url(url: Any) -> str:
+    """Только схема://хост[:порт]/путь — без userinfo, query и fragment."""
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    netloc = parts.hostname
+    if parts.port:
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _sanitize_text(text: Any, limit: int = 200) -> str:
+    """Убрать управляющие символы, секретные параметры и обрезать длину."""
+    if not isinstance(text, str):
+        return ""
+    clean = _CONTROL_RE.sub(" ", text).strip()
+    clean = _SECRET_PARAM_RE.sub(lambda m: f"{m.group(1)}=<redacted>", clean)
+    return clean[:limit]
+
+
 def _claim(result: Any) -> dict[str, Any]:
-    url = getattr(result, "final_url", "") or ""
-    title = getattr(result, "title", "") or ""
+    url = _sanitize_url(getattr(result, "final_url", "") or "")
+    title = _sanitize_text(getattr(result, "title", "") or "")
+    label = title or url
     return {
         "status": "completed",
-        "summary": f"browser_fetch {getattr(result, 'status', 0)}: {title or url}"[:500],
+        "summary": f"browser_fetch {getattr(result, 'status', 0)}: {label}"[:300],
         "sources": [url] if url else [],
     }
 
@@ -38,7 +70,11 @@ def handle_task(worker: Any, task: str, context: dict[str, Any]) -> dict[str, An
     if not isinstance(url, str) or not url:
         return {"status": "failed", "summary": "browser task has no url",
                 "reason": "bad_task"}
-    epishu = str(context.get("epishu_id") or context.get("parent_epishu") or "awilu")
+    epishu = context.get("epishu_id") or context.get("parent_epishu")
+    if not isinstance(epishu, str) or not epishu.strip():
+        # fail-closed: без identity из контекста не работаем под чужой/дефолтной личностью
+        return {"status": "failed", "summary": "browser task has no epishu identity",
+                "reason": "bad_task"}
     qatum = context.get("qatum")
     try:
         result = worker.fetch(epishu, url, qatum, request_id=context.get("request_id"),
