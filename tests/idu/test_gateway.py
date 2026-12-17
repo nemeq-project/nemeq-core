@@ -404,3 +404,9 @@ def test_production_check_fails_without_grant_env(tmp_path, monkeypatch):
     monkeypatch.delenv("NEMEQ_IDU_CACHE_PATH", raising=False)
     with pytest.raises(SystemExit):
         main(["--config", str(config), "--check"])
+
+
+def test_metric_includes_agent_label(gateway):
+    gateway.call(make_request())
+    rendered = gateway.metrics.render()
+    assert 'nq_idu_llm_requests_total{agent="vera"' in rendered

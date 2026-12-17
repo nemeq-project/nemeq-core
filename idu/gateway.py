@@ -324,7 +324,7 @@ class Gateway:
         hit = replace(self._result_from_dict(cached), request_id=request.request_id)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"provider": request.provider, "model": request.model, "status": "dedup"},
+            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "dedup"},
         )
         self.audit.write({
             "request_id": request.request_id,
@@ -366,7 +366,7 @@ class Gateway:
                     hit = replace(self._result_from_dict(cached_payload), request_id=request.request_id)
                     self.metrics.inc(
                         "nq_idu_llm_requests_total",
-                        {"provider": request.provider, "model": request.model, "status": "cached"},
+                        {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "cached"},
                     )
                     self.audit.write({
                         "request_id": request.request_id,
@@ -396,7 +396,7 @@ class Gateway:
         result.duration_ms = int((self.clock() - started) * 1000)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"provider": request.provider, "model": request.model, "status": "conflict"},
+            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "conflict"},
         )
         self.metrics.inc(
             "nq_idu_llm_errors_total",
@@ -422,7 +422,7 @@ class Gateway:
         result.duration_ms = int((self.clock() - started) * 1000)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"provider": request.provider, "model": request.model, "status": status},
+            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": status},
         )
         self.metrics.inc(
             "nq_idu_llm_errors_total",
@@ -449,7 +449,7 @@ class Gateway:
         result.duration_ms = int((self.clock() - started) * 1000)
         self.metrics.inc(
             "nq_idu_llm_requests_total",
-            {"provider": request.provider, "model": request.model, "status": "denied"},
+            {"agent": request.agent, "provider": request.provider, "model": request.model, "status": "denied"},
         )
         self.metrics.inc(
             "nq_idu_llm_errors_total",
@@ -483,7 +483,7 @@ class Gateway:
             result.cost_rub = self._cost(provider_cfg, result.usage) if usage else None
             self.metrics.inc(
                 "nq_idu_llm_requests_total",
-                {"provider": request.provider, "model": request.model, "status": status},
+                {"agent": request.agent, "provider": request.provider, "model": request.model, "status": status},
             )
             if usage is not None:
                 for kind, value in (

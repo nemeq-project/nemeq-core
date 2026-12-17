@@ -48,6 +48,9 @@ class Mudu:
         request_id = str(payload.get("request_id") or f"req_{uuid.uuid4().hex[:16]}")
         idem = payload.get("idempotency_key")
         initiator = payload.get("initiator")
+        agent = payload.get("agent")
+        if agent is not None and (not isinstance(agent, str) or not agent):
+            return 400, {"code": "BadRequest", "message": "agent must be a non-empty string"}
         budget = payload.get("budget") or {}
         allow = payload.get("allow") or {}
         allow_models = [str(m) for m in allow.get("models", ())]
@@ -96,6 +99,7 @@ class Mudu:
                 request_id=request_id,
                 idem=idem,
                 initiator=initiator,
+                agent=agent,
                 deadline=deadline,
             )
             trace["steps"].append(result["trace"])
@@ -129,6 +133,7 @@ class Mudu:
         request_id: str,
         idem: str | None,
         initiator: str | None,
+        agent: str | None = None,
         deadline: float,
     ) -> dict:
         candidates = choose(
@@ -166,6 +171,7 @@ class Mudu:
                     messages=step_messages,
                     idempotency_key=_effect_id(request_id, step.id, idem),
                     initiator=initiator,
+                    agent=agent,
                     max_tokens=max_tokens,
                 )
                 latency_ms = int((self.clock() - started) * 1000)
