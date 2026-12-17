@@ -278,3 +278,43 @@ def test_remove_materialized_intermediate_symlink_target_untouched(
     assert not dest.exists()
     assert external.stat().st_mode & 0o777 == 0o755
     assert (external / "keep.txt").read_bytes() == b"keep"
+
+
+def _skill(**overrides) -> dict:
+    entry = {
+        "name": "memory-recall",
+        "version": "1.0.0",
+        "digest": "sha256:" + "a" * 64,
+        "instructions": "Use memory.recall before answering about the past.",
+        "tools": [{"name": "memory.recall", "qatum": "memory.recall"}],
+        "knowledge": ["knowledge/memory.md"],
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_manifest_skill_registry_is_checked_against_tools(tmp_path: Path) -> None:
+    root = source(tmp_path)
+    good = manifest()
+    good["skills"] = [_skill()]
+    _, validated = load_package(good, root)
+    assert validated["skills"][0]["name"] == "memory-recall"
+
+    missing = manifest()
+    missing["skills"] = [_skill(tools=[{"name": "missing.tool",
+                                        "qatum": "memory.recall"}])]
+    with pytest.raises(PackageError, match="not registered"):
+        load_package(missing, root)
+
+    mismatch = manifest()
+    mismatch["skills"] = [_skill(tools=[{"name": "memory.recall",
+                                         "qatum": "memory.other"}])]
+    with pytest.raises(PackageError, match="!="):
+        load_package(mismatch, root)
+
+    runtime = manifest()
+    entry = _skill()
+    entry["runtime"] = {"loop": True}
+    runtime["skills"] = [entry]
+    with pytest.raises(PackageError, match="instruction-only"):
+        load_package(runtime, root)

@@ -154,7 +154,7 @@ def validate_manifest(manifest: object) -> dict:
         raise PackageError("manifest must be an object")
     known = {
         "schema_version", "id", "prompt", "tools", "limits",
-        "body", "display_name", "resources", "memory",
+        "body", "display_name", "resources", "memory", "skills",
     }
     for key in manifest:
         if key not in known and not key.startswith("x-"):
@@ -178,6 +178,20 @@ def validate_manifest(manifest: object) -> dict:
             raise PackageError("tool requires capability")
         if not tool.get("name") or "args_schema" not in tool:
             raise PackageError("tool requires name/args_schema")
+    if "skills" in manifest:
+        # G22-R1 (#389): реестр навыков в манифесте Zi сверяется с tools[]
+        # и qatum; сам навык — только инструкция, без runtime/прав.
+        from apiserver.skills import (
+            SkillError,
+            normalize_tool_catalog,
+            validate_skill_registry,
+        )
+        try:
+            validate_skill_registry(
+                manifest["skills"], normalize_tool_catalog(tools)
+            )
+        except SkillError as exc:
+            raise PackageError(str(exc)) from exc
     limits = manifest["limits"]
     if not isinstance(limits, dict):
         raise PackageError("limits must be an object")

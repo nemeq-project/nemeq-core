@@ -1,0 +1,58 @@
+[
+  {
+    "id": "G22R1-M1_admission_skips_skill_registry",
+    "what": "admit(Zi) перестаёт проверять реестр навыков — missing tool проходит",
+    "file": "apiserver/admission.py",
+    "old": "    skill_reason = check_zi_skills(kind, spec, tools)\n",
+    "new": "    skill_reason = None\n",
+    "test": "tests/p0/test_skills_admission.py::test_admit_zi_missing_tool_denies"
+  },
+  {
+    "id": "G22R1-M2_qatum_compare_skipped",
+    "what": "реестр навыков принимает любой qatum инструмента",
+    "file": "apiserver/skills.py",
+    "old": "            if actual != tool[\"qatum\"]:\n",
+    "new": "            if False:\n",
+    "test": "tests/p0/test_skills.py::test_registry_denies_qatum_mismatch"
+  },
+  {
+    "id": "G22R1-M3_missing_tool_check_skipped",
+    "what": "ссылка на несуществующий инструмент не даёт 'not registered'",
+    "file": "apiserver/skills.py",
+    "old": "            if actual is None:\n",
+    "new": "            if False:\n",
+    "test": "tests/p0/test_skills.py::test_registry_denies_missing_tool"
+  },
+  {
+    "id": "G22R1-M4_su_tool_registry_not_validated",
+    "what": "admit(Su) принимает битый реестр tools",
+    "file": "apiserver/admission.py",
+    "old": "    tool_reason = check_tool_registry(kind, spec)\n",
+    "new": "    tool_reason = None\n",
+    "test": "tests/p0/test_skills_admission.py::test_api_su_malformed_tool_registry_is_denied"
+  },
+  {
+    "id": "G22R1-M5_forbidden_runtime_fields_allowed",
+    "what": "поле runtime больше не отвергается как instruction-only",
+    "file": "apiserver/skills.py",
+    "old": "    forbidden = sorted(set(entry) & FORBIDDEN_SKILL_KEYS)\n    if forbidden:\n",
+    "new": "    forbidden = []\n    if forbidden:\n",
+    "test": "tests/p0/test_skills.py::test_skill_cannot_declare_runtime_budget_or_rights"
+  },
+  {
+    "id": "G22R1-M6_package_manifest_skills_skipped",
+    "what": "манифест Zi-пакета не сверяет skills с tools/qatum",
+    "file": "massaru/awilu_package.py",
+    "old": "    if \"skills\" in manifest:\n",
+    "new": "    if False:\n",
+    "test": "tests/v1/test_awilu_package.py::test_manifest_skill_registry_is_checked_against_tools"
+  },
+  {
+    "id": "G22R1-M7_api_handler_ignores_su_tools",
+    "what": "API-handler не передаёт каталог инструментов Su в admission",
+    "file": "apiserver/handlers.py",
+    "old": "        return catalog\n",
+    "new": "        return None\n",
+    "test": "tests/p0/test_skills_admission.py::test_api_zi_skills_use_su_tool_registry"
+  }
+]

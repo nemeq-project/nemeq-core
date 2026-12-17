@@ -6,6 +6,7 @@ from typing import Any
 
 from .resources import Reject, defaults as apply_defaults, validate_object
 from .rbac import authorize, scope_for, denies_leader_change, check_self_grant, is_model_kind, check_self_grant_all
+from .skills import SkillError, normalize_tool_catalog, validate_skill_registry
 
 WRITE_CAPABILITIES: frozenset[str] = frozenset({"exec", "write", "shell", "mount", "network", "sink"})
 FORBIDDEN_KINDS: frozenset[str] = frozenset({"effect", "effects", "Effect"})
@@ -79,6 +80,56 @@ def check_digest_pin(kind: str, spec: dict[str, Any]) -> str | None:
         return f"kind {kind!r} missing digest"
     if not _DIGEST_RE.match(digest):
         return f"kind {kind!r} invalid digest format: {digest!r}"
+    return None
+
+
+# ── skills model (G22-R1 #389) ────────────────────────────────────────────────
+
+def check_zi_skills(kind: str, spec: dict[str, Any], tools: object | None) -> str | None:
+    """Реестр навыков в манифесте Zi: tools[] существуют, qatum совпадает.
+
+    Навык — только инструкция. Если реестр ссылается на инструменты, а
+    каталога инструментов (из Su) нет, admission отвечает отказом: проверку
+    нельзя свести к самодекларации.
+    """
+    if kind != "Zi":
+        return None
+    manifest = spec.get("manifest")
+    if manifest is None:
+        return None
+    if not isinstance(manifest, dict):
+        return "spec.manifest must be an object"
+    if "skills" not in manifest:
+        return None
+    registry = manifest["skills"]
+    if not isinstance(registry, list):
+        return "skills registry must be a list"
+    if not registry:
+        return None
+    if tools is None:
+        return "Zi manifest skills require a tool registry"
+    try:
+        validate_skill_registry(registry, tools)
+    except SkillError as exc:
+        return exc.detail
+    return None
+
+
+def check_tool_registry(kind: str, spec: dict[str, Any]) -> str | None:
+    """Реестр инструментов Su (name -> qatum) должен быть корректным."""
+    if kind != "Su":
+        return None
+    manifest = spec.get("manifest")
+    if manifest is None:
+        return None
+    if not isinstance(manifest, dict):
+        return "spec.manifest must be an object"
+    if "tools" not in manifest:
+        return None
+    try:
+        normalize_tool_catalog(manifest["tools"])
+    except SkillError as exc:
+        return exc.detail
     return None
 
 
@@ -179,6 +230,7 @@ def admit(
     quotas: list[dict[str, Any]],
     actor: str = "",
     prev: dict[str, Any] | None = None,
+    tools: object | None = None,
 ) -> Decision:
     # T4.1: legacy spec coercion
     obj = _coerce_legacy(obj)
@@ -201,6 +253,22 @@ def admit(
         return Decision(
             allowed=False, status=422, reason="Invalid", detail=dp_reason,
             spec={}, audit=deny_audit(kind, name, verb, actor, 422, "Invalid", dp_reason, spec=spec),
+        )
+
+    skill_reason = check_zi_skills(kind, spec, tools)
+    if skill_reason:
+        return Decision(
+            allowed=False, status=422, reason="Invalid", detail=skill_reason,
+            spec={}, audit=deny_audit(kind, name, verb, actor, 422, "Invalid", skill_reason,
+                                      spec=spec),
+        )
+
+    tool_reason = check_tool_registry(kind, spec)
+    if tool_reason:
+        return Decision(
+            allowed=False, status=422, reason="Invalid", detail=tool_reason,
+            spec={}, audit=deny_audit(kind, name, verb, actor, 422, "Invalid", tool_reason,
+                                      spec=spec),
         )
 
     ro_reason = check_read_only(kind, spec)
