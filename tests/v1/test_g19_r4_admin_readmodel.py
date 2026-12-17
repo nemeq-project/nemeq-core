@@ -377,8 +377,9 @@ def test_readmodel_quota_allowlist_no_secrets(tmp_path: Path, start_server):
             "secret": "s3cr3t", "token": "tok", "api_key": "k",
             "extra_field": "x", "nested": {"secret": "n", "ok": 1},
         },
-        "status": {"used": {"tokens": 1}, "limit": {"tokens": 10},
-                   "secret": "s2", "token": "t2"},
+        "status": {"used": {"tokens": 1, "access_tokens": "AT-SECRET",
+                            "refresh_tokens": "RT-SECRET"},
+                   "limit": {"tokens": 10}, "secret": "s2", "token": "t2"},
     }, expected_rev=0)
     store.flush()
     status, body = call(srv, "GET", READ_MODEL, actor="root")
@@ -391,6 +392,8 @@ def test_readmodel_quota_allowlist_no_secrets(tmp_path: Path, start_server):
     assert set(item["status"]) == {"used", "limit"}
     assert item["spec"]["tokens"] == 10
     assert item["status"]["used"] == {"tokens": 1}
+    assert "AT-SECRET" not in dumped and "RT-SECRET" not in dumped
+    assert "access_tokens" not in dumped and "refresh_tokens" not in dumped
     assert "extra_field" not in item["spec"] and "nested" not in item["spec"]
 
 

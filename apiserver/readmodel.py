@@ -329,7 +329,7 @@ _QUOTA_SPEC_FIELDS = ("scope", "tokens", "requests", "cost", "currency", "concur
                       "context", "readOnly")
 _QUOTA_STATUS_FIELDS = ("used", "limit", "remaining", "reserved", "state", "updatedAt",
                         "updated_at", "tokens", "cost", "requests", "window")
-_SECRET_KEY_RE = re.compile(r"(secret|token(?!s)|password|passwd|credential|api[_-]?key|private[_-]?key|qatum)", re.I)
+_SECRET_KEY_RE = re.compile(r"(secret|token|password|passwd|credential|api[_-]?key|private[_-]?key|qatum)", re.I)
 
 
 def _safe_value(value: Any, depth: int = 0) -> Any:
@@ -339,7 +339,9 @@ def _safe_value(value: Any, depth: int = 0) -> Any:
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for key, item in value.items():
-            if not isinstance(key, str) or _SECRET_KEY_RE.search(key):
+            # точный ключ "tokens" — легитимное число квоты; всё остальное
+            # с подстрокой token (access_tokens, refresh_tokens) — отсекаем
+            if not isinstance(key, str) or (key != "tokens" and _SECRET_KEY_RE.search(key)):
                 continue
             out[key] = _safe_value(item, depth + 1)
         return out
