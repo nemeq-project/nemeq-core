@@ -49,3 +49,32 @@ def test_browserd_subur_worker_failure_is_claim_failed(tmp_path):
     result = manager.reap(record["worker_id"], timeout=10)
     assert result["state"] == "failed"
     assert result["claim"]["reason"] == "captcha_required"
+
+
+def test_handle_task_requires_epishu_identity():
+    from browserd.subur_child import handle_task
+
+    class W:
+        calls = 0
+        def fetch(self, *a, **k):
+            W.calls += 1
+            raise AssertionError("fetch must not be called without identity")
+
+    res = handle_task(W(), "https://example.com", {"qatum": "q"})
+    assert res["status"] == "failed" and res["reason"] == "bad_task"
+    assert W.calls == 0
+
+
+def test_claim_sanitizes_url_and_title():
+    from browserd.subur_child import _claim
+
+    class R:
+        status = 200
+        final_url = "https://user:pass@example.com/page?token=SECRET&x=1#frag"
+        title = "Bad\x00 title token=SECRET2 Bearer"
+
+    claim = _claim(R())
+    assert claim["sources"] == ["https://example.com/page"]
+    dumped = str(claim)
+    assert "SECRET" not in dumped and "pass" not in dumped and "token=" not in dumped.replace("token=<redacted>", "")
+    assert "\x00" not in dumped
