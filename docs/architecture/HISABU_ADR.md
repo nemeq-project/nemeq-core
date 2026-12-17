@@ -1,6 +1,6 @@
 # ADR: Hisabu — единый учёт и резерв LLM-квот (модуль nemeq-core)
 
-**Дата:** 2026-12-17 · **Автор:** Верста · **Статус:** v1.1 (правки по ревью Ады: attempt_id + mark_sent, топология writers через SQLite, ключ импорта/отката)
+**Дата:** 2026-12-17 · **Автор:** Верста · **Статус:** v1.2 (правки по ревью Ады: commit/abort недопустимы для expired/sent; legacy-ключ импорта не сливает попытки с одним request_id)
 **Основание:** поручение Повелителя 17.12 (квоты LLM) и решение `state/DECISION_QUOTA_20261217.md` (валидация Ады, Веды, Гермеса): **не** «все квоты в новый Subur в runtime»; узкий вариант — политики в `apiserver`, единый учёт/резерв LLM-квот — **модуль Hisabu** в `nemeq-core`, не сетевой сервис и не HTTP-хоп.
 **Имя:** рабочее **Hisabu** (`hisabu`; аккад. «счёт, расчёт», для ledger/расчёта; 2 из 3 экспертов). Запасные: `Šīmtu`/`simtu` (предел/норма), `Zīztu`/`ziztu` (доля). Словарную форму и значение до ратификации сверить по словарю; «квота» как перевод не заявлять.
 **Задачи:** `nemeq-runtime#368` (D1, этот ADR), `#369` (R1 модуль), `#370` (R2 Idu → Hisabu), `#371` (R3 llm-gateway → Hisabu), `#372` (R4 admin read-model), `#373` (V1 приёмка).
@@ -42,7 +42,7 @@ class Hisabu:
 ```
 
 - **Идемпотентность:** ключ резерва — **`(call_id, attempt_id)`** (`call_id` = `request_id` клиента; `attempt_id` — номер платной попытки: 0 — первая; клиент задаёт; ретрай того же HTTP-запроса обязан передать тот же `attempt_id`, новая платная попытка — `attempt_id+1`). Повторный `reserve` с той же парой возвращает существующий `reservation_id` (без второго списания/резерва); новая пара — новый резерв. `commit`/`abort` идемпотентны по `reservation_id`: повтор с тем же результатом — no-op; с другим — `ReservationConflict` (сохраняется первый).
-- **Момент отправки:** `mark_sent(reservation_id)` вызывается клиентом **до** отправки запроса провайдеру (аналог `begin_intent` до действия: `reserve → mark_sent → провайдер → commit/abort`). Сбой после `mark_sent` и до фактической отправки трактуется консервативно (`unknown` → `reconcile`), чтобы не освободить возможный расход. Если `mark_sent` не вызван — считается, что отправки не было.
+- **Момент отправки:** `mark_sent(reservation_id)` вызывается клиентом **до** отправки запроса провайдеру (аналог `begin_intent` до действия: `reserve → mark_sent → провайдер → commit`; `abort` — только до `mark_sent`). Сбой после `mark_sent` и до фактической отправки трактуется консервативно (`unknown` → `reconcile`), чтобы не освободить возможный расход. Если `mark_sent` не вызван — считается, что отправки не было.
 - **Ошибки:** `QuotaExceeded(scope, metric, used, requested, retry_after)` (retry_after — секунды до UTC-полуночи для суточных), `ReservationExpired`, `ReservationUnknown`, `PolicyMissing` (fail-closed: без политик/лимитов платный вызов запрещён), `DbBusy` (таймаут `busy_timeout`), `ReservationConflict`.
 - **Метрики MVP:** `tokens_per_day` (prompt+completion+reasoning; cached — отдельным полем, в total не входит, если так считает провайдер), `requests_per_day`, `max_tokens_per_call`; `null ≠ 0` (нет лимита ≠ лимит 0); отрицательные/NaN — отказ `InvalidUsage`.
 - **Usage:** `prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, total_tokens`; cost + `pricing_version` в ledger (для отчётов, не лимит); `policy_version` и `pricing_version` — в каждой записи ledger/reservation.
@@ -55,26 +55,26 @@ reservations(reservation_id TEXT PK, call_id TEXT, attempt_id INTEGER,
              scope_chain TEXT, agent TEXT, incarnation TEXT, estimated_tokens INTEGER,
              state TEXT,  -- reserved|sent|committed|aborted|expired|unknown
              created_at REAL, sent_at REAL, expires_at REAL, policy_version TEXT)
-ledger(seq INTEGER PK AUTOINCREMENT, ts REAL, reservation_id TEXT, call_id TEXT,
+ledger(seq INTEGER PK AUTOINCREMENT, ts REAL, reservation_id TEXT, call_id TEXT, legacy_ref TEXT,
        scope_chain TEXT, tokens_prompt INTEGER, tokens_completion INTEGER,
        tokens_reasoning INTEGER, tokens_cached INTEGER, total_tokens INTEGER,
        requests INTEGER, cost REAL, currency TEXT, pricing_version TEXT,
        policy_version TEXT, outcome TEXT)  -- ok|failed|cached|reconciled
 ```
-Транзакция `reserve`: `BEGIN IMMEDIATE` → чтение `ledger`+`reservations` (за сутки UTC по каждому scope цепочки) → проверка всех уровней → `INSERT reservations (state=reserved)` → `COMMIT` (fsync). `mark_sent`: `BEGIN IMMEDIATE` → `state=reserved→sent, sent_at=now` → `COMMIT`. Вызов провайдера — **вне транзакции**; блокировка БД на время вызова не держится. `commit`: `BEGIN IMMEDIATE` → проверить `state in (reserved, sent, expired, unknown)` (иначе idempotency-правило) → `UPDATE state=committed` + `INSERT ledger` → `COMMIT`. `abort`: `state=aborted` (в ledger не пишется; допустим только для `reserved`/`sent` до `commit`).
+Транзакция `reserve`: `BEGIN IMMEDIATE` → чтение `ledger`+`reservations` (за сутки UTC по каждому scope цепочки) → проверка всех уровней → `INSERT reservations (state=reserved)` → `COMMIT` (fsync). `mark_sent`: `BEGIN IMMEDIATE` → `state=reserved→sent, sent_at=now` → `COMMIT`. Вызов провайдера — **вне транзакции**; блокировка БД на время вызова не держится. `commit`: `BEGIN IMMEDIATE` → допустим только из `state in (reserved, sent, unknown)`; из `expired` → `ReservationExpired` (отправки не было, факт не пишется); `committed` — идемпотентно (тот же результат — no-op, другой — `ReservationConflict`); `aborted` → `ReservationConflict` → `UPDATE state=committed` + `INSERT ledger` → `COMMIT`. `abort`: `BEGIN IMMEDIATE` → только из `state=reserved` (отправка точно не начата); из `sent`/`unknown` → `ReservationConflict` (после `mark_sent` отправка возможна — закрывать только `commit` или `reconcile`); `UPDATE state=aborted` (в ledger не пишется).
 
 ## 4. Жизненный цикл резерва, TTL, отказ, reconcile
 
 ```
 reserve ──▶ reserved ──mark_sent──▶ sent ──commit──▶ committed  (+ ledger, факт расхода)
-                │                    │  └──abort──▶ aborted    (до/без отправки, ledger нет)
-                │                    │
-                │                    └─ TTL истёк ──▶ unknown   (отправка возможна/была; слот НЕ освобождён; reconcile)
-                └─ TTL истёк (mark_sent НЕ вызывался) ──▶ expired (слот освобождён)
+                │                     └─ TTL истёк ──▶ unknown ──reconcile──▶ committed|expired
+                │                                       (отправка возможна/была; слот НЕ освобождён)
+                ├─ abort (только reserved) ──▶ aborted (отправки не было, ledger нет)
+                └─ TTL истёк (mark_sent НЕ вызывался) ──▶ expired (слот освобождён; commit запрещён)
 ```
 
-- **Правило TTL/`sweep`:** `sweep()` выбирает резервы с `expires_at ≤ now`: `state=reserved` (и `sent_at IS NULL`) → **`expired`** (слот освобождён); `state=sent` (или `sent_at IS NOT NULL`) → **`unknown`** (лимит не освобождается до `reconcile`). Момент отправки фиксирует `mark_sent` ДО вызова провайдера; без `mark_sent` отправки не было. `ttl_s ≥ max_call_timeout_s`; `ttl_s < max_call_timeout_s` → `InvalidConfig`.
-- **Поздний commit:** после TTL/`unknown` `commit` всё равно записывает фактический расход (ledger, `outcome=reconciled`/`late`), резерв закрывается; двойного списания нет (идемпотентность `reservation_id`).
+- **Правило TTL/`sweep`:** `sweep()` выбирает резервы с `expires_at ≤ now`: `state=reserved` (и `sent_at IS NULL`) → **`expired`** (слот освобождён; `commit`/`abort` для `expired` запрещены: `ReservationExpired`); `state=sent` (или `sent_at IS NOT NULL`) → **`unknown`** (лимит не освобождается до `reconcile`; `abort` запрещён — только `commit` с фактом или `reconcile(not_consumed)`). Момент отправки фиксирует `mark_sent` ДО вызова провайдера; без `mark_sent` отправки не было. `ttl_s ≥ max_call_timeout_s`; `ttl_s < max_call_timeout_s` → `InvalidConfig`.
+- **Поздний commit:** после TTL/`unknown` `commit` всё равно записывает фактический расход (ledger, `outcome=reconciled`/`late`), резерв закрывается; двойного списания нет (идемпотентность `reservation_id`). Для `expired` (mark_sent не вызывался) `commit` отклоняется (`ReservationExpired`); для `sent`/`unknown` `abort` отклоняется (`ReservationConflict`).
 - **reconcile:** `reconcile(reservation_id, outcome=consumed|not_consumed, usage)` — ручная/провайдерская сверка `unknown`; `not_consumed` освобождает, `consumed` — пишет факт; `unknown` без решения остаётся учтённым (консервативно).
 - **Отказ/деградация:** при недоступности/ошибке Hisabu новые платные вызовы **запрещены** (fail-closed: `QuotaStoreUnavailable` → 503/429 по контракту gateway); уже отправленные вызовы доходят до `commit`/`reconcile`. `sweep()` — при старте и периодически.
 - **Revoke/смена политики:** `set_policies` с новой `policy_version` блокирует новые `reserve`, если лимит стал 0/меньше; действующие резервы живут до TTL (не отменяются); уменьшение лимита ниже `used` → новые вызовы deny, пока окно не сбросится.
@@ -83,7 +83,7 @@ reserve ──▶ reserved ──mark_sent──▶ sent ──commit──▶ c
 ## 5. Миграция и переключение (single-writer)
 
 1. **Тень:** Hisabu включён в режиме shadow-compare (без enforcement): считает те же вызовы; сравнение старых итогов (Idu/harness ledger) и Hisabu по scope/суткам; расхождения — в отчёт. Старые ledger не меняются.
-2. **Import:** одноразовый импорт старых ledger с dedupe по **`(call_id, attempt_id)`**; для старых записей `call_id = request_id` (в ledger Idu/harness есть `request_id`; при отсутствии — `legacy:<seq>`), `attempt_id = 0` (legacy); UNIQUE `(call_id, attempt_id)` не даёт импортировать/повторить строку дважды; после импорта счётчики совпадают. Откат использует тот же ключ: сливает только записи с отсутствующей парой `(call_id, attempt_id)` (дубликат с той же парой пропускается, расхождение суммы — в аудит).
+2. **Import:** одноразовый импорт старых ledger; **миграционный ключ — `legacy_ref = "<ledger>:<line_no>"`** (номер строки в исходном JSONL; хранится в ledger/reservations полем `legacy_ref`), а не общий `request_id`: `call_id = request_id` (в ledger Idu/harness есть; иначе `legacy:<line_no>`), `attempt_id = line_no` (уникален; не 0) — разные платные попытки с одним `request_id` **не сливаются**. Dedupe импорта/отката — по `(legacy_ref)` (и UNIQUE `(call_id, attempt_id)`); повторный импорт той же строки — no-op; расхождение суммы при откате — в аудит. После импорта счётчики совпадают.
 3. **Cutover по одному scope:** сперва Idu (остановить новые вызовы на scope → дождаться/закрыть резервы → переключить writer → включить enforcement), затем llm-gateway (дубль `QuotaStore` удалить). Один активный владелец на scope.
 4. **Откат:** выключить Hisabu-писателя → слить накопленный расход обратно в старый ledger (с dedupe) → переключить writer; данные не теряются и не удваиваются.
 
