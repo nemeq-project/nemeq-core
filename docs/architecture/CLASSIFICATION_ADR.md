@@ -1,6 +1,6 @@
 # ADR: классификация — skill / tool / Subur-сервис / Subur-воркер (субагент) / Awilu
 
-**Дата:** 2026-12-17 · **Автор:** Верста · **Статус:** v1.0
+**Дата:** 2026-12-17 · **Автор:** Верста · **Статус:** v1.1 (правки по ревью Ады: SSRF — проверка IP после DNS-резолва и на каждом соединении + тест DNS rebinding; body_guard отделён от read-телеметрии)
 **Основание:** поручение Повелителя 17.12 + валидация экспертов (Ада, Веда, Гермес) — `state/DECISION_SKILLS_SUBAGENTS_20261217.md`. Вопросы: что навык, что инструмент, что Subur-сервис/воркер, что субагент, «субагенты awilu — это Subur?». Связанные: `nemeq-runtime#388` (D1 — этот ADR), `#389` (R1 модель навыков), `#390` (R2 browser_fetch), `#391` (R3 Subur-воркер), `#392` (R4 рантайм-классификация), `#393` (V1 приёмка).
 
 ## 1. Пять классов и их границы
@@ -31,7 +31,8 @@
 | STT | **Subur media-worker** (один whisper на всех) + **tool** | вычислительный исполнитель |
 | `film→text` | **skill-пайплайн + tools** (ffmpeg, VLM через gateway, STT) | длительное — media-job worker; skill задаёт формат/онтологию (персонаж — из диалога/субтитров) |
 | `facts/recent` | **tools** над памятью | `facts` каноничны, `recent` — TTL-контекст (G21); recent не подменяет факт |
-| `spend/health/body_guard` | **телеметрия/enforcement Subur** (read-tools) | наблюдение/контроль, не субагенты |
+| `spend`, `health` | **read-tools телеметрии** (наблюдение) | данные Subur-контроллеров/Hisabu, только чтение; не субагенты и не enforcement |
+| `body_guard` | **enforcement-хук** (runtime/guard) | проверка контента/тела до эффекта (блокирующая проверка на пути исполнения); не tool и не read-телеметрия; отдельный read-инструмент диагностики допустим, но это не сам guard |
 | `handoff`/`now.md` | **протокол runtime** (paqidutu/massaru) | не инструмент |
 | `rooms`/telegram | **Subur-шлюз/коннекторы + tools** | `send` — внешний эффект: v1 read-only → Effect v2/явное решение |
 | `egress` | **Babu data-plane + guard** | — |
@@ -42,7 +43,8 @@
 ## 3. browser_fetch (пилот G22-R2 `#390`)
 
 - **Tool:** `su/tools/browser_fetch/manifest.toml` — `capability=web.browser.fetch` (отдельная от `web_fetch`), endpoint воркера, args_schema, limits; qatum проверяется и в tool, и в worker/egress.
-- **Subur browser worker (browserd):** свой UID/cgroup/netns; пул Firefox 1–2 + idle reap; **egress только через прокси/Babu** (прямая сеть закрыта); SSRF/allowlist (каждый сетевой адрес, включая редиректы/подресурсы/WebSocket); size-cap; PDF/zip/tex — недоверенный ввод (лимиты распаковки, без исполнения); капча → `captcha_required` (граница, не обходим); v1 read-only (без форм/POST, без логинов).
+- **Subur browser worker (browserd):** свой UID/cgroup/netns; пул Firefox 1–2 + idle reap; **egress только через прокси/Babu** (прямая сеть закрыта); size-cap; PDF/zip/tex — недоверенный ввод (лимиты распаковки, без исполнения); капча → `captcha_required` (граница, не обходим); v1 read-only (без форм/POST, без логинов).
+- **SSRF-защита (обязательна):** allowlist на **каждое сетевое назначение**; проверка **IP после DNS-разрешения** (резолв → отказ на loopback/private/link-local/metadata/зарезервированные диапазоны IPv4/IPv6, включая ::ffff:‑маппинг) **перед каждым соединением** — и на основном запросе, и при **редиректах**, и на **подресурсах** (JS/CSS/fetch/WebSocket); соединение — только к проверенному IP (pinned, без повторного «свободного» резолва); защита от **DNS rebinding** (повторная проверка IP на каждом новом соединении; смена A/AAAA-записи на приватный IP → deny, запрос не уходит).
 - **Skill (в `zi/skills/`):** «Получение веб-источников» — когда `web_fetch` (статический HTML/GET), когда `browser_fetch` (JS-рендеринг), как возвращать источники, капча — граница.
 - **Сетевой риск:** `web_fetch` exact-origin/GET не доказывает политику Firefox (редиректы, скрипты, CDN, WebSocket) → политика **каждого** сетевого назначения; единый egress-журнал с `web_fetch`; запрещённый origin блокируется и как редирект, и как подресурс.
 
@@ -62,7 +64,7 @@
 | Утечка контекста родителя | ограниченный снимок + scratch; без доступа к zikru/памяти родителя напрямую; результат — claim через родителя |
 | Orphan-воркеры / утечка ресурсов | TTL + `reap`; лимит воркеров на родителя (≤4); учёт worker_id |
 | Скрытый цикл из skill | skill — только инструкция; admission проверяет `tools[]`/qatum; skill не исполняется сам и не имеет бюджета/прав |
-| Браузер: SSRF/egress/redirect/подресурсы | allowlist на каждое назначение; только прокси/Babu; SSRF-фильтр; единый egress-журнал |
+| Браузер: SSRF/egress/redirect/подресурсы/DNS rebinding | allowlist на каждое назначение; IP проверяется после DNS-резолва перед каждым соединением (редиректы, подресурсы, WebSocket); pinned-IP; защита от DNS rebinding (повторная проверка; тест); только прокси/Babu; единый egress-журнал |
 | Недоверенные PDF/zip/tex | лимиты размера/распаковки; без исполнения; изоляция воркера (UID/cgroup/netns) |
 | Капча/обход | `captcha_required` — граница; не обходим |
 | Смешение ответственности | Awilu (zi) ≠ Subur-воркер; ответственность — родитель; SDD-инварианты сохранены |
@@ -73,9 +75,9 @@
 |---|---|---|---|
 | G22-D1 | `#388` | этот ADR + таблица классификации | документ, ревью Ады |
 | G22-R1 | `#389` | модель навыков: `zi/skills/<name>/skill.toml`, реестр в манифесте Zi, admission (`tools[]`/qatum) | навык не запускает скрытый цикл; tools[] существуют; qatum совпадает |
-| G22-R2 | `#390` | browser_fetch пилот: tool + Subur browser worker + skill | запрещённый origin/SSRF → deny; капча → `captcha_required`; один egress-журнал с web_fetch; v1 read-only |
+| G22-R2 | `#390` | browser_fetch пилот: tool + Subur browser worker + skill | запрещённый origin/SSRF → deny (IP после DNS-резолва; проверка на каждом соединении, редиректах/подресурсах; **тест DNS rebinding** — смена A-записи на приватный IP → deny); капча → `captcha_required`; один egress-журнал с web_fetch; v1 read-only |
 | G22-R3 | `#391` | Subur-воркер (субагент): контракт поверх Spawn/reap | права ⊆ родителя; нет zi/zikru; бюджет/аудит; orphan reap; лимит ≤4 |
-| G22-R4 | `#392` | рантайм-классификация: STT, film→text, facts/recent, spend/health/body_guard, rooms/telegram | каждая функция на своём месте; send — явное решение |
+| G22-R4 | `#392` | рантайм-классификация: STT, film→text, facts/recent, spend/health (read-tools), body_guard (enforcement-хук runtime/guard), rooms/telegram | каждая функция на своём месте; body_guard — enforcement не tool; send — явное решение |
 | G22-V1 | `#393` | приёмка | отчёт с числами (browser_fetch, Subur-воркер, skill-реестр) |
 
 ## 7. Затрагиваемые репозитории
