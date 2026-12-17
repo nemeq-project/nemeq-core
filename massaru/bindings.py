@@ -219,6 +219,17 @@ class BindingRegistry:
     def _journal_path(self) -> Path:
         return self._base_dir / "harness-bindings.journal.json"
 
+    @staticmethod
+    def _fsync_dir(path: Path) -> None:
+        try:
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def _write_journal(self, payload: dict) -> None:
         text = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
         self._base_dir.mkdir(parents=True, exist_ok=True)
@@ -229,6 +240,7 @@ class BindingRegistry:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp, self._journal_path)
+            self._fsync_dir(self._base_dir)
         except BaseException:
             try:
                 os.unlink(temp)
@@ -243,6 +255,8 @@ class BindingRegistry:
             pass
         except OSError as exc:
             raise BindError("corrupt", "cannot remove bindings journal") from exc
+        else:
+            self._fsync_dir(self._base_dir)
 
     def _recover(self, bindings: dict[str, HarnessBinding]) -> None:
         """Завершить прерванную операцию (attach/revoke) по journal (crash-recovery).

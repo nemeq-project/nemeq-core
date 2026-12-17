@@ -550,3 +550,24 @@ def test_crash_between_journal_and_bump_does_not_bypass_revoke(tmp_path, monkeyp
         reg.attach(epishu_id="ep-c3", awilu_slug="awilu-c3", harness="opencode",
                    host="host-b", session_id="s3")
     assert not reg._journal_path.exists()
+
+
+def test_journal_write_and_clear_fsync_directory(tmp_path, monkeypatch):
+    """journal: fsync каталога после replace и после unlink (durability)."""
+    from massaru import bindings as bindings_mod
+    from massaru.bindings import BindingRegistry
+
+    reg = BindingRegistry(tmp_path)
+    calls = []
+    real_fsync = bindings_mod.os.fsync
+
+    def recorder(fd):
+        calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(bindings_mod.os, "fsync", recorder)
+    reg._write_journal({"action": "revoke", "epishu_id": "ep-f", "epoch": 1})
+    assert calls, "journal replace must fsync directory"
+    before = len(calls)
+    reg._clear_journal()
+    assert len(calls) > before, "journal unlink must fsync directory"
