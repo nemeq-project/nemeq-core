@@ -53,9 +53,32 @@ def _code_for(exc: BaseException) -> int:
     return EXIT_INPUT
 
 
+_REQUIRED = {
+    "attach": ("epishu_id", "awilu_slug", "harness", "host"),
+    "reconnect": ("epishu_id", "harness", "host"),
+    "heartbeat": ("epishu_id", "incarnation_id", "epoch"),
+    "detach": ("epishu_id", "incarnation_id"),
+    "revoke": ("epishu_id",),
+    "expire": (),
+    "list": (),
+    "incarnations": (),
+}
+
+
 def run_cli_awilu(state_root: str | Path | None = None, **kwargs: Any) -> tuple[int, dict]:
     """Выполнить действие над реестром. Возврат: (код, JSON-payload)."""
     action = str(kwargs.get("awilu_action") or "")
+    if action not in _REQUIRED:
+        return EXIT_INPUT, {"title": "InvalidInput", "detail": f"unknown action: {action}"}
+    missing = [name for name in _REQUIRED[action]
+               if kwargs.get(name) is None or kwargs.get(name) == ""]
+    if missing:
+        return EXIT_INPUT, {"title": "InvalidInput",
+                            "detail": "missing: " + ", ".join(missing)}
+    try:
+        epoch_value = int(kwargs["epoch"]) if kwargs.get("epoch") is not None else None
+    except (TypeError, ValueError):
+        return EXIT_INPUT, {"title": "InvalidInput", "detail": "epoch must be int"}
     if state_root is not None:
         root = Path(state_root)
     else:
@@ -94,7 +117,7 @@ def run_cli_awilu(state_root: str | Path | None = None, **kwargs: Any) -> tuple[
                     registry.heartbeat(
                         epishu_id=kwargs["epishu_id"],
                         incarnation_id=kwargs["incarnation_id"],
-                        epoch=int(kwargs["epoch"]),
+                        epoch=epoch_value,
                         session_id=kwargs.get("session_id") or "",
                     )
                 )
@@ -133,6 +156,8 @@ def run_cli_awilu(state_root: str | Path | None = None, **kwargs: Any) -> tuple[
             "title": exc.code,
             "detail": exc.detail or str(exc),
         }
+    except (KeyError, TypeError, ValueError) as exc:
+        return EXIT_INPUT, {"title": "InvalidInput", "detail": str(exc)}
 
 
 def print_cli_awilu(args: Any) -> int:

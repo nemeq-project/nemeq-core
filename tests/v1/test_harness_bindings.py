@@ -381,3 +381,88 @@ def test_concurrent_attach_same_zi_serialized(
     assert len(winners) == 1
     assert len(losers) == 1
     assert len(registry.bindings(status="active")) == 1
+
+
+def test_epoch_bump_is_serialized_across_processes(tmp_path):
+    """Параллельные bump на одной эпохе (разные процессы): ровно один CAS успешен."""
+    import multiprocessing as mp
+    from massaru.epochs import EpochConflict, EpochStore
+
+    def worker(queue):
+        store = EpochStore(tmp_path)
+        try:
+            store.bump("ep-conc", expected=0, incarnation_id="inc-a")
+            queue.put("ok")
+        except EpochConflict as exc:
+            queue.put(exc.code)
+
+    ctx = mp.get_context("fork")
+    queue = ctx.Queue()
+    procs = [ctx.Process(target=worker, args=(queue,)) for _ in range(2)]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(10)
+    results = [queue.get(timeout=5) for _ in range(2)]
+    assert sorted(results) == ["cas_conflict", "ok"], results
+    assert EpochStore(tmp_path).current_epoch("ep-conc") == 1
+
+
+def test_attach_recovers_stale_binding_after_epoch_bump(tmp_path):
+    """Crash recovery: epoch поднят, binding не сохранён — attach не блокируется."""
+    from massaru.bindings import BindingRegistry
+
+    reg = BindingRegistry(tmp_path)
+    b1 = reg.attach(epishu_id="ep-rec", awilu_slug="awilu-rec", harness="opencode",
+                    host="host-a", session_id="s1")
+    # имитируем обрыв между bump и сохранением binding: поднимаем epoch вне реестра
+    reg.epoch_store.bump("ep-rec", expected=reg.epoch_store.current_epoch("ep-rec"),
+                         incarnation_id="inc-orphan")
+    b2 = reg.attach(epishu_id="ep-rec", awilu_slug="awilu-rec", harness="opencode",
+                    host="host-b", session_id="s2")
+    assert b2.generation == b1.generation + 1
+    assert b2.host == "host-b" and b2.status == "active"
+
+
+def test_cli_missing_args_and_bad_epoch_no_traceback(tmp_path):
+    from nqctl.awilu import run_cli_awilu
+
+    code, payload = run_cli_awilu(tmp_path, awilu_action="attach", epishu_id="ep-x")
+    assert code == 1 and payload["title"] == "InvalidInput"
+    assert "missing" in payload["detail"]
+    code, payload = run_cli_awilu(tmp_path, awilu_action="heartbeat", epishu_id="ep-x",
+                                  incarnation_id="inc", epoch="not-an-int")
+    assert code == 1 and payload["title"] == "InvalidInput"
+    assert "epoch" in payload["detail"]
+
+
+def test_epoch_lock_blocks_second_process(tmp_path):
+    """flock: второй процесс ждёт, пока первый держит lock эпохи."""
+    import multiprocessing as mp
+    import time
+    from massaru.epochs import EpochStore
+
+    def hold(queue):
+        store = EpochStore(tmp_path)
+        with store._locked("ep-lock"):
+            queue.put("held")
+            time.sleep(0.7)
+
+    def wait_measure(queue):
+        time.sleep(0.1)
+        store = EpochStore(tmp_path)
+        started = time.monotonic()
+        with store._locked("ep-lock"):
+            queue.put(time.monotonic() - started)
+
+    ctx = mp.get_context("fork")
+    queue = ctx.Queue()
+    first = ctx.Process(target=hold, args=(queue,))
+    first.start()
+    assert queue.get(timeout=5) == "held"
+    second = ctx.Process(target=wait_measure, args=(queue,))
+    second.start()
+    waited = queue.get(timeout=5)
+    first.join(5)
+    second.join(5)
+    assert waited >= 0.4, f"second process did not wait on flock: {waited:.2f}s"

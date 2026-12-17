@@ -12,9 +12,12 @@ CAS по ожидаемой эпохе, ``tmp + rename + fsync`` (SDD §7.2). Р
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,6 +111,27 @@ class EpochStore:
 
     def __init__(self, state_root: Path) -> None:
         self.state_root = Path(state_root)
+        self._thread_lock = threading.RLock()
+
+    def _lock_path(self, epishu_id: str) -> Path:
+        return epochs_dir(self.state_root) / f"{safe_epishu_id(epishu_id)}.lock"
+
+    @contextmanager
+    def _locked(self, epishu_id: str):
+        """Сериализация read/CAS/write: RLock (потоки) + flock (процессы)."""
+        safe_epishu_id(epishu_id)
+        path = self._lock_path(epishu_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._thread_lock:
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
     def read(self, epishu_id: str) -> EpochRecord:
         """Текущая эпоха. Нет файла → эпоха 0 (инкарнаций ещё не было)."""
@@ -147,21 +171,22 @@ class EpochStore:
             raise EpochConflict(
                 "cas_conflict", f"bad incarnation_id: {incarnation_id!r}"
             )
-        current = self.read(epishu_id)
-        if expected != current.epoch:
-            raise EpochConflict(
-                "cas_conflict",
-                f"expected epoch {expected}, current {current.epoch}",
-            )
-        record = EpochRecord(epishu_id, current.epoch + 1, incarnation_id)
-        payload = {
-            "epishu_id": record.epishu_id,
-            "epoch": record.epoch,
-            "incarnation_id": record.incarnation_id,
-        }
-        text = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
-        _write_atomic(epoch_file(self.state_root, epishu_id), text)
-        return record
+        with self._locked(epishu_id):
+            current = self.read(epishu_id)
+            if expected != current.epoch:
+                raise EpochConflict(
+                    "cas_conflict",
+                    f"expected epoch {expected}, current {current.epoch}",
+                )
+            record = EpochRecord(epishu_id, current.epoch + 1, incarnation_id)
+            payload = {
+                "epishu_id": record.epishu_id,
+                "epoch": record.epoch,
+                "incarnation_id": record.incarnation_id,
+            }
+            text = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+            _write_atomic(epoch_file(self.state_root, epishu_id), text)
+            return record
 
     def check(self, epishu_id: str, *, epoch: int, incarnation_id: str) -> None:
         """Sink-проверка: ``epoch == current`` и тот же ``incarnation_id``."""

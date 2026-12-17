@@ -87,6 +87,7 @@ class HarnessBinding:
     created_at: float
     last_seen: float
     lease_ttl_s: float
+    epoch: int = 0
 
 
 def _require_text(value: object, what: str) -> str:
@@ -112,6 +113,7 @@ def _binding_from_dict(raw: object) -> HarnessBinding:
             created_at=float(raw["created_at"]),
             last_seen=float(raw["last_seen"]),
             lease_ttl_s=float(raw["lease_ttl_s"]),
+            epoch=int(raw.get("epoch") or 0),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise BindError("corrupt", f"bad binding record: {exc}") from exc
@@ -224,6 +226,7 @@ class BindingRegistry:
             binding,
             last_seen=self.clock(),
             session_id=session_id or binding.session_id,
+            epoch=self.epoch_store.current_epoch(binding.epishu_id),
         )
         bindings[updated.epishu_id] = updated
         self._save(bindings)
@@ -263,13 +266,20 @@ class BindingRegistry:
                     "revoked", f"binding for {epishu_id!r} is revoked"
                 )
             if prev is not None and prev.status == "active":
-                if prev.harness == harness and prev.host == host:
+                current_epoch = self.epoch_store.current_epoch(epishu_id)
+                if prev.epoch != current_epoch:
+                    # Crash-recovery: эпоха поднята, но binding не сохранён
+                    # (или revoke оборвался после bump) — прежняя инкарнация
+                    # недействительна; оформляем новую инкарнацию.
+                    pass
+                elif prev.harness == harness and prev.host == host:
                     return self._touch(bindings, prev, session_id)
-                raise SecondAttach(
-                    "second_attach",
-                    f"binding for {epishu_id!r} is active on "
-                    f"{prev.harness}/{prev.host}",
-                )
+                else:
+                    raise SecondAttach(
+                        "second_attach",
+                        f"binding for {epishu_id!r} is active on "
+                        f"{prev.harness}/{prev.host}",
+                    )
             now = self.clock()
             incarnation_id = uuid.uuid4().hex
             epoch = self.epoch_store.bump(
@@ -290,8 +300,9 @@ class BindingRegistry:
                 created_at=now,
                 last_seen=now,
                 lease_ttl_s=float(self.lease_ttl_s),
+                epoch=int(epoch),
             )
-            del epoch  # авторитетность эпохи — только в EpochStore
+            del epoch  # авторитетность эпохи — только в EpochStore (binding хранит снимок для recovery)
             bindings[epishu_id] = binding
             self._save(bindings)
             return binding
