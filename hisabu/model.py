@@ -136,7 +136,10 @@ class Usage:
         cost = self.cost
         if isinstance(cost, bool) or not isinstance(cost, (int, float)):
             raise InvalidUsage("cost must be a finite non-negative number")
-        cost = float(cost)
+        try:
+            cost = float(cost)
+        except OverflowError:
+            raise InvalidUsage("cost must be a finite non-negative number") from None
         if not math.isfinite(cost) or cost < 0:
             raise InvalidUsage("cost must be a finite non-negative number")
         object.__setattr__(self, "cost", cost)
