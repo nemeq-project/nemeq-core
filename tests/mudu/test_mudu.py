@@ -304,3 +304,11 @@ def test_metrics_endpoint(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_payload_agent_is_forwarded_to_idu(cfg):
+    fake = FakeIdu()
+    mudu = Mudu(cfg, fake)
+    status, _body = _turn(mudu, agent="selftest")
+    assert status == 200
+    assert fake.calls[0]["agent"] == "selftest"

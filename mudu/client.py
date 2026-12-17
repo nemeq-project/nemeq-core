@@ -74,9 +74,10 @@ class IduClient:
         initiator: str | None = None,
         max_tokens: int | None = None,
         grant_token: str | None = None,
+        agent: str | None = None,
     ) -> dict:
         payload: dict = {
-            "agent": self.agent,
+            "agent": agent or self.agent,
             "provider": provider,
             "model": model,
             "messages": messages,
