@@ -51,7 +51,10 @@ def _valid_epoch(v: object) -> bool:
 def _validated_ttl(v: object) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise IssuerError("invalid_config", "ttl_s must be a number")
-    ttl = float(v)
+    try:
+        ttl = float(v)
+    except OverflowError:
+        raise IssuerError("invalid_config", "ttl_s out of range") from None
     if not math.isfinite(ttl) or ttl <= 0.0 or ttl > MAX_TTL_S:
         raise IssuerError("invalid_config", "ttl_s out of range")
     return ttl
@@ -168,11 +171,17 @@ class QatumIssuer:
         ttl_eff = self.ttl_s if ttl_s is None else ttl_s
         if isinstance(ttl_eff, bool) or not isinstance(ttl_eff, (int, float)):
             raise IssuerError("invalid_ttl")
-        ttl_eff = float(ttl_eff)
+        try:
+            ttl_eff = float(ttl_eff)
+        except OverflowError:
+            raise IssuerError("invalid_ttl") from None
         if not math.isfinite(ttl_eff) or ttl_eff <= 0.0 or ttl_eff > MAX_TTL_S:
             raise IssuerError("invalid_ttl")
-        exp = now_eff + ttl_eff
-        if not math.isfinite(exp):
+        try:
+            exp = now_eff + ttl_eff
+        except (OverflowError, TypeError):
+            raise IssuerError("invalid_ttl") from None
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or not math.isfinite(exp):
             raise IssuerError("invalid_ttl")
         epoch = self._resolve_epoch(epishu_id, incarnation_epoch)
         use_jti = jti if jti is not None else self.jti_factory()

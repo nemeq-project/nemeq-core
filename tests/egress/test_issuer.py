@@ -378,3 +378,17 @@ def test_load_private_key_uses_nofollow_and_same_fd(tmp_path, monkeypatch):
     assert isinstance(key, Ed25519PrivateKey)
     assert int(seen["flags"]) & getattr(os, "O_NOFOLLOW", 0), "нужен O_NOFOLLOW"
     assert fds and fds[0] == seen["fd"], "fstat должен быть на том же fd, что и open"
+
+
+def test_huge_int_ttl_and_now_are_issuer_errors(priv):
+    """Огромные int (10**10000) не должны ронять OverflowError — только IssuerError."""
+    with pytest.raises(IssuerError) as ei:
+        QatumIssuer(priv, audience=AUD, current_epoch=_epoch_fn(), ttl_s=10**10000)
+    assert ei.value.code == "invalid_config"
+    iss = make_issuer(priv)
+    with pytest.raises(IssuerError) as ei:
+        iss.issue(EID, ORIGIN, "GET", PATH, ttl_s=10**10000)
+    assert ei.value.code == "invalid_ttl"
+    with pytest.raises(IssuerError) as ei:
+        iss.issue(EID, ORIGIN, "GET", PATH, now=10**10000)
+    assert ei.value.code == "invalid_ttl"
