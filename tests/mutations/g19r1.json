@@ -1,0 +1,66 @@
+[
+  {
+    "id": "G19R1-M1",
+    "what": "BEGIN IMMEDIATE -> BEGIN: гонка check-then-act",
+    "file": "hisabu/store.py",
+    "old": "self._conn.execute(\"BEGIN IMMEDIATE\")",
+    "new": "self._conn.execute(\"BEGIN\")",
+    "test": "tests/hisabu/test_concurrency.py::test_parallel_reserves_do_not_exceed_remaining_quota"
+  },
+  {
+    "id": "G19R1-M2",
+    "what": "отключён идемпотентный возврат существующего (call_id, attempt_id)",
+    "file": "hisabu/store.py",
+    "old": "            if existing is not None:\n                return self._row_to_reservation(existing)\n",
+    "new": "            if False:\n                return self._row_to_reservation(existing)\n",
+    "test": "tests/hisabu/test_core.py::test_idempotent_attempt_and_new_attempt"
+  },
+  {
+    "id": "G19R1-M3",
+    "what": "отключена проверка max_tokens_per_day",
+    "file": "hisabu/store.py",
+    "old": "                if (\n                    quota.max_tokens_per_day is not None\n                    and used_tokens + estimated_tokens > quota.max_tokens_per_day\n                ):",
+    "new": "                if (\n                    False\n                    and used_tokens + estimated_tokens > quota.max_tokens_per_day\n                ):",
+    "test": "tests/hisabu/test_core.py::test_quota_chain_parent_limit_and_child_limit"
+  },
+  {
+    "id": "G19R1-M4",
+    "what": "sweep переводит reserved в unknown вместо expired",
+    "file": "hisabu/store.py",
+    "old": "                if row[\"state\"] == \"reserved\" and row[\"sent_at\"] is None:\n                    new_state = \"expired\"",
+    "new": "                if False:\n                    new_state = \"expired\"",
+    "test": "tests/hisabu/test_core.py::test_sweep_expires_reserved_and_unknown_holds_slot"
+  },
+  {
+    "id": "G19R1-M5",
+    "what": "mark_sent не меняет состояние reserved -> sent",
+    "file": "hisabu/store.py",
+    "old": "\"UPDATE reservations SET state = 'sent', sent_at = ? \"",
+    "new": "\"UPDATE reservations SET state = 'reserved', sent_at = ? \"",
+    "test": "tests/hisabu/test_core.py::test_abort_commit_idempotency_and_state_rules"
+  },
+  {
+    "id": "G19R1-M6",
+    "what": "отключена проверка устаревшего policy_version",
+    "file": "hisabu/store.py",
+    "old": "        if row[\"value\"] != self._policy_version:\n            raise PolicyStale(self._policy_version, row[\"value\"])",
+    "new": "        if False:\n            raise PolicyStale(self._policy_version, row[\"value\"])",
+    "test": "tests/hisabu/test_core.py::test_policy_version_recorded_and_stale_snapshot"
+  },
+  {
+    "id": "G19R1-M7",
+    "what": "повторный commit с другим usage не даёт ReservationConflict",
+    "file": "hisabu/store.py",
+    "old": "            if state == \"committed\":\n                if self._ledger_result_matches(\n                    reservation_id, usage, pricing_version=pricing_version\n                ):\n                    return\n                raise ReservationConflict(\n                    reservation_id, \"repeat commit differs from the recorded result\"\n                )",
+    "new": "            if state == \"committed\":\n                return",
+    "test": "tests/hisabu/test_core.py::test_abort_commit_idempotency_and_state_rules"
+  },
+  {
+    "id": "G19R1-M8",
+    "what": "reconcile(not_consumed) не освобождает слот unknown",
+    "file": "hisabu/store.py",
+    "old": "                else:\n                    self._conn.execute(\n                        \"UPDATE reservations SET state = 'expired' WHERE reservation_id = ?\",\n                        (reservation_id,),\n                    )\n                return\n\n            if state == \"reserved\" and now >= float(row[\"expires_at\"]):",
+    "new": "                else:\n                    self._conn.execute(\n                        \"UPDATE reservations SET state = 'unknown' WHERE reservation_id = ?\",\n                        (reservation_id,),\n                    )\n                return\n\n            if state == \"reserved\" and now >= float(row[\"expires_at\"]):",
+    "test": "tests/hisabu/test_core.py::test_reconcile_unknown_consumed_and_not_consumed"
+  }
+]
