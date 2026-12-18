@@ -283,15 +283,21 @@ class Gateway:
                 return self._error_result(request, TimeoutUnknown(0), "timeout_unknown")
             return self._dedup_hit(request, cached)
         self.effects.put_pending(eid)
+        result: CallResult | None = None
         try:
             result = self._execute(request)
         finally:
-            if self._cacheable(result):
+            if result is None:
+                # _execute бросил исключение: pending-ключ снимаем, исходную
+                # ошибку не маскируем UnboundLocalError в finally.
+                self.effects.discard(eid)
+            elif self._cacheable(result):
                 self.effects.put(eid, self._result_to_dict(result))
             else:
                 # Транзиентный отказ (квота, лиз, эпоха, провайдер): ключ
                 # снимается, чтобы повтор исполнился заново.
                 self.effects.discard(eid)
+        assert result is not None
         return result
 
     @staticmethod

@@ -426,3 +426,19 @@ def test_metric_agent_label_is_normalized(tmp_path):
     assert _metric_agent("UPPER") == "other"
     assert _metric_agent(None) == "other"
     assert _metric_agent("x" * 33) == "other"
+
+
+def test_execute_exception_not_masked_by_finally(gateway):
+    """_execute бросил исключение — оно пробрасывается, pending-ключ снимается (не UnboundLocalError)."""
+    def boom(request):
+        raise RuntimeError("provider crashed")
+
+    gateway._execute = boom
+    with pytest.raises(RuntimeError, match="provider crashed"):
+        gateway.call(make_request())
+    # pending-ключ снят (повтор не получит TimeoutUnknown)
+    eid = __import__("idu.gateway", fromlist=["effect_id"]).effect_id(
+        "vera", "routerai", "deepseek/deepseek-v4.1-flash",
+        [{"role": "user", "content": "сколько будет 2+2"}], None, None, 0,
+    )
+    assert gateway.effects.get(eid) is None
