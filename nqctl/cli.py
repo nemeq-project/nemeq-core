@@ -460,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "local_init", False):
         from .init import run_init
         config = load_config()
-        client = Client(resolve_url(args.api_url, config), resolve_actor(args.actor, config))
+        client = Client(resolve_url(args.api_url, config),
+                        resolve_actor(args.actor, config) or "root")
         code, payload = run_init(args.config_dir, client)
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return code
