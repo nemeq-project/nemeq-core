@@ -4,9 +4,9 @@ from __future__ import annotations
 BOOTSTRAP_GRANTS = {
     "admin": {"subject": "root", "role": "admin", "scope": "*", "verbs": ["*"]},
     "massaru": {"subject": "massaru", "role": "ops", "scope": "*",
-                "verbs": ["get", "list", "watch", "create", "update", "delete"]},
+                "verbs": ["get", "list", "watch", "create", "update", "delete", "status"]},
     "ui-api": {"subject": "ui-api", "role": "ops", "scope": "*",
-               "verbs": ["get", "list", "watch", "create", "update", "delete"]},
+               "verbs": ["get", "list", "watch", "create", "update", "delete", "status"]},
     "mudu": {"subject": "mudu", "role": "ops", "scope": "*",
              "verbs": ["get", "list", "watch"]},
     "idu": {"subject": "idu", "role": "ops", "scope": "*",
