@@ -41,7 +41,7 @@ def _default_run_dir() -> Path:
     return Path("run").resolve()
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, Any], *, mode: int = 0o640) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle_fd, temp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", dir=str(path.parent)
@@ -54,7 +54,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         # idu reads the registry under its own UID; share it via group nemeq.
         # Режим выставляем ДО атомарного replace: читатель не увидит файл с 0600.
-        os.chmod(temp_name, 0o640)
+        os.chmod(temp_name, mode)
         os.replace(temp_name, path)
     finally:
         if os.path.exists(temp_name):
@@ -124,6 +124,8 @@ def locked_state(run_dir: Path) -> Iterator[dict[str, Any]]:
 
 
 def _write_status(run_dir: Path, state: str) -> None:
+    # Статус (state/pid/updated — не секрет) читает handler capd от агента
+    # subur-capd (не в группе nemeq) → 0644; capd_state.json остаётся 0640.
     _write_json_atomic(
         run_dir / STATUS_NAME,
         {
@@ -131,6 +133,7 @@ def _write_status(run_dir: Path, state: str) -> None:
             "state": state,
             "updated": time.time(),
         },
+        mode=0o644,
     )
 
 
