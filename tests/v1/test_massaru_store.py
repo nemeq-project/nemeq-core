@@ -848,3 +848,12 @@ def test_no_lmdb_dependency():
     assert "lmdb" not in source.lower()
     for method in ("get", "list", "put", "delete", "watch", "snapshot", "fsck"):
         assert callable(getattr(Store, method))
+
+
+def test_no_anchor_sink_stays_writable(tmp_path: Path):
+    store = Store(tmp_path / "store", max_anchor_lag_rev=0, max_anchor_lag_seconds=0.0)
+    assert store.anchor_status == "DEGRADED"
+    store.put("epishu/e1", {"spec": {}}, expected_rev=0)
+    store.put("epishu/e2", {"spec": {}}, expected_rev=0)
+    assert store.read_only is False
+    store.close()

@@ -11,6 +11,7 @@ from .api_types import EpishuSpec, EpishuStatus
 from .apply import ApplyResult, apply_plan
 from .mcp_client import MCPClientError, McpDataClient
 from .observe import observe_package
+from .package_layout import layout_update_allowed, materialize_package_layout
 from .reconcile import ObservedEpishu, ReconcilePlan, reconcile
 
 
@@ -62,6 +63,15 @@ class Controller:
         spec = _spec_from_dict(spec_data)
         status_data = claimed.get("status") if isinstance(claimed.get("status"), dict) else {}
         status = _status_from_dict(status_data)
+        if spec.package_digest:
+            try:
+                materialize_package_layout(
+                    self.state_root, name, spec.package_digest,
+                    package_revision=spec.package_revision,
+                    allow_replace=layout_update_allowed(status.phase),
+                )
+            except Exception as exc:  # noqa: BLE001 - reconcile reports layout_missing
+                log.warning("package materialization for %s failed: %s", name, exc)
         observed = ObservedEpishu(
             layout_exists=True,
             package=observe_package(self.state_root, name, spec),
