@@ -854,6 +854,12 @@ class Store:
         return max(0, self._rev - self._sink_ack_rev)
 
     def _check_anchor_lag(self) -> None:
+        # Minimal/offline installs without an off-host sink must remain
+        # writable: DEGRADED is a diagnostic, not a fail-closed mode.  If a
+        # sink is configured but unreachable/degraded, the lag check below
+        # still fails closed.
+        if self._anchor_sink is None:
+            return
         if self._anchor_status == "OK":
             return
         lag = self._anchor_lag()
