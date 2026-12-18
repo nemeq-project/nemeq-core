@@ -140,11 +140,14 @@ def main(argv: list[str] | None = None) -> int:
     from massaru.staging import resolve_staging_root
     from .bootstrap import ensure_bootstrap_grants
 
-    # G20 #376: fresh installation needs an initial admin/service grants.
+    # G20 #376: fresh installation needs initial admin/service grants.
+    # Fail-closed: без грантов API не стартует (иначе massaru/nqctl получат Forbidden).
     try:
         ensure_bootstrap_grants(store)
     except Exception as exc:  # noqa: BLE001 - bootstrap must be visible
         print(f"apiserver: bootstrap grants failed: {exc}", file=sys.stderr, flush=True)
+        store.close()
+        return 1
 
     # T4.2: lease API требует ключ; без него — fail-fast (не генерировать на лету).
     if not os.environ.get("NEMEQ_LEASE_KEY"):

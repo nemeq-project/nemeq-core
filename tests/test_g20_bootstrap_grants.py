@@ -42,3 +42,19 @@ def test_bootstrap_grants_does_not_touch_custom_grants(tmp_path):
         assert {g["name"] for g in store.list("grants/")[0]} == {"custom"}
     finally:
         store.close()
+
+
+def test_bootstrap_failure_aborts_api_startup(tmp_path, monkeypatch):
+    """Ошибка bootstrap grants → ненулевой код выхода, API не стартует."""
+    import apiserver.__main__ as m
+    import apiserver.bootstrap as b
+
+    def boom(store):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(b, "ensure_bootstrap_grants", boom)
+    called = []
+    monkeypatch.setattr(m, "serve", lambda *a, **k: called.append(True))
+    rc = m.main([str(tmp_path / "store")])
+    assert rc == 1
+    assert called == []
