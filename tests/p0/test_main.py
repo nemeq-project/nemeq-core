@@ -33,3 +33,18 @@ def test_build_parser_defaults():
 
 def test_public_constant():
     assert PUBLIC == "nq"
+
+
+def test_state_root_cli_overrides_env_outside_home(monkeypatch, tmp_path):
+    """G20/#376: --state-root (юнит) обходит ограничение env NEMEQ_VAR_ROOT."""
+    import apiserver.__main__ as m
+    monkeypatch.setenv("NEMEQ_VAR_ROOT", str(tmp_path / "outside"))
+    args = build_parser().parse_args(["--state-root", str(tmp_path / "var")])
+    monkeypatch.setattr(m, "_STATE_ROOT", args.state_root)
+    assert str(resolve_store(args)) == str(tmp_path / "var" / "store")
+    # без явного --state-root env вне home по-прежнему запрещён
+    monkeypatch.setattr(m, "_STATE_ROOT", None)
+    import pytest
+    from massaru.layout import PathError
+    with pytest.raises(PathError):
+        resolve_store(args)

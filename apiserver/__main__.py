@@ -14,6 +14,10 @@ from apiserver.server import serve
 
 PUBLIC: str = "nq"
 
+# G20/#376: явный state-root из CLI (юнит передаёт --state-root /var/lib/nemeq).
+# Env NEMEQ_VAR_ROOT вне home по-прежнему требует явного решения оператора.
+_STATE_ROOT: str | None = None
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nemeq-apiserver")
@@ -21,6 +25,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--version", action="store_true")
+    parser.add_argument("--state-root", default=None,
+                        help="явный mutable-корень (напр. /var/lib/nemeq)")
     return parser
 
 
@@ -31,7 +37,7 @@ def resolve_store(args: argparse.Namespace) -> Path:
     if env:
         return Path(env)
     from massaru.layout import resolve_all
-    return resolve_all().store
+    return resolve_all(state_root=_STATE_ROOT).store
 
 
 def store_status(check_identity: bool = True) -> dict:
@@ -50,7 +56,7 @@ def store_status(check_identity: bool = True) -> dict:
         from massaru import store_fsck
         from massaru.layout import resolve_all
 
-        resolved = resolve_all()
+        resolved = resolve_all(state_root=_STATE_ROOT)
         if not resolved.store.is_dir():
             # `verify()` на отсутствующем сторе возвращает ok=True/rev=0:
             # «стора нет» было бы неотличимо от «стор пуст и здоров».
@@ -100,7 +106,7 @@ def identity_snapshot() -> tuple[dict, dict]:
         from massaru.instance import check_store_identity, load
         from massaru.layout import resolve_all
 
-        resolved = resolve_all()
+        resolved = resolve_all(state_root=_STATE_ROOT)
         info = load(resolved)
         identity = {
             "instance": info.name,
@@ -127,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.version:
         print("nemeq-apiserver 0.1.0")
         return 0
+    global _STATE_ROOT
+    _STATE_ROOT = args.state_root
     store_path = resolve_store(args)
     store = Store(store_path)
     from massaru.staging import resolve_staging_root
