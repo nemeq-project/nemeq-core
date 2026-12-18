@@ -11,6 +11,9 @@ def test_bootstrap_grants_only_when_empty(tmp_path):
         assert grants["admin"]["subject"] == "root"
         assert grants["admin"]["role"] == "admin"
         assert grants["massaru"]["role"] == "ops"
+        from apiserver.rbac import grant_verb_allows
+        assert grant_verb_allows({"spec": grants["massaru"]}, "status") is True
+        assert grant_verb_allows({"spec": grants["ui-api"]}, "status") is True
         assert ensure_bootstrap_grants(store) == []
     finally:
         store.close()
