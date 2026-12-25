@@ -26,5 +26,19 @@
     "old": "        except KillSwitchError:\n            return True",
     "new": "        except KillSwitchError:\n            return False",
     "test": "tests/egress/test_admin.py::test_kill_switch_unreadable_state_fail_closed"
+  },
+  {
+    "name": "G16R6-M5_watcher_does_not_cancel",
+    "file": "egress/fetcher.py",
+    "old": "        while not self._stop.wait(self.kill_switch_poll):\n            if self._kill_switch_enabled():\n                self.cancel_active()",
+    "new": "        while not self._stop.wait(self.kill_switch_poll):\n            if self._kill_switch_enabled():\n                pass",
+    "test": "tests/egress/test_admin.py::test_cli_kill_switch_cancels_inflight_in_gateway_process"
+  },
+  {
+    "name": "G16R6-M6_read_calls_not_audited",
+    "file": "egress/admin.py",
+    "old": "        self._record(actor, \"status\", \"ok\")",
+    "new": "        pass",
+    "test": "tests/egress/test_admin.py::test_read_calls_and_errors_are_audited"
   }
 ]

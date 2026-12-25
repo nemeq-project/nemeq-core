@@ -320,7 +320,8 @@ class EgressFetcher:
                  context: ssl.SSLContext | None = None,
                  extra_deny: Iterable[str] = (),
                  qatum_verifier: QatumVerifier | None = None,
-                 kill_switch: Any | None = None) -> None:
+                 kill_switch: Any | None = None,
+                 kill_switch_poll: float = 0.05) -> None:
         if max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
         if max_dns_workers is not None and max_dns_workers <= 0:
@@ -333,9 +334,20 @@ class EgressFetcher:
         self.extra_deny = tuple(extra_deny)
         self.qatum_verifier = qatum_verifier
         self.kill_switch = kill_switch
+        if kill_switch_poll <= 0:
+            raise ValueError("kill_switch_poll must be positive")
+        self.kill_switch_poll = kill_switch_poll
         self._active_lock = threading.Lock()
         self._active: dict[int, dict[str, Any]] = {}
         self._tls = threading.local()
+        self._stop = threading.Event()
+        self._watcher: threading.Thread | None = None
+        if kill_switch is not None:
+            # Наблюдатель за durable-флагом: включение через CLI в другом
+            # процессе отменяет активные запросы этого gateway.
+            self._watcher = threading.Thread(
+                target=self._watch_kill_switch, name="babu-kill-switch", daemon=True)
+            self._watcher.start()
         ctx = context or ssl.create_default_context()
         if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
             raise ValueError(
@@ -397,6 +409,12 @@ class EgressFetcher:
                 except Exception:  # noqa: BLE001
                     pass
         return len(entries)
+
+    def _watch_kill_switch(self) -> None:
+        """Poll durable kill switch (file written by CLI in another process)."""
+        while not self._stop.wait(self.kill_switch_poll):
+            if self._kill_switch_enabled():
+                self.cancel_active()
 
     def _exchange(self, conn: Any, request: FetchRequest, max_bytes: int) -> tuple[int, bytes, bool]:
         try:
@@ -576,5 +594,8 @@ class EgressFetcher:
             raise
 
     def close(self) -> None:
-        """Остановить DNS-пул (зависшие задачи не ждём)."""
+        """Остановить наблюдатель kill switch и DNS-пул (зависшие задачи не ждём)."""
+        self._stop.set()
+        if self._watcher is not None:
+            self._watcher.join(timeout=1.0)
         self._dns_pool.shutdown(wait=False)

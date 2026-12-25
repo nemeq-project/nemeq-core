@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pwd
 import sys
 import threading
 import time
@@ -124,22 +125,28 @@ class AdminService:
     def status(self, actor: str) -> dict[str, Any]:
         role = self._require_admin(actor, "status")
         view = self.policy.export_view()
-        return {
+        result = {
             "actor": actor, "role": role, "policy_version": view["version"],
             "groups": sorted(view["groups"]), "assignments": view["assignments"],
             "kill_switch": self.kill_switch.state(),
         }
+        self._record(actor, "status", "ok")
+        return result
 
     def show_policy(self, actor: str) -> dict[str, Any]:
         self._require_admin(actor, "policy.show")
         view = self.policy.export_view()
-        return {"version": view["version"], "groups": view["groups"],
-                "assignments": view["assignments"],
-                "kill_switch": self.kill_switch.is_enabled()}
+        result = {"version": view["version"], "groups": view["groups"],
+                  "assignments": view["assignments"],
+                  "kill_switch": self.kill_switch.is_enabled()}
+        self._record(actor, "policy.show", "ok", version=view["version"])
+        return result
 
     def group_show(self, actor: str, name: str) -> dict[str, Any] | None:
         self._require_admin(actor, "group.show")
-        return self.policy.group(name)
+        result = self.policy.group(name)
+        self._record(actor, "group.show", "ok", group=name)
+        return result
 
     def list_audit(self, actor: str, limit: int = 100) -> list[dict[str, Any]]:
         self._require_admin(actor, "audit.list")
@@ -150,7 +157,9 @@ class AdminService:
         rows.extend(self.kill_switch.audit(limit * 2))
         rows.extend(self.admin_audit(limit * 2))
         rows.sort(key=lambda r: float(r.get("ts", 0)))
-        return rows[-limit:]
+        result = rows[-limit:]
+        self._record(actor, "audit.list", "ok", limit=limit)
+        return result
 
     # ---------- policy mutations ----------
     def put_group(self, actor: str, name: str, group: dict[str, Any]) -> dict[str, Any]:
@@ -208,32 +217,52 @@ class AdminAPI:
             "kill_switch.off": service.kill_switch_off,
         }
 
+    def _safe_record(self, actor: str, action: str, result: str, detail: str = "") -> None:
+        try:
+            self.service._record(actor, action, result, detail)
+        except AdminError:
+            pass
+
     def call(self, actor: str, action: str, **params: Any) -> dict[str, Any]:
         fn = self._actions.get(action)
         if fn is None:
+            self._safe_record(actor, action, "error", "unknown_action")
             return {"ok": False, "code": "unknown_action", "http_status": 404,
                     "message": action}
         try:
             result = fn(actor, **params)
             return {"ok": True, "result": result}
         except AdminError as exc:
+            if exc.code != "forbidden":
+                self._safe_record(actor, action, "error", exc.code)
             return {"ok": False, "code": exc.code, "http_status": exc.http_status,
                     "message": str(exc)}
         except PolicyError as exc:
+            self._safe_record(actor, action, "error", exc.code)
             status = 400
             if exc.code in ("group_missing", "not_assigned", "version_missing"):
                 status = 404
             return {"ok": False, "code": exc.code, "http_status": status,
                     "message": str(exc)}
         except KillSwitchError as exc:
+            self._safe_record(actor, action, "error", exc.code)
             return {"ok": False, "code": exc.code, "http_status": 503,
                     "message": str(exc)}
         except TypeError as exc:
+            self._safe_record(actor, action, "error", "bad_params")
             return {"ok": False, "code": "bad_params", "http_status": 400,
                     "message": str(exc)}
 
 
 # ---------- CLI ----------
+def os_actor() -> str:
+    """Trusted OS identity for the CLI process (never taken from user input)."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (KeyError, OSError):  # pragma: no cover - экзотическое окружение
+        raise AdminError("no_os_identity", 503, "cannot resolve process user")
+
+
 def _build_service(args: argparse.Namespace) -> AdminService:
     policy_path = args.policy or os.environ.get("NEMEQ_EGRESS_POLICY", "")
     roles_path = args.roles or os.environ.get("NEMEQ_EGRESS_ROLES", "")
@@ -271,8 +300,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--roles", default=None, help="path to roles JSON")
     parser.add_argument("--kill-switch", dest="kill_switch", default=None,
                         help="path to kill_switch.json")
-    parser.add_argument("--actor", default=os.environ.get("NEMEQ_ADMIN_ACTOR", ""),
-                        help="admin actor id (role comes from roles JSON)")
+    # Идентичность CLI берётся из ОС (passwd по uid процесса); --actor нет.
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status")
@@ -332,6 +360,7 @@ def _dispatch(args: argparse.Namespace, api: AdminAPI) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        args.actor = os_actor()
         service = _build_service(args)
         out = _dispatch(args, AdminAPI(service))
     except AdminError as exc:

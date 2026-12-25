@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -235,6 +236,11 @@ def test_kill_switch_unreadable_state_fail_closed(tmp_path):
 
 # ---------- CLI ----------
 
+def _os_user() -> str:
+    import pwd as _pwd
+    return _pwd.getpwuid(os.getuid()).pw_name
+
+
 def _cli(*args, env_extra=None):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
@@ -246,38 +252,127 @@ def _cli(*args, env_extra=None):
     )
 
 
+def test_read_calls_and_errors_are_audited(tmp_path):
+    svc, api, policy, ks, _ = _setup(tmp_path)
+    _authorize_org(svc, api)
+    assert api.call("usr_admin", "status")["ok"]
+    assert api.call("usr_admin", "policy.show")["ok"]
+    assert api.call("usr_admin", "group.show", name="web")["ok"]
+    assert api.call("usr_admin", "audit.list", limit=10)["ok"]
+    bad = api.call("usr_admin", "group.put", name="bad",
+                   group={"allow": [{"origin": "http://insecure"}]})
+    assert bad["ok"] is False and bad["code"] == "invalid_origin"
+    rows = svc.admin_audit()
+    pairs = [(row["action"], row["result"], row["actor"]) for row in rows]
+    for read_action in ("status", "policy.show", "group.show", "audit.list"):
+        assert (read_action, "ok", "usr_admin") in pairs
+    assert ("group.put", "error", "usr_admin") in pairs
+    # отказ не-админу тоже в журнале
+    assert api.call("usr_member", "status")["http_status"] == 403
+    pairs = [(row["action"], row["result"], row["actor"]) for row in svc.admin_audit()]
+    assert ("status", "deny", "usr_member") in pairs
+
+
 def test_cli_admin_flow(tmp_path):
+    user = _os_user()
     policy_path = tmp_path / "policy.json"
     roles_path = tmp_path / "roles.json"
-    roles_path.write_text(json.dumps(ROLES), encoding="utf-8")
+    roles_path.write_text(json.dumps({"roles": {user: "owner"}}), encoding="utf-8")
     base = ["--policy", str(policy_path), "--roles", str(roles_path)]
 
-    res = _cli(*base, "--actor", "usr_admin", "group", "put", "web",
-               "--json", json.dumps(GROUP))
+    res = _cli(*base, "group", "put", "web", "--json", json.dumps(GROUP))
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout)["ok"] is True
 
-    res = _cli(*base, "--actor", "usr_owner", "assign", "ep-1", "web")
+    res = _cli(*base, "assign", "ep-1", "web")
     assert res.returncode == 0
     assert json.loads(res.stdout)["result"]["version"] == 2
 
-    res = _cli(*base, "--actor", "usr_owner", "status")
+    res = _cli(*base, "status")
     out = json.loads(res.stdout)
     assert res.returncode == 0 and out["result"]["policy_version"] == 2
+    assert out["result"]["actor"] == user
 
-    res = _cli(*base, "--actor", "usr_admin", "kill-switch", "on",
-               "--reason", "cli test")
+    res = _cli(*base, "kill-switch", "on", "--reason", "cli test")
     out = json.loads(res.stdout)
     assert res.returncode == 0 and out["result"]["enabled"] is True
     assert json.loads((tmp_path / "kill_switch.json").read_text())["enabled"] is True
 
-    res = _cli(*base, "--actor", "usr_admin", "kill-switch", "off")
+    res = _cli(*base, "kill-switch", "off")
     assert res.returncode == 0
-    res = _cli(*base, "--actor", "usr_admin", "audit", "list", "--limit", "20")
+    res = _cli(*base, "audit", "list", "--limit", "20")
     out = json.loads(res.stdout)
     assert res.returncode == 0
     assert any(row.get("action") == "kill_switch.on" for row in out["result"])
 
-    res = _cli(*base, "--actor", "usr_member", "status")
+
+def test_cli_rejects_actor_spoofing_and_non_admin_os_user(tmp_path):
+    user = _os_user()
+    policy_path = tmp_path / "policy.json"
+    roles_path = tmp_path / "roles.json"
+    roles_path.write_text(json.dumps({"roles": {user: "owner"}}), encoding="utf-8")
+    base = ["--policy", str(policy_path), "--roles", str(roles_path)]
+    # подделка идентичности через --actor невозможна: флага нет
+    res = _cli(*base, "--actor", "usr_owner", "status")
+    assert res.returncode == 2
+    # OS-пользователь без админ-роли получает 403
+    member_roles = tmp_path / "roles_member.json"
+    member_roles.write_text(json.dumps({"roles": {user: "member"}}), encoding="utf-8")
+    res = _cli("--policy", str(policy_path), "--roles", str(member_roles),
+               "kill-switch", "on")
     out = json.loads(res.stdout)
     assert res.returncode == 1 and out["ok"] is False and out["http_status"] == 403
+    assert not (tmp_path / "kill_switch.json").exists()
+
+
+def test_cli_kill_switch_cancels_inflight_in_gateway_process(tmp_path):
+    """CLI в отдельном процессе включает switch → watcher gateway отменяет in-flight."""
+    user = _os_user()
+    started = threading.Event()
+    closed = threading.Event()
+    policy = PolicyStore(tmp_path / "policy.json")
+    ks = KillSwitch(tmp_path / "kill_switch.json")
+    roles_path = tmp_path / "roles.json"
+    roles_path.write_text(json.dumps({"roles": {user: "owner",
+                                               "usr_owner": "owner",
+                                               "usr_admin": "admin",
+                                               "usr_member": "member"}}),
+                          encoding="utf-8")
+    roles = RoleRegistry(roles_path)
+    svc = AdminService(policy, ks, roles)
+    api = AdminAPI(svc)
+    _authorize_org(svc, api)
+
+    fetcher = EgressFetcher(
+        policy, kill_switch=ks, qatum_verifier=_OkVerifier(),
+        resolver=lambda host: ["93.184.216.34"],
+        connection_factory=lambda **kw: _BlockingConn(started, closed),
+        kill_switch_poll=0.05,
+    )
+    errors: list[Exception] = []
+    done = threading.Event()
+
+    def run():
+        try:
+            fetcher.fetch("ep-1", "https://example.org/x", "GET", qatum="tok")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert started.wait(timeout=3), "запрос не дошёл до сети"
+    t0 = time.monotonic()
+    res = _cli("--policy", str(tmp_path / "policy.json"),
+               "--roles", str(roles_path), "--kill-switch", str(tmp_path / "kill_switch.json"),
+               "kill-switch", "on", "--reason", "cli from other process")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["result"]["enabled"] is True
+    assert done.wait(timeout=3), "активный запрос не отменён после CLI kill-switch on"
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"отмена заняла {elapsed:.2f}s — watcher не закрыл соединение"
+    assert closed.is_set(), "watcher не закрыл соединение активного запроса"
+    assert errors and isinstance(errors[0], FetchError)
+    assert errors[0].code == "kill_switch" and errors[0].http_status == 503
+    fetcher.close()
