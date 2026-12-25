@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -12,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
+import egress.fetcher as fetcher_mod
 from egress.admin import AdminAPI, AdminService, RoleRegistry
+from egress.admin_uds import serve_admin_uds, uds_call
 from egress.babu import BabuError, BabuService
 from egress.fetcher import EgressFetcher, FetchError
 from egress.killswitch import KillSwitch
@@ -376,3 +379,174 @@ def test_cli_kill_switch_cancels_inflight_in_gateway_process(tmp_path):
     assert errors and isinstance(errors[0], FetchError)
     assert errors[0].code == "kill_switch" and errors[0].http_status == 503
     fetcher.close()
+
+
+# ---------- UDS API: principal из peer credentials (SO_PEERCRED) ----------
+
+def _uds_raw(path: str, payload: dict) -> tuple[int, dict]:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(10)
+    sock.connect(path)
+    head = (
+        "POST /v1/admin/call HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(head + body)
+    chunks = []
+    while True:
+        data = sock.recv(65536)
+        if not data:
+            break
+        chunks.append(data)
+    sock.close()
+    raw = b"".join(chunks)
+    _head, _, payload_raw = raw.partition(b"\r\n\r\n")
+    status = int(raw.split(b" ", 2)[1])
+    return status, json.loads(payload_raw.decode("utf-8") or "{}")
+
+
+def test_admin_uds_peercred_actor_not_spoofable(tmp_path):
+    user = _os_user()
+    policy = PolicyStore(tmp_path / "policy.json")
+    ks = KillSwitch(tmp_path / "kill_switch.json")
+    roles_path = tmp_path / "roles.json"
+    roles_path.write_text(json.dumps({"roles": {user: "member", "usr_owner": "owner"}}),
+                          encoding="utf-8")
+    svc = AdminService(policy, ks, RoleRegistry(roles_path))
+    api = AdminAPI(svc)
+    sock_path = str(tmp_path / "admin.sock")
+    server = serve_admin_uds(api, sock_path, mode=0o660, dry_run=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # peer = OS-пользователь с ролью member → 403
+        out = uds_call(sock_path, "kill_switch.on", {"reason": "uds"})
+        assert out["ok"] is False and out["http_status"] == 403
+        assert ks.is_enabled() is False
+        # попытка передать чужой admin ID в теле → 400 actor_not_accepted, состояние не меняется
+        status, out = _uds_raw(sock_path, {"action": "kill_switch.on",
+                                           "actor": "usr_owner", "params": {}})
+        assert status == 400 and out["code"] == "actor_not_accepted"
+        assert ks.is_enabled() is False
+        # CLI через UDS (отдельный процесс, тот же OS-пользователь) → 403
+        res = _cli("--sock", sock_path, "kill-switch", "on")
+        assert res.returncode == 1 and json.loads(res.stdout)["http_status"] == 403
+        assert ks.is_enabled() is False
+        # роль OS-пользователя = owner → UDS-вызовы разрешены, actor = OS-пользователь
+        roles_path.write_text(json.dumps({"roles": {user: "owner"}}), encoding="utf-8")
+        out = uds_call(sock_path, "kill_switch.on", {"reason": "uds-owner"})
+        assert out["ok"] is True and out["result"]["enabled"] is True
+        assert ks.is_enabled() is True
+        status, out = _uds_raw(sock_path, {"action": "status", "params": {}})
+        assert status == 200 and out["ok"] is True
+        assert out["result"]["actor"] == user and out["result"]["role"] == "owner"
+        # аудит UDS-вызовов: actor из peercred
+        rows = svc.admin_audit()
+        assert any(r["action"] == "status" and r["actor"] == user for r in rows)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------- отмена in-flight на реальном сокете ----------
+
+class _RawSocketConn:
+    """Минимальный HTTP-conn поверх реального TCP-сокета (без TLS)."""
+
+    def __init__(self, port: int, **kw):
+        self.sock = socket.create_connection(("127.0.0.1", port),
+                                             timeout=kw.get("timeout", 5.0))
+
+    def putrequest(self, method, path, **kw):
+        pass
+
+    def putheader(self, name, value):
+        pass
+
+    def endheaders(self):
+        self.sock.sendall(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+
+    def getresponse(self):
+        data = self.sock.recv(4096)
+        if data == b"":
+            raise OSError("eof: connection closed")
+        raise OSError("unexpected response")
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def test_cli_kill_switch_cancels_inflight_on_real_socket(tmp_path, monkeypatch):
+    """Реальный TCP-сокет: CLI в отдельном процессе включает switch → recv прерывается."""
+    user = _os_user()
+    accepted = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def silent_server():
+        try:
+            conn, _ = srv.accept()
+            accepted.set()
+            while conn.recv(1024):
+                pass  # «молчащий» сервер: не отвечает, ждёт закрытия
+            conn.close()
+        except OSError:
+            pass
+
+    srv_thread = threading.Thread(target=silent_server, daemon=True)
+    srv_thread.start()
+
+    monkeypatch.setattr(fetcher_mod, "classify_ip", lambda value: "public")
+    policy = PolicyStore(tmp_path / "policy.json")
+    ks = KillSwitch(tmp_path / "kill_switch.json")
+    roles_path = tmp_path / "roles.json"
+    roles_path.write_text(json.dumps({"roles": {user: "owner",
+                                               "usr_owner": "owner",
+                                               "usr_admin": "admin"}}),
+                          encoding="utf-8")
+    svc = AdminService(policy, ks, RoleRegistry(roles_path))
+    api = AdminAPI(svc)
+    _authorize_org(svc, api)
+
+    fetcher = EgressFetcher(
+        policy, kill_switch=ks, qatum_verifier=_OkVerifier(),
+        resolver=lambda host: ["127.0.0.1"],
+        connection_factory=lambda **kw: _RawSocketConn(port),
+        kill_switch_poll=0.05,
+    )
+    errors: list[Exception] = []
+    done = threading.Event()
+
+    def run():
+        try:
+            fetcher.fetch("ep-1", "https://example.org/x", "GET", qatum="tok")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert accepted.wait(timeout=3), "соединение не дошло до реального сокета"
+    t0 = time.monotonic()
+    res = _cli("--policy", str(tmp_path / "policy.json"), "--roles", str(roles_path),
+               "kill-switch", "on", "--reason", "real socket")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert done.wait(timeout=3), "blocking recv не прерван после CLI kill-switch on"
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"отмена заняла {elapsed:.2f}s"
+    assert errors and isinstance(errors[0], FetchError)
+    assert errors[0].code == "kill_switch" and errors[0].http_status == 503
+    fetcher.close()
+    srv.close()

@@ -404,6 +404,12 @@ class EgressFetcher:
         for entry in entries:
             conn = entry.get("conn")
             if conn is not None:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, AttributeError):
+                        pass
                 try:
                     conn.close()
                 except Exception:  # noqa: BLE001

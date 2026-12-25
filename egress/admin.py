@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from egress.admin_uds import uds_call
 from egress.killswitch import KillSwitch, KillSwitchError
 from egress.policy import PolicyError, PolicyStore
 
@@ -300,6 +301,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--roles", default=None, help="path to roles JSON")
     parser.add_argument("--kill-switch", dest="kill_switch", default=None,
                         help="path to kill_switch.json")
+    parser.add_argument("--sock", default=os.environ.get("NEMEQ_ADMIN_SOCK", ""),
+                        help="admin UDS socket; actor from SO_PEERCRED")
     # Идентичность CLI берётся из ОС (passwd по uid процесса); --actor нет.
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -334,35 +337,46 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _dispatch(args: argparse.Namespace, api: AdminAPI) -> dict[str, Any]:
-    actor = args.actor
+def _action_args(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     if args.cmd == "status":
-        return api.call(actor, "status")
+        return "status", {}
     if args.cmd == "policy":
-        return api.call(actor, "policy.show")
+        return "policy.show", {}
     if args.cmd == "group":
         if args.group_cmd == "put":
-            return api.call(actor, "group.put", name=args.name, group=_load_group(args))
-        return api.call(actor, "group.show", name=args.name)
+            return "group.put", {"name": args.name, "group": _load_group(args)}
+        return "group.show", {"name": args.name}
     if args.cmd == "assign":
-        return api.call(actor, "assign", epishu_id=args.epishu_id, group=args.group)
+        return "assign", {"epishu_id": args.epishu_id, "group": args.group}
     if args.cmd == "unassign":
-        return api.call(actor, "unassign", epishu_id=args.epishu_id)
+        return "unassign", {"epishu_id": args.epishu_id}
     if args.cmd == "audit":
-        return api.call(actor, "audit.list", limit=args.limit)
+        return "audit.list", {"limit": args.limit}
     if args.cmd == "kill-switch":
         if args.state == "on":
-            return api.call(actor, "kill_switch.on", reason=args.reason)
-        return api.call(actor, "kill_switch.off", reason=args.reason)
+            return "kill_switch.on", {"reason": args.reason}
+        return "kill_switch.off", {"reason": args.reason}
     raise AdminError("unknown_action", 400, args.cmd)
+
+
+def _dispatch(args: argparse.Namespace, api: AdminAPI | None) -> dict[str, Any]:
+    action, params = _action_args(args)
+    if getattr(args, "sock", ""):
+        return uds_call(args.sock, action, params)
+    if api is None:  # pragma: no cover - защита от неверной сборки
+        raise AdminError("no_api", 500, "api is not configured")
+    return api.call(args.actor, action, **params)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         args.actor = os_actor()
-        service = _build_service(args)
-        out = _dispatch(args, AdminAPI(service))
+        if getattr(args, "sock", ""):
+            out = _dispatch(args, None)
+        else:
+            service = _build_service(args)
+            out = _dispatch(args, AdminAPI(service))
     except AdminError as exc:
         out = {"ok": False, "code": exc.code, "http_status": exc.http_status,
                "message": str(exc)}

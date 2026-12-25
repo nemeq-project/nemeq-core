@@ -40,5 +40,12 @@
     "old": "        self._record(actor, \"status\", \"ok\")",
     "new": "        pass",
     "test": "tests/egress/test_admin.py::test_read_calls_and_errors_are_audited"
+  },
+  {
+    "name": "G16R6-M7_uds_accepts_actor_field",
+    "file": "egress/admin_uds.py",
+    "old": "        if \"actor\" in payload:",
+    "new": "        if False:",
+    "test": "tests/egress/test_admin.py::test_admin_uds_peercred_actor_not_spoofable"
   }
 ]
