@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from egress.admin import AdminAPI, AdminService, RoleRegistry
 from egress.babu import BabuError, BabuService
-from egress.fetcher import EgressFetcher, FetchError
+from egress.fetcher import EgressFetcher, FetchError, parse_request
 from egress.killswitch import KillSwitch
 from egress.ledger import EgressGate, EgressLedger, LedgerError
 from egress.policy import PolicyStore
@@ -51,6 +52,7 @@ class _Resp:
 class _Conn:
     instances: list["_Conn"] = []
     response_status = 200
+    location = ""
 
     def __init__(self, **kw):
         self.kw = kw
@@ -68,7 +70,9 @@ class _Conn:
         pass
 
     def getresponse(self):
-        return _Resp(_Conn.response_status)
+        resp = _Resp(_Conn.response_status)
+        resp.location = _Conn.location
+        return resp
 
     def close(self):
         self.closed = True
@@ -77,6 +81,7 @@ class _Conn:
 def _reset():
     _Conn.instances = []
     _Conn.response_status = 200
+    _Conn.location = ""
 
 
 @pytest.fixture(autouse=True)
@@ -147,11 +152,12 @@ def test_r1_network_bypass_denied_before_dns(tmp_path):
 
 def test_r2_allow_to_private_redirect_denied(tmp_path):
     _Conn.response_status = 302  # сервер пытается увести на metadata/private
+    _Conn.location = "http://169.254.169.254/latest/meta-data/"
     f = _fetcher(tmp_path)
     with pytest.raises(FetchError) as ei:
         f.fetch(EP, ORIGIN + PATH, "GET", qatum="tok")
     assert ei.value.code == "redirect_denied"
-    assert len(_Conn.instances) == 1  # редирект не выполняется (повторного коннекта нет)
+    assert len(_Conn.instances) == 1  # по Location не идём (повторного коннекта нет)
     assert _Conn.instances[0].closed is True  # соединение закрыто
 
 
@@ -335,9 +341,19 @@ def test_r6_unavailable_policy_store_fail_closed(tmp_path):
         f2.fetch_gated(EP, ORIGIN + PATH, qatum="tok", gate=gate, ledger=ledger,
                        request_id="r1")
     assert ei.value.code.startswith("policy_unavailable")
+    assert ei.value.http_status == 503  # поломка policy, не отказ политики (403)
     assert calls == [] and _Conn.instances == []
     rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
     assert rows and rows[-1]["decision"] == "deny"
+    assert rows[-1]["reason"].startswith("policy_unavailable")
+    # полный путь BabuService.handle: битый policy → 503 + deny в ledger
+    babu = BabuService(f2, gate, _OkVerifier(), ledger)
+    with pytest.raises(BabuError) as bei:
+        babu.handle(EP, ORIGIN + PATH, "GET", "tok")
+    assert bei.value.code.startswith("policy_unavailable")
+    assert bei.value.http_status == 503
+    rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert rows[-1]["decision"] == "deny"
     assert rows[-1]["reason"].startswith("policy_unavailable")
 
 
@@ -399,6 +415,10 @@ def test_r7_corrupt_kill_switch_state_fail_closed(tmp_path):
 # =====================================================================
 
 def test_r8_query_with_secret_rejected_and_not_logged(tmp_path):
+    # канонизация запроса: query запрещён на нижнем слое (parse_request)
+    with pytest.raises(FetchError) as pei:
+        parse_request(ORIGIN + PATH + "?token=" + SECRET, "GET")
+    assert pei.value.code == "query_forbidden"
     policy = _policy(tmp_path)
     ledger = EgressLedger(tmp_path / "ledger.jsonl")
     gate = EgressGate(policy, ledger)
@@ -434,16 +454,24 @@ def test_r8_secret_in_path_not_leaked_to_journals(tmp_path):
     # админ-журналы тоже пишем (group.put c «секретом» в имени группы — не должен течь query)
     killed = KillSwitch(tmp_path / "kill_switch.json")
     killed.enable("usr_admin", "redteam")
+    # реальное admin-действие: admin-audit.jsonl создаётся, секрет в него не течёт
+    roles_path = tmp_path / "roles.json"
+    roles_path.write_text(json.dumps({"roles": {"adm": "owner"}}), encoding="utf-8")
+    svc = AdminService(policy, killed, RoleRegistry(roles_path))
+    out = AdminAPI(svc).call("adm", "status")
+    assert out["ok"] is True
+    admin_audit = tmp_path / "admin-audit.jsonl"
+    assert admin_audit.exists(), "admin-audit.jsonl не создан реальным admin-действием"
     journals = [
         tmp_path / "ledger.jsonl",
         tmp_path / "killswitch-audit.jsonl",
         tmp_path / "policy-audit.jsonl",
-        tmp_path / "admin-audit.jsonl",
+        admin_audit,
     ]
     for path in journals:
-        if path.exists():
-            text = path.read_text(encoding="utf-8")
-            assert SECRET not in text, f"секрет утёк в {path.name}"
+        assert path.exists(), f"журнал {path.name} не создан"
+        text = path.read_text(encoding="utf-8")
+        assert SECRET not in text, f"секрет утёк в {path.name}"
     # в ledger есть запись запроса (без path), decision allow
     rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
     assert rows[-1]["decision"] == "allow" and "path" not in rows[-1]

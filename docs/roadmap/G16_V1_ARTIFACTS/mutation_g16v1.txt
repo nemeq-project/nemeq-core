@@ -1,0 +1,7 @@
+G16V1-M1_policy_unavailable_returns_403: KILLED [FAILED tests/egress/test_redteam_g16v1.py::test_r6_unavailable_policy_store_fail_closed]
+G16V1-M2_redirect_not_denied: KILLED [FAILED tests/egress/test_redteam_g16v1.py::test_r2_allow_to_private_redirect_denied]
+G16V1-M3_query_not_forbidden: KILLED [FAILED tests/egress/test_redteam_g16v1.py::test_r8_query_with_secret_rejected_and_not_logged]
+G16V1-M4_private_dns_record_allowed: KILLED [FAILED tests/egress/test_redteam_g16v1.py::test_r3_dns_rebinding_any_private_record_blocks]
+G16V1-M5_qatum_replay_allowed: KILLED [FAILED tests/egress/test_redteam_g16v1.py::test_r4_replay_qatum_denied - Fail...]
+G16V1-M6_admin_audit_not_written: KILLED [FAILED tests/egress/test_redteam_g16v1.py::test_r8_secret_in_path_not_leaked_to_journals]
+killed 6/6, errors 0

@@ -311,6 +311,10 @@ class EgressGate:
                 return Admission(False, f"ledger_unavailable:{lerr.code}", http_status=503)
             return Admission(False, f"policy_unavailable:{code}", http_status=503)
         if not decision.allowed:
+            # Недоступный/битый policy store — операционная ошибка (503, fail-closed),
+            # а не отказ политики (403): иначе мониторинг не отличит поломку от deny.
+            denied_status = (503 if str(decision.reason).startswith("policy_unavailable")
+                             else 403)
             try:
                 self._record_or_fail(epishu_id, origin, method, request_id, decision, "deny",
                                      decision.reason, ip=ip, port=port, status=status,
@@ -319,7 +323,7 @@ class EgressGate:
                 return Admission(False, f"ledger_unavailable:{exc.code}",
                                  decision.rule_id, decision.version, http_status=503)
             return Admission(False, decision.reason, decision.rule_id, decision.version,
-                             http_status=403)
+                             http_status=denied_status)
         try:
             group = self.policy.assigned_group(epishu_id) or ""
         except Exception:  # noqa: BLE001

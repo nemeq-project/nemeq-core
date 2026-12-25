@@ -1,0 +1,44 @@
+[
+  {
+    "name": "G16V1-M1_policy_unavailable_returns_403",
+    "file": "egress/ledger.py",
+    "old": "                             else 403)",
+    "new": "                             else 403); denied_status = 403",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r6_unavailable_policy_store_fail_closed"
+  },
+  {
+    "name": "G16V1-M2_redirect_not_denied",
+    "file": "egress/fetcher.py",
+    "old": "            resp = conn.getresponse()\n            status = resp.status\n            if 300 <= status < 400:\n                raise FetchError(\"redirect_denied\", str(status))",
+    "new": "            resp = conn.getresponse()\n            status = resp.status\n            if False:\n                raise FetchError(\"redirect_denied\", str(status))",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r2_allow_to_private_redirect_denied"
+  },
+  {
+    "name": "G16V1-M3_query_not_forbidden",
+    "file": "egress/fetcher.py",
+    "old": "    if \"?\" in url:\n        raise FetchError(\"query_forbidden\", url)\n    if \"#\" in url:\n        raise FetchError(\"fragment_forbidden\", url)\n    p = urlsplit(url)\n    try:\n        hostname = p.hostname\n        port = p.port\n    except ValueError as exc:\n        raise FetchError(\"bad_url\", url) from exc\n    if p.scheme != \"https\" or not hostname:\n        raise FetchError(\"bad_origin\", url)\n    if p.username or p.password:\n        raise FetchError(\"userinfo\", url)\n    if p.query or p.fragment:\n        raise FetchError(\"query_forbidden\", url)",
+    "new": "    if False:\n        raise FetchError(\"query_forbidden\", url)\n    if \"#\" in url:\n        raise FetchError(\"fragment_forbidden\", url)\n    p = urlsplit(url)\n    try:\n        hostname = p.hostname\n        port = p.port\n    except ValueError as exc:\n        raise FetchError(\"bad_url\", url) from exc\n    if p.scheme != \"https\" or not hostname:\n        raise FetchError(\"bad_origin\", url)\n    if p.username or p.password:\n        raise FetchError(\"userinfo\", url)\n    if False:\n        raise FetchError(\"query_forbidden\", url)",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r8_query_with_secret_rejected_and_not_logged"
+  },
+  {
+    "name": "G16V1-M4_private_dns_record_allowed",
+    "file": "egress/fetcher.py",
+    "old": "        if code != \"public\":\n            raise FetchError(code, ip)",
+    "new": "        if False:\n            raise FetchError(code, ip)",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r3_dns_rebinding_any_private_record_blocks"
+  },
+  {
+    "name": "G16V1-M5_qatum_replay_allowed",
+    "file": "egress/qatum.py",
+    "old": "            if jti in self._used:\n                raise QatumError(\"replay\")",
+    "new": "            if False:\n                raise QatumError(\"replay\")",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r4_replay_qatum_denied"
+  },
+  {
+    "name": "G16V1-M6_admin_audit_not_written",
+    "file": "egress/admin.py",
+    "old": "        with self._lock:\n            try:\n                self.audit_path.parent.mkdir(parents=True, exist_ok=True)",
+    "new": "        with self._lock:\n            try:\n                return\n                self.audit_path.parent.mkdir(parents=True, exist_ok=True)",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r8_secret_in_path_not_leaked_to_journals"
+  }
+]
