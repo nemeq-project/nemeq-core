@@ -54,5 +54,12 @@
     "old": "                api.service._record(actor, action, \"deny\", \"actor_not_accepted\")",
     "new": "                pass",
     "test": "tests/egress/test_admin.py::test_admin_uds_peercred_actor_not_spoofable"
+  },
+  {
+    "name": "G16R6-M9_uds_socket_dir_not_prepared",
+    "file": "egress/admin_uds.py",
+    "old": "    parent = os.path.dirname(path)\n    if parent:\n        os.makedirs(parent, exist_ok=True)",
+    "new": "    parent = os.path.dirname(path)\n    if False:\n        os.makedirs(parent, exist_ok=True)",
+    "test": "tests/egress/test_admin.py::test_admin_uds_entrypoint_serves_and_cli_uses_socket"
   }
 ]

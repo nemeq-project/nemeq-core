@@ -121,6 +121,11 @@ def serve_admin_uds(api: Any, path: str = DEFAULT_SOCKET, *, mode: int = 0o660,
         timeout = handler_timeout
 
     _Handler.api = api
+    # Каталог сокета может отсутствовать (например, чистый /run/babu): готовим
+    # его до открытия lock-файла, иначе запуск падал бы раньше prepare_uds.
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
     server = None
     keep = dry_run is not None

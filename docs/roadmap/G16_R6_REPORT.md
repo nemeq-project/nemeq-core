@@ -32,12 +32,12 @@
 | `egress/admin_uds.py` | UDS HTTP-адаптер `/v1/admin/call`: principal из `SO_PEERCRED` (uid→passwd), поле `actor` запрещено (400 + аудит отказа), клиент `uds_call`, entry point `python3 -m egress.admin_uds` |
 | `egress/fetcher.py` | `kill_switch` в `EgressFetcher`; проверка до сети и в exchange; watcher durable-флага; реестр активных; `cancel_active()` (shutdown+close) |
 | `tests/egress/test_admin.py` | 14 тестов: роли 403/200, аудит (включая чтения/ошибки/отказ UDS), kill switch (новые + активные + отдельный процесс CLI), UDS peercred, реальный сокет, entry point, restart, fail-closed, CLI |
-| `tests/mutations/g16r6.json`, `tools/mutation_run_g16r6.py` | 8 мутантов |
+| `tests/mutations/g16r6.json`, `tools/mutation_run_g16r6.py` | 9 мутантов |
 
 ## 3. Замер
 
 - `python3 -m pytest -q -o addopts="" tests/egress` → **222 passed** (включая `test_admin.py` — 14 passed).
-- `python3 tools/mutation_run_g16r6.py` → **killed 8/8, errors 0**:
+- `python3 tools/mutation_run_g16r6.py` → **killed 9/9, errors 0**:
   - `G16R6-M1_kill_switch_always_off` → KILLED (`test_kill_switch_blocks_new_requests_without_qatum_bypass`);
   - `G16R6-M2_non_admin_allowed` → KILLED (`test_non_admin_denied_403_and_policy_untouched`);
   - `G16R6-M3_active_not_cancelled` → KILLED (`test_kill_switch_on_cancels_active_fetch`);
@@ -45,7 +45,8 @@
   - `G16R6-M5_watcher_does_not_cancel` → KILLED (`test_cli_kill_switch_cancels_inflight_in_gateway_process`);
   - `G16R6-M6_read_calls_not_audited` → KILLED (`test_read_calls_and_errors_are_audited`);
   - `G16R6-M7_uds_accepts_actor_field` → KILLED (`test_admin_uds_peercred_actor_not_spoofable`);
-  - `G16R6-M8_uds_spoof_deny_not_audited` → KILLED (`test_admin_uds_peercred_actor_not_spoofable`).
+  - `G16R6-M8_uds_spoof_deny_not_audited` → KILLED (`test_admin_uds_peercred_actor_not_spoofable`);
+  - `G16R6-M9_uds_socket_dir_not_prepared` → KILLED (`test_admin_uds_entrypoint_serves_and_cli_uses_socket`).
 - CLI (subprocess): `group put` → `assign` → `status` (version 2) → `kill-switch on` (файл `enabled=true`) →
   `kill-switch off` → `audit list` (есть `kill_switch.on`); `--actor` отвергается argparse (rc=2),
   OS-пользователь без роли → rc=1/403; CLI `kill-switch on` во время in-flight в другом процессе →
@@ -72,6 +73,12 @@
 |---|---|---|
 | Не показано, кто запускает UDS-сервер | Entry point `python3 -m egress.admin_uds --policy ... --roles ... [--kill-switch ...] [--sock ...]` (создаёт PolicyStore/KillSwitch/RoleRegistry/AdminService + `serve_admin_uds`) | `test_admin_uds_entrypoint_serves_and_cli_uses_socket`: subprocess `egress.admin_uds` поднимает сокет; CLI `--sock kill-switch on` без ручного старта сервера → 200/on, файл `enabled=true`, `status` → actor = OS-пользователь |
 | Отказ `actor_not_accepted` на UDS не попадал в аудит | `AdminHTTPHandler.do_POST` при поле `actor` пишет `_record(actor, action, "deny", "actor_not_accepted")` (actor из peercred, action из запроса; сбой аудита → 503 fail-closed) | `test_admin_uds_peercred_actor_not_spoofable`: после spoof-запроса в `admin_audit` есть запись `actor=OS-пользователь, action=kill_switch.on, result=deny, detail=actor_not_accepted` |
+
+### Раунд 4 (25.12)
+
+| Блокер | Исправление | Замер |
+|---|---|---|
+| `serve_admin_uds()` открывал lock-файл до `prepare_uds()`: каталог сокета (например `/run/babu`) должен существовать заранее | В `serve_admin_uds()` каталог сокета создаётся (`os.makedirs(parent, exist_ok=True)`) до открытия lock-файла | `test_admin_uds_entrypoint_serves_and_cli_uses_socket`: сокет в `tmp/run/babu/admin.sock` (каталог заранее отсутствует) — штатный `python3 -m egress.admin_uds` создаёт каталог/сокет, CLI `--sock` работает; мутант M9 (без mkdir) KILLED |
 
 ## Запуск
 

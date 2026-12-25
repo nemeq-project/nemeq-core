@@ -10,7 +10,7 @@
   principal from `SO_PEERCRED`, `actor` field rejected + audited, server entry point
   `python3 -m egress.admin_uds`), `egress/killswitch.py` (durable fail-closed
   state + audit), `EgressFetcher.kill_switch` watcher / `cancel_active()` (shutdown+close; in-flight
-  fetches cancelled from another process, new requests denied before qatum/fetch), 14 tests + 8 mutants
+  fetches cancelled from another process, new requests denied before qatum/fetch), 14 tests + 9 mutants
   (`tools/mutation_run_g16r6.py`).
 
 ## [0.1.0] - 2026-11-14

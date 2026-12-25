@@ -562,7 +562,9 @@ def test_admin_uds_entrypoint_serves_and_cli_uses_socket(tmp_path):
     policy_path = tmp_path / "policy.json"
     roles_path = tmp_path / "roles.json"
     roles_path.write_text(json.dumps({"roles": {user: "owner"}}), encoding="utf-8")
-    sock_path = tmp_path / "admin.sock"
+    # Каталог сокета заранее не создаём: entry point должен подготовить его сам.
+    sock_path = tmp_path / "run" / "babu" / "admin.sock"
+    assert not sock_path.parent.exists()
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
     proc = subprocess.Popen(
