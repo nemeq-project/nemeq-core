@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- **G16-R6 (#322): admin surface + kill switch.** `egress/admin.py` (roles from JSON,
+  `group.put`/`assign`/`unassign`/`policy.show`/`status`/`audit.list`/`kill_switch.on|off`,
+  CLI `python3 -m egress.admin`), `egress/killswitch.py` (durable fail-closed state + audit),
+  `EgressFetcher.kill_switch` / `cancel_active()` (in-flight fetches cancelled, new requests denied
+  before qatum/fetch), 8 tests + 4 mutants (`tools/mutation_run_g16r6.py`).
+
 ## [0.1.0] - 2026-11-14
 
 ### Added

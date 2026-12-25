@@ -1,0 +1,30 @@
+[
+  {
+    "name": "G16R6-M1_kill_switch_always_off",
+    "file": "egress/killswitch.py",
+    "old": "            return bool(self._load()[\"enabled\"])",
+    "new": "            return False",
+    "test": "tests/egress/test_admin.py::test_kill_switch_blocks_new_requests_without_qatum_bypass"
+  },
+  {
+    "name": "G16R6-M2_non_admin_allowed",
+    "file": "egress/admin.py",
+    "old": "        if role not in ADMIN_ROLES:",
+    "new": "        if False:",
+    "test": "tests/egress/test_admin.py::test_non_admin_denied_403_and_policy_untouched"
+  },
+  {
+    "name": "G16R6-M3_active_not_cancelled",
+    "file": "egress/admin.py",
+    "old": "        if callable(cancel):\n            cancelled = int(cancel() or 0)",
+    "new": "        if False:\n            cancelled = 0",
+    "test": "tests/egress/test_admin.py::test_kill_switch_on_cancels_active_fetch"
+  },
+  {
+    "name": "G16R6-M4_unreadable_state_switches_off",
+    "file": "egress/killswitch.py",
+    "old": "        except KillSwitchError:\n            return True",
+    "new": "        except KillSwitchError:\n            return False",
+    "test": "tests/egress/test_admin.py::test_kill_switch_unreadable_state_fail_closed"
+  }
+]

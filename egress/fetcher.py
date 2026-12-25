@@ -319,7 +319,8 @@ class EgressFetcher:
                  max_dns_workers: int | None = None,
                  context: ssl.SSLContext | None = None,
                  extra_deny: Iterable[str] = (),
-                 qatum_verifier: QatumVerifier | None = None) -> None:
+                 qatum_verifier: QatumVerifier | None = None,
+                 kill_switch: Any | None = None) -> None:
         if max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
         if max_dns_workers is not None and max_dns_workers <= 0:
@@ -331,6 +332,10 @@ class EgressFetcher:
         self.max_bytes = max_bytes
         self.extra_deny = tuple(extra_deny)
         self.qatum_verifier = qatum_verifier
+        self.kill_switch = kill_switch
+        self._active_lock = threading.Lock()
+        self._active: dict[int, dict[str, Any]] = {}
+        self._tls = threading.local()
         ctx = context or ssl.create_default_context()
         if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
             raise ValueError(
@@ -345,14 +350,58 @@ class EgressFetcher:
 
     def _connector(self, host: str, ip: str, port: int, timeout: float) -> Any:
         if self.connection_factory is not None:
-            return self.connection_factory(
+            conn = self.connection_factory(
                 host=host, ip=ip, port=port, timeout=timeout, context=self.context)
-        conn = _PinnedHTTPSConnection(host, ip, port, timeout, self.context)
-        conn.connect()
+        else:
+            conn = _PinnedHTTPSConnection(host, ip, port, timeout, self.context)
+            conn.connect()
+        event = getattr(self._tls, "cancel_event", None)
+        if event is not None:
+            with self._active_lock:
+                entry = self._active.get(id(event))
+                if entry is not None:
+                    entry["conn"] = conn
+            if event.is_set() or self._kill_switch_enabled():
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise FetchError("kill_switch", "cancelled", http_status=503)
         return conn
+
+    # -- kill switch / in-flight cancellation (G16-R6) ----------------------
+    def _kill_switch_enabled(self) -> bool:
+        ks = self.kill_switch
+        if ks is None:
+            return False
+        try:
+            return bool(ks.is_enabled())
+        except Exception:  # noqa: BLE001 - fail-closed
+            return True
+
+    def _cancelled(self) -> bool:
+        event = getattr(self._tls, "cancel_event", None)
+        return bool(event is not None and event.is_set())
+
+    def cancel_active(self) -> int:
+        """Cancel in-flight fetches: set cancel events and close connections."""
+        with self._active_lock:
+            entries = list(self._active.values())
+        for entry in entries:
+            entry["event"].set()
+        for entry in entries:
+            conn = entry.get("conn")
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return len(entries)
 
     def _exchange(self, conn: Any, request: FetchRequest, max_bytes: int) -> tuple[int, bytes, bool]:
         try:
+            if self._cancelled() or self._kill_switch_enabled():
+                raise FetchError("kill_switch", "cancelled", http_status=503)
             conn.putrequest(request.method, request.path,
                             skip_host=True, skip_accept_encoding=True)
             conn.putheader("Host", request.host)
@@ -374,6 +423,8 @@ class EgressFetcher:
         except ssl.SSLCertVerificationError as exc:
             raise FetchError("cert", str(exc)) from exc
         except (OSError, http.client.HTTPException) as exc:
+            if self._cancelled() or self._kill_switch_enabled():
+                raise FetchError("kill_switch", "cancelled", http_status=503) from exc
             raise FetchError("transport_error", str(exc)) from exc
 
     def _result_row(self, ledger: EgressLedger, request_id: str, epishu_id: str,
@@ -479,9 +530,19 @@ class EgressFetcher:
                 sem = self._admission_sem(admitted.concurrency)
             else:
                 sem = self._sem
+            if self._kill_switch_enabled():
+                raise FetchError("kill_switch", "kill switch enabled", http_status=503)
             if not sem.acquire(timeout=eff_timeout):
                 raise FetchError("concurrency_timeout", "semaphore")
+            event = threading.Event()
+            self._tls.cancel_event = event
+            with self._active_lock:
+                self._active[id(event)] = {
+                    "event": event, "conn": None, "request_id": request_id or "",
+                }
             try:
+                if event.is_set() or self._kill_switch_enabled():
+                    raise FetchError("kill_switch", "kill switch enabled", http_status=503)
                 result = _fetch_chain(
                     request,
                     max_bytes=eff_max_bytes,
@@ -493,6 +554,9 @@ class EgressFetcher:
                     executor=self._dns_pool,
                 )
             finally:
+                with self._active_lock:
+                    self._active.pop(id(event), None)
+                self._tls.cancel_event = None
                 sem.release()
             if ledger is not None and request_id:
                 try:
