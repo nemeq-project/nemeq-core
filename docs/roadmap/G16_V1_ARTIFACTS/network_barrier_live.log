@@ -1,0 +1,31 @@
+== G16-V1 R1 network barrier live (amgm, 2026-12-25T19:35:33Z) ==
+awilu-isolation: active
+table inet awilu_iso {
+	chain input {
+		type filter hook input priority filter - 5; policy accept;
+		iifname "awilu-net" udp dport 67 accept
+		iifname "awilu-net" counter packets 675 bytes 42316 drop
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 5; policy accept;
+		iifname "awilu-net" counter packets 16 bytes 953 drop
+		oifname "awilu-net" counter packets 0 bytes 0 drop
+	}
+
+	chain output {
+		type filter hook output priority filter - 5; policy accept;
+		oifname "awilu-net" udp sport 67 accept
+		oifname "awilu-net" ct state established,related accept
+		oifname "awilu-net" counter packets 54 bytes 3942 drop
+	}
+}
+-- probe container g16v1-probe on awilu-net (base image c960a1f67911; удалён после замера):
+probe inet=10.99.0.16/24
+TCP 1.1.1.1:443: BLOCKED
+DNS example.com: NO_DNS
+UDP/443: BLOCKED TimeoutError
+IPv6 [2606:4700:4700::1111]:80 connect_ex=101
+ICMP ping 1.1.1.1: 1 packets transmitted, 0 received, 100% packet loss, time 0ms
+GW 10.99.0.1:80: BLOCKED
+probe_deleted=0
