@@ -1,0 +1,65 @@
+[
+  {
+    "name": "G16R6-M1_kill_switch_always_off",
+    "file": "egress/killswitch.py",
+    "old": "            return bool(self._load()[\"enabled\"])",
+    "new": "            return False",
+    "test": "tests/egress/test_admin.py::test_kill_switch_blocks_new_requests_without_qatum_bypass"
+  },
+  {
+    "name": "G16R6-M2_non_admin_allowed",
+    "file": "egress/admin.py",
+    "old": "        if role not in ADMIN_ROLES:",
+    "new": "        if False:",
+    "test": "tests/egress/test_admin.py::test_non_admin_denied_403_and_policy_untouched"
+  },
+  {
+    "name": "G16R6-M3_active_not_cancelled",
+    "file": "egress/admin.py",
+    "old": "        if callable(cancel):\n            cancelled = int(cancel() or 0)",
+    "new": "        if False:\n            cancelled = 0",
+    "test": "tests/egress/test_admin.py::test_kill_switch_on_cancels_active_fetch"
+  },
+  {
+    "name": "G16R6-M4_unreadable_state_switches_off",
+    "file": "egress/killswitch.py",
+    "old": "        except KillSwitchError:\n            return True",
+    "new": "        except KillSwitchError:\n            return False",
+    "test": "tests/egress/test_admin.py::test_kill_switch_unreadable_state_fail_closed"
+  },
+  {
+    "name": "G16R6-M5_watcher_does_not_cancel",
+    "file": "egress/fetcher.py",
+    "old": "        while not self._stop.wait(self.kill_switch_poll):\n            if self._kill_switch_enabled():\n                self.cancel_active()",
+    "new": "        while not self._stop.wait(self.kill_switch_poll):\n            if self._kill_switch_enabled():\n                pass",
+    "test": "tests/egress/test_admin.py::test_cli_kill_switch_cancels_inflight_in_gateway_process"
+  },
+  {
+    "name": "G16R6-M6_read_calls_not_audited",
+    "file": "egress/admin.py",
+    "old": "        self._record(actor, \"status\", \"ok\")",
+    "new": "        pass",
+    "test": "tests/egress/test_admin.py::test_read_calls_and_errors_are_audited"
+  },
+  {
+    "name": "G16R6-M7_uds_accepts_actor_field",
+    "file": "egress/admin_uds.py",
+    "old": "        if \"actor\" in payload:",
+    "new": "        if False:",
+    "test": "tests/egress/test_admin.py::test_admin_uds_peercred_actor_not_spoofable"
+  },
+  {
+    "name": "G16R6-M8_uds_spoof_deny_not_audited",
+    "file": "egress/admin_uds.py",
+    "old": "                api.service._record(actor, action, \"deny\", \"actor_not_accepted\")",
+    "new": "                pass",
+    "test": "tests/egress/test_admin.py::test_admin_uds_peercred_actor_not_spoofable"
+  },
+  {
+    "name": "G16R6-M9_uds_socket_dir_not_prepared",
+    "file": "egress/admin_uds.py",
+    "old": "    parent = os.path.dirname(path)\n    if parent:\n        os.makedirs(parent, exist_ok=True)",
+    "new": "    parent = os.path.dirname(path)\n    if False:\n        os.makedirs(parent, exist_ok=True)",
+    "test": "tests/egress/test_admin.py::test_admin_uds_entrypoint_serves_and_cli_uses_socket"
+  }
+]
