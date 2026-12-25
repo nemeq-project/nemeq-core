@@ -12,6 +12,12 @@
   state + audit), `EgressFetcher.kill_switch` watcher / `cancel_active()` (shutdown+close; in-flight
   fetches cancelled from another process, new requests denied before qatum/fetch), 14 tests + 9 mutants
   (`tools/mutation_run_g16r6.py`).
+- **G16-V1 (#323): red-team egress gateway.** `tests/egress/test_redteam_g16v1.py` — 20 tests for
+  8 attacks (network bypass, allow→private redirect, DNS rebinding, qatum replay, revoked
+  incarnation, unavailable policy store, kill switch after gateway restart, query/secret
+  exfiltration into journals); report `docs/roadmap/G16_V1_REPORT.md` + live R1 artifacts;
+  6 mutants (`tools/mutation_run_g16v1.py`, killed 6/6). `EgressGate.admit`: unavailable policy
+  store now yields HTTP 503 instead of 403 (fail-closed, operation error).
 
 ## [0.1.0] - 2026-11-14
 
