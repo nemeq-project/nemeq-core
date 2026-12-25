@@ -47,5 +47,12 @@
     "old": "        if \"actor\" in payload:",
     "new": "        if False:",
     "test": "tests/egress/test_admin.py::test_admin_uds_peercred_actor_not_spoofable"
+  },
+  {
+    "name": "G16R6-M8_uds_spoof_deny_not_audited",
+    "file": "egress/admin_uds.py",
+    "old": "                api.service._record(actor, action, \"deny\", \"actor_not_accepted\")",
+    "new": "                pass",
+    "test": "tests/egress/test_admin.py::test_admin_uds_peercred_actor_not_spoofable"
   }
 ]

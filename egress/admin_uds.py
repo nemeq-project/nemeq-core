@@ -9,13 +9,16 @@ roles.json.  Поле ``actor`` в теле запроса запрещено (4
 
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import os
 import pwd
 import socket
 import struct
+import sys
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from typing import Any
 
 from idu.server import UnixHTTPServer, prepare_uds
@@ -91,6 +94,13 @@ class AdminHTTPHandler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False, "code": "bad_request",
                                     "http_status": 400, "message": "action required"})
         if "actor" in payload:
+            action = str(payload.get("action") or "")
+            # Отказ на UDS-границе тоже попадает в аудит (actor — из peer credentials).
+            try:
+                api.service._record(actor, action, "deny", "actor_not_accepted")
+            except Exception as exc:  # noqa: BLE001 - fail-closed: без аудита отказ 503
+                return self._json(503, {"ok": False, "code": "audit_failed",
+                                        "http_status": 503, "message": str(exc)})
             return self._json(400, {"ok": False, "code": "actor_not_accepted",
                                     "http_status": 400,
                                     "message": "actor is derived from peer credentials"})
@@ -165,3 +175,41 @@ def uds_call(path: str, action: str, params: dict | None = None,
     except ValueError:
         return {"ok": False, "code": "bad_response", "http_status": 502,
                 "message": raw[:200].decode("utf-8", "replace")}
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="egress.admin_uds",
+        description="Subur Babu admin UDS API server (G16-R6): principal from SO_PEERCRED")
+    parser.add_argument("--policy", default=os.environ.get("NEMEQ_EGRESS_POLICY", ""),
+                        help="path to policy.json (or NEMEQ_EGRESS_POLICY)")
+    parser.add_argument("--roles", default=os.environ.get("NEMEQ_EGRESS_ROLES", ""),
+                        help="path to roles JSON (or NEMEQ_EGRESS_ROLES)")
+    parser.add_argument("--kill-switch", dest="kill_switch",
+                        default=os.environ.get("NEMEQ_EGRESS_KILLSWITCH", ""),
+                        help="path to kill_switch.json (default: next to policy)")
+    parser.add_argument("--sock", default=os.environ.get("NEMEQ_ADMIN_SOCK", DEFAULT_SOCKET),
+                        help="UDS path (default %s)" % DEFAULT_SOCKET)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point: `python3 -m egress.admin_uds --policy ... --roles ... --sock ...`."""
+    args = _parser().parse_args(argv)
+    if not args.policy or not args.roles:
+        print("error: --policy and --roles (or env) are required", file=sys.stderr)
+        return 2
+    # Локальный импорт: admin.py импортирует admin_uds (uds_call) — избегаем цикла.
+    from egress.admin import AdminAPI, AdminService, RoleRegistry
+    from egress.killswitch import KillSwitch
+    from egress.policy import PolicyStore
+
+    policy = PolicyStore(args.policy)
+    ks_path = args.kill_switch or str(Path(args.policy).parent / "kill_switch.json")
+    service = AdminService(policy, KillSwitch(ks_path), RoleRegistry(args.roles))
+    serve_admin_uds(AdminAPI(service), args.sock)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

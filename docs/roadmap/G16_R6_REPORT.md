@@ -29,22 +29,23 @@
 |---|---|
 | `egress/killswitch.py` | `KillSwitch`: durable state, fail-closed чтение, аудит, слушатели |
 | `egress/admin.py` | `RoleRegistry`, `AdminService`, `AdminAPI`, CLI `python3 -m egress.admin` (`--sock` для UDS-режима) |
-| `egress/admin_uds.py` | UDS HTTP-адаптер `/v1/admin/call`: principal из `SO_PEERCRED` (uid→passwd), поле `actor` запрещено (400), клиент `uds_call` |
+| `egress/admin_uds.py` | UDS HTTP-адаптер `/v1/admin/call`: principal из `SO_PEERCRED` (uid→passwd), поле `actor` запрещено (400 + аудит отказа), клиент `uds_call`, entry point `python3 -m egress.admin_uds` |
 | `egress/fetcher.py` | `kill_switch` в `EgressFetcher`; проверка до сети и в exchange; watcher durable-флага; реестр активных; `cancel_active()` (shutdown+close) |
-| `tests/egress/test_admin.py` | 13 тестов: роли 403/200, аудит (включая чтения/ошибки), kill switch (новые + активные + отдельный процесс CLI), UDS peercred, реальный сокет, restart, fail-closed, CLI |
-| `tests/mutations/g16r6.json`, `tools/mutation_run_g16r6.py` | 7 мутантов |
+| `tests/egress/test_admin.py` | 14 тестов: роли 403/200, аудит (включая чтения/ошибки/отказ UDS), kill switch (новые + активные + отдельный процесс CLI), UDS peercred, реальный сокет, entry point, restart, fail-closed, CLI |
+| `tests/mutations/g16r6.json`, `tools/mutation_run_g16r6.py` | 8 мутантов |
 
 ## 3. Замер
 
-- `python3 -m pytest -q -o addopts="" tests/egress` → **221 passed** (включая `test_admin.py` — 13 passed).
-- `python3 tools/mutation_run_g16r6.py` → **killed 7/7, errors 0**:
+- `python3 -m pytest -q -o addopts="" tests/egress` → **222 passed** (включая `test_admin.py` — 14 passed).
+- `python3 tools/mutation_run_g16r6.py` → **killed 8/8, errors 0**:
   - `G16R6-M1_kill_switch_always_off` → KILLED (`test_kill_switch_blocks_new_requests_without_qatum_bypass`);
   - `G16R6-M2_non_admin_allowed` → KILLED (`test_non_admin_denied_403_and_policy_untouched`);
   - `G16R6-M3_active_not_cancelled` → KILLED (`test_kill_switch_on_cancels_active_fetch`);
   - `G16R6-M4_unreadable_state_switches_off` → KILLED (`test_kill_switch_unreadable_state_fail_closed`);
   - `G16R6-M5_watcher_does_not_cancel` → KILLED (`test_cli_kill_switch_cancels_inflight_in_gateway_process`);
   - `G16R6-M6_read_calls_not_audited` → KILLED (`test_read_calls_and_errors_are_audited`);
-  - `G16R6-M7_uds_accepts_actor_field` → KILLED (`test_admin_uds_peercred_actor_not_spoofable`).
+  - `G16R6-M7_uds_accepts_actor_field` → KILLED (`test_admin_uds_peercred_actor_not_spoofable`);
+  - `G16R6-M8_uds_spoof_deny_not_audited` → KILLED (`test_admin_uds_peercred_actor_not_spoofable`).
 - CLI (subprocess): `group put` → `assign` → `status` (version 2) → `kill-switch on` (файл `enabled=true`) →
   `kill-switch off` → `audit list` (есть `kill_switch.on`); `--actor` отвергается argparse (rc=2),
   OS-пользователь без роли → rc=1/403; CLI `kill-switch on` во время in-flight в другом процессе →
@@ -64,6 +65,25 @@
 |---|---|---|
 | `AdminAPI.call(actor, ...)` доверял строке actor (нет аутентифицированного principal) | Добавлен UDS-адаптер `egress/admin_uds.py`: principal — из `SO_PEERCRED` (uid клиента → passwd), роль из roles.json; поле `actor` в теле запрещено (`400 actor_not_accepted`). In-process `AdminAPI.call` — только для доверенного кода процесса (зафиксировано в docstring); CLI умеет `--sock` (actor не передаёт) | `test_admin_uds_peercred_actor_not_spoofable`: peer с ролью member → 403; `{"actor":"usr_owner"}` → 400, состояние не меняется; CLI `--sock` → 403; после смены роли OS-пользователя на owner: 200, `actor` = OS-пользователь, аудит с ним |
 | Отмена активного запроса подтверждена только заглушкой; нужен реальный сокет и shutdown | `cancel_active()` делает `sock.shutdown(SHUT_RDWR)` + `conn.close()`; интеграционный тест с реальным TCP-сокетом | `test_cli_kill_switch_cancels_inflight_on_real_socket`: реальный TCP-сервер молчит; CLI subprocess `kill-switch on` во время in-flight → блокирующий `recv` прерван, `done` <3 с, `FetchError kill_switch/503` |
+
+### Раунд 3 (25.12)
+
+| Блокер | Исправление | Замер |
+|---|---|---|
+| Не показано, кто запускает UDS-сервер | Entry point `python3 -m egress.admin_uds --policy ... --roles ... [--kill-switch ...] [--sock ...]` (создаёт PolicyStore/KillSwitch/RoleRegistry/AdminService + `serve_admin_uds`) | `test_admin_uds_entrypoint_serves_and_cli_uses_socket`: subprocess `egress.admin_uds` поднимает сокет; CLI `--sock kill-switch on` без ручного старта сервера → 200/on, файл `enabled=true`, `status` → actor = OS-пользователь |
+| Отказ `actor_not_accepted` на UDS не попадал в аудит | `AdminHTTPHandler.do_POST` при поле `actor` пишет `_record(actor, action, "deny", "actor_not_accepted")` (actor из peercred, action из запроса; сбой аудита → 503 fail-closed) | `test_admin_uds_peercred_actor_not_spoofable`: после spoof-запроса в `admin_audit` есть запись `actor=OS-пользователь, action=kill_switch.on, result=deny, detail=actor_not_accepted` |
+
+## Запуск
+
+```bash
+# UDS-сервер админ-API (principal из SO_PEERCRED, роль — по OS-пользователю в roles.json):
+python3 -m egress.admin_uds --policy /var/lib/nemeq/egress/policy.json \
+    --roles /etc/nemeq/egress/roles.json --kill-switch /var/lib/nemeq/egress/kill_switch.json \
+    --sock /run/babu/admin.sock
+# CLI поверх сокета (actor не передаётся):
+python3 -m egress.admin --sock /run/babu/admin.sock status
+# Локальный CLI по файлам (actor = OS-пользователь):
+python3 -m egress.admin --policy ... --roles ... kill-switch on --reason "..."
 
 ## 4. DoD → факт
 

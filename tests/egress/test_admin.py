@@ -429,6 +429,10 @@ def test_admin_uds_peercred_actor_not_spoofable(tmp_path):
                                            "actor": "usr_owner", "params": {}})
         assert status == 400 and out["code"] == "actor_not_accepted"
         assert ks.is_enabled() is False
+        rows = svc.admin_audit()
+        spoof = [r for r in rows if r.get("detail") == "actor_not_accepted"]
+        assert spoof and spoof[-1]["actor"] == user
+        assert spoof[-1]["action"] == "kill_switch.on" and spoof[-1]["result"] == "deny"
         # CLI через UDS (отдельный процесс, тот же OS-пользователь) → 403
         res = _cli("--sock", sock_path, "kill-switch", "on")
         assert res.returncode == 1 and json.loads(res.stdout)["http_status"] == 403
@@ -550,3 +554,39 @@ def test_cli_kill_switch_cancels_inflight_on_real_socket(tmp_path, monkeypatch):
     assert errors[0].code == "kill_switch" and errors[0].http_status == 503
     fetcher.close()
     srv.close()
+
+
+def test_admin_uds_entrypoint_serves_and_cli_uses_socket(tmp_path):
+    """Штатный запуск сервера (`python3 -m egress.admin_uds`) + CLI --sock без ручного старта."""
+    user = _os_user()
+    policy_path = tmp_path / "policy.json"
+    roles_path = tmp_path / "roles.json"
+    roles_path.write_text(json.dumps({"roles": {user: "owner"}}), encoding="utf-8")
+    sock_path = tmp_path / "admin.sock"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "egress.admin_uds",
+         "--policy", str(policy_path), "--roles", str(roles_path),
+         "--kill-switch", str(tmp_path / "kill_switch.json"), "--sock", str(sock_path)],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not sock_path.exists():
+            assert proc.poll() is None, f"сервер завершился: {proc.stderr.read() if proc.stderr else ''}"
+            time.sleep(0.05)
+        assert sock_path.exists(), "UDS-сокет не создан штатным запуском"
+        res = _cli("--sock", str(sock_path), "kill-switch", "on", "--reason", "entrypoint")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert json.loads(res.stdout)["result"]["enabled"] is True
+        assert json.loads((tmp_path / "kill_switch.json").read_text())["enabled"] is True
+        res = _cli("--sock", str(sock_path), "status")
+        out = json.loads(res.stdout)
+        assert res.returncode == 0 and out["result"]["actor"] == user
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
