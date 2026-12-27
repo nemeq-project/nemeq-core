@@ -7,6 +7,7 @@ from pathlib import Path
 
 from massaru.store import Store
 
+from apiserver.bff_auth import TokenStore
 from apiserver.handlers import Api
 from apiserver.kalam import SessionLimitStore
 from apiserver.openapi import build_openapi
