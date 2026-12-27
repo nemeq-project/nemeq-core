@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import grp
 import os
 import sqlite3
 import threading
@@ -159,6 +160,8 @@ class Hisabu:
         default_ttl_s: float = 300.0,
         max_call_timeout_s: float = 120.0,
         busy_timeout_ms: int = 5000,
+        file_mode: int | None = None,
+        file_group: str | None = None,
     ) -> None:
         if not callable(clock):
             raise InvalidConfig("clock must be callable")
@@ -174,6 +177,31 @@ class Hisabu:
         _validate_int("busy_timeout_ms", busy_timeout_ms, error=InvalidConfig)
 
         self.path = Path(path)
+        # G19-R4 (#372, рефлексия 27.12): read-доступ apiserver к живой WAL-БД.
+        # По умолчанию файл/каталог 0600 (как раньше). Групповой read-only:
+        # NEMEQ_HISABU_DB_MODE=0640 + NEMEQ_HISABU_DB_GROUP=nemeq (или параметры):
+        # файл и sidecars -wal/-shm получают mode и группу, apiserver (в группе
+        # nemeq) читает их через mode=ro без записи.
+        raw_mode = file_mode
+        if raw_mode is None:
+            env_mode = os.environ.get("NEMEQ_HISABU_DB_MODE", "").strip()
+            if env_mode:
+                try:
+                    raw_mode = int(env_mode, 8)
+                except ValueError as exc:
+                    raise InvalidConfig(f"NEMEQ_HISABU_DB_MODE: {env_mode!r}") from exc
+        self._file_mode = 0o600 if raw_mode is None else int(raw_mode)
+        # запрет: group-write (020) и любые права для other (007) — читатель
+        # получает максимум r-- группы (0640/0440), запись — только у владельца.
+        if self._file_mode & 0o027:
+            raise InvalidConfig("NEMEQ_HISABU_DB_MODE too broad (group-write/other)")
+        group_name = file_group if file_group is not None else os.environ.get("NEMEQ_HISABU_DB_GROUP", "").strip()
+        self._file_gid: int | None = None
+        if group_name:
+            try:
+                self._file_gid = grp.getgrnam(str(group_name)).gr_gid
+            except KeyError as exc:
+                raise InvalidConfig(f"unknown group: {group_name!r}") from exc
         self._clock = clock
         self._policy_version = policy_version
         self._policies = _coerce_policies(policies)
@@ -185,13 +213,21 @@ class Hisabu:
 
         parent = self.path.parent
         if not parent.exists():
-            parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            os.chmod(parent, 0o700)
+            dir_mode = 0o750 if self._file_gid is not None else 0o700
+            parent.mkdir(parents=True, mode=dir_mode, exist_ok=True)
+            os.chmod(parent, dir_mode)
+            if self._file_gid is not None:
+                try:
+                    os.chown(parent, -1, self._file_gid)
+                except OSError:
+                    pass
 
-        # Создать файл 0600 ДО открытия: SQLite наследует его режим для WAL/SHM.
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        # Создать файл с нужным режимом ДО открытия: SQLite наследует его режим
+        # для WAL/SHM.
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, self._file_mode)
         os.close(fd)
-        os.chmod(self.path, 0o600)
+        os.chmod(self.path, self._file_mode)
+        self._apply_group(self.path)
 
         self._conn = sqlite3.connect(
             str(self.path),
@@ -209,7 +245,13 @@ class Hisabu:
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._secure_sidecars()
             self._init_schema()
+            # SQLite создаёт -wal/-shm лениво при первой записи (DDL выше) с
+            # ownership процесса (primary gid писателя). Повторно применяем
+            # mode+группу ПОСЛЕ появления sidecars — иначе apiserver (группа
+            # nemeq, не nemeq-idu) не откроет живую WAL-БД mode=ro.
+            self._secure_sidecars()
             self._seed_policy_version()
+            self._secure_sidecars()
         except BaseException:
             self._conn.close()
             self._closed = True
@@ -227,10 +269,21 @@ class Hisabu:
         """Версия текущего снапшота политик."""
         return self._policy_version
 
+    def _apply_group(self, path: str | os.PathLike[str]) -> None:
+        if self._file_gid is None:
+            return
+        try:
+            os.chown(path, -1, self._file_gid)
+        except OSError:
+            # не в группе/не владелец — не ломаем запуск (режим остаётся 0600-совместимым)
+            pass
+
     def _secure_sidecars(self) -> None:
         for suffix in ("", "-wal", "-shm"):
+            target = str(self.path) + suffix
             try:
-                os.chmod(str(self.path) + suffix, 0o600)
+                os.chmod(target, self._file_mode)
+                self._apply_group(target)
             except FileNotFoundError:
                 pass
 
