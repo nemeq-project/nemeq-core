@@ -57,10 +57,40 @@ def _build_url(base: str, path: str, params: dict[str, Any]) -> str:
     return f"{base}{path}?{qs}" if qs else f"{base}{path}"
 
 
+def _bff_token() -> str:
+    """G19-R4 (#372): BFF bearer-токен для apiserver с NEMEQ_BFF_TOKENS.
+
+    Источник: env NEMEQ_BFF_TOKEN или файл NEMEQ_BFF_TOKEN_FILE (KEY —
+    NEMEQ_BFF_TOKEN_KEY, по умолчанию NEMEQ_BFF_TOKEN_ADMIN). Без токена
+    заголовок не добавляется (прежнее поведение).
+    """
+    token = os.environ.get("NEMEQ_BFF_TOKEN", "").strip()
+    if token:
+        return token
+    path = os.environ.get("NEMEQ_BFF_TOKEN_FILE", "").strip()
+    if not path:
+        return ""
+    key = (os.environ.get("NEMEQ_BFF_TOKEN_KEY", "").strip()
+           or "NEMEQ_BFF_TOKEN_ADMIN")
+    try:
+        text = open(path, encoding="utf-8").read()
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            name, _, value = line.partition("=")
+            if name.strip() == key:
+                return value.strip()
+    return ""
+
+
 def _do_request(url: str, method: str, body: dict | None, actor: str, timeout: float) -> dict:
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if actor:
         headers["X-Nemeq-Actor"] = actor
+    bff_token = _bff_token()
+    if bff_token:
+        headers["Authorization"] = f"Bearer {bff_token}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
