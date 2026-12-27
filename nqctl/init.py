@@ -1,7 +1,8 @@
-"""G20 #376: initialize Kalam Installation and Kalam resources from /etc/nemeq."""
+"""G20 #376: initialize Kalam Installation and Kalam resources from a config dir."""
 from __future__ import annotations
 
 import json
+import os
 import tomllib
 from pathlib import Path
 
@@ -30,6 +31,14 @@ def build_init_manifests(config_dir: str | Path) -> tuple[dict, dict]:
     if not env.get("NEMEQ_KALAM_TOKEN"):
         raise ValueError("NEMEQ_KALAM_TOKEN missing in secrets/ui.env")
     name = str(kalam["name"])
+    # Пути ОС не хардкодятся: значения из kalam.toml ([data_dir]/[run_dir])
+    # или из окружения (NEMEQ_STATE_ROOT/NEMEQ_RUN_DIR); без них — ошибка.
+    state_dir = kalam.get("data_dir") or os.environ.get("NEMEQ_STATE_ROOT")
+    run_dir = kalam.get("run_dir") or os.environ.get("NEMEQ_RUN_DIR")
+    if not state_dir:
+        raise ValueError("state_dir required: [data_dir] in kalam.toml or NEMEQ_STATE_ROOT")
+    if not run_dir:
+        raise ValueError("run_dir required: [run_dir] in kalam.toml or NEMEQ_RUN_DIR")
     installation = {
         "apiVersion": "nemeq.io/v1alpha1", "kind": "Installation",
         "metadata": {"name": name},
@@ -38,8 +47,8 @@ def build_init_manifests(config_dir: str | Path) -> tuple[dict, dict]:
             "installation_id": str(kalam["installation_id"]),
             "profile": str(kalam.get("profile", "minimal")),
             "epoch": 1,
-            "state_dir": str(kalam.get("data_dir", "/var/lib/nemeq")),
-            "run_dir": str(kalam.get("run_dir", "/run/nemeq")),
+            "state_dir": state_dir,
+            "run_dir": run_dir,
         },
     }
     endpoint = str(kalam_llm.get("endpoint", "127.0.0.1:8455"))

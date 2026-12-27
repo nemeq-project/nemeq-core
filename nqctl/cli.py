@@ -42,8 +42,9 @@ def build_parser(config: dict | None = None) -> argparse.ArgumentParser:
     verify.add_argument("--remote", default=None, help="off-host watermark dir")
     actions.add_parser("snapshot", help="take a state snapshot")
 
-    init = sub.add_parser("init", help="initialize Installation/Kalam resources from /etc/nemeq")
-    init.add_argument("--config-dir", default="/etc/nemeq")
+    init = sub.add_parser("init", help="initialize Installation/Kalam resources from config dir")
+    init.add_argument("--config-dir", default=None,
+                      help="config dir (default: $NEMEQ_CONFIG_DIR)")
     init.set_defaults(local_init=True)
 
     health = sub.add_parser("health", help="check apiserver health")
@@ -459,10 +460,16 @@ def main(argv: list[str] | None = None) -> int:
         return code
     if getattr(args, "local_init", False):
         from .init import run_init
+        config_dir = args.config_dir or os.environ.get("NEMEQ_CONFIG_DIR")
+        if not config_dir:
+            print(json.dumps({"title": "InvalidConfig",
+                              "detail": "--config-dir or NEMEQ_CONFIG_DIR required"},
+                             ensure_ascii=False))
+            return 1
         config = load_config()
         client = Client(resolve_url(args.api_url, config),
                         resolve_actor(args.actor, config) or "root")
-        code, payload = run_init(args.config_dir, client)
+        code, payload = run_init(config_dir, client)
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return code
     if getattr(args, "remote_api", False):

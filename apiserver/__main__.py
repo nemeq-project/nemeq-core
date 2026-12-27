@@ -14,7 +14,7 @@ from apiserver.server import serve
 
 PUBLIC: str = "nq"
 
-# G20/#376: явный state-root из CLI (юнит передаёт --state-root /var/lib/nemeq).
+# G20/#376: явный state-root из CLI (юнит передаёт --state-root <mutable-корень>).
 # Env NEMEQ_VAR_ROOT вне home по-прежнему требует явного решения оператора.
 _STATE_ROOT: str | None = None
 
@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--state-root", default=None,
-                        help="явный mutable-корень (напр. /var/lib/nemeq)")
+                        help="явный mutable-корень (путь; см. NEMEQ_VAR_ROOT / massaru.layout)")
     return parser
 
 
