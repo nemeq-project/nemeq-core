@@ -8,7 +8,9 @@ ADMIN = {"name": "admin", "spec": {"subject": "root", "role": "admin", "scope": 
 
 
 def test_resources_registry():
-    assert len(RESOURCES) == 8
+    # 8 базовых (Zi/Su/Epishu/Session/Grant/Quota/Model/Lease) + Installation и Kalam (G20/#376)
+    assert len(RESOURCES) == 10
+    assert RESOURCES["installations"] == "Installation" and RESOURCES["kalams"] == "Kalam"
     assert PLURALS == {v: k for k, v in RESOURCES.items()}
     assert STATUS_SUBRESOURCE == frozenset({"epishus", "sessions", "quotas"})
     assert key_for("epishus", "Octavia") == "epishus/octavia"
