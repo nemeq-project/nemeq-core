@@ -151,9 +151,9 @@ def test_readmodel_group_read_only_from_other_uid(tmp_path):
         before = {f.name: (_sha(f), f.stat().st_size, f.stat().st_mtime_ns)
                   for f in (db, db_dir / "hisabu.sqlite-wal")}
         def _child_read():
-            # в child закрываем унаследованный fd родительского соединения (на
-            # родителя не влияет) — читатель начинает с чистого состояния
-            conn.close()
+            # ВАЖНО: родительский conn в child не закрываем — close() сделал бы
+            # checkpoint WAL в основной файл (изменил бы db); читатель только
+            # открывает своё mode=ro соединение.
             r = read_hisabu_usage(db, since=0.0, until=10000.0)
             return {"available": r["available"], "total": r["totals"]["total_tokens"]}
 
@@ -226,3 +226,38 @@ def test_real_sidecar_creation_gets_target_group(tmp_path):
         os.close(cmd_w); os.close(out_r)
         os.waitpid(pid, 0)
         shutil.rmtree(root_dir, ignore_errors=True)
+
+
+def test_nqctl_client_sends_bearer_from_env_and_file(tmp_path, monkeypatch):
+    seen = []
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = body
+
+        def read(self):
+            return self._body
+
+    def fake_urlopen(req, timeout=0):
+        seen.append({k.lower(): v for k, v in req.header_items()})
+        return _Resp(b'{"ok": true}')
+
+    monkeypatch.setattr(nqctl_client.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.delenv("NEMEQ_BFF_TOKEN", raising=False)
+    monkeypatch.delenv("NEMEQ_BFF_TOKEN_FILE", raising=False)
+    nqctl_client._do_request("http://127.0.0.1:4096/x", "GET", None, "root", 5.0)
+    assert "authorization" not in seen[-1]
+
+    monkeypatch.setenv("NEMEQ_BFF_TOKEN", "tok-env")
+    nqctl_client._do_request("http://127.0.0.1:4096/x", "GET", None, "root", 5.0)
+    assert seen[-1]["authorization"] == "Bearer tok-env"
+
+    monkeypatch.delenv("NEMEQ_BFF_TOKEN", raising=False)
+    f = tmp_path / "bff.env"
+    f.write_text("NEMEQ_BFF_TOKEN_ADMIN=tok-file\nNEMEQ_BFF_TOKEN_USER=u\n", encoding="utf-8")
+    monkeypatch.setenv("NEMEQ_BFF_TOKEN_FILE", str(f))
+    nqctl_client._do_request("http://127.0.0.1:4096/x", "GET", None, "root", 5.0)
+    assert seen[-1]["authorization"] == "Bearer tok-file"
+    monkeypatch.setenv("NEMEQ_BFF_TOKEN_KEY", "NEMEQ_BFF_TOKEN_USER")
+    nqctl_client._do_request("http://127.0.0.1:4096/x", "GET", None, "user", 5.0)
+    assert seen[-1]["authorization"] == "Bearer u"
