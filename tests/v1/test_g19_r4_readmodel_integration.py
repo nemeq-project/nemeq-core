@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -129,7 +130,7 @@ def test_readmodel_group_read_only_from_other_uid(tmp_path):
             "print(json.dumps({'available': r['available'], 'total': r['totals']['total_tokens']}))"
         ) % (str(pkg_root), str(db))
         r = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
-                            "python3", "-c", code], capture_output=True, text=True)
+                            sys.executable, "-c", code], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-300:]
         out = json.loads(r.stdout.strip().splitlines()[-1])
         assert out == {"available": True, "total": 142}
@@ -211,7 +212,7 @@ def test_real_sidecar_creation_gets_target_group(tmp_path):
         "print('ready', flush=True); sys.stdin.readline(); h.close()"
     ) % (str(pkg_root), str(db))
     w = subprocess.Popen(["setpriv", "--reuid=65534", "--regid=65534", "--groups=0",
-                          "python3", "-c", writer_code], stdin=subprocess.PIPE,
+                          sys.executable, "-c", writer_code], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         ready = w.stdout.readline().strip() if w.stdout else ""
@@ -231,7 +232,7 @@ def test_real_sidecar_creation_gets_target_group(tmp_path):
             "print(json.dumps({'available': r['available']}))"
         ) % (str(pkg_root), str(db))
         r = subprocess.run(["setpriv", "--reuid=65533", "--regid=65533", "--groups=0",
-                            "python3", "-c", reader_code], capture_output=True, text=True)
+                            sys.executable, "-c", reader_code], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-500:]
         assert json.loads(r.stdout.strip().splitlines()[-1]) == {"available": True}
         after = {f.name: (_sha(f), f.stat().st_size) for f in (db, wal, shm)}
