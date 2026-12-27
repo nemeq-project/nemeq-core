@@ -191,8 +191,10 @@ class Hisabu:
                 except ValueError as exc:
                     raise InvalidConfig(f"NEMEQ_HISABU_DB_MODE: {env_mode!r}") from exc
         self._file_mode = 0o600 if raw_mode is None else int(raw_mode)
-        if self._file_mode & 0o077 == 0o077:
-            raise InvalidConfig("NEMEQ_HISABU_DB_MODE too broad")
+        # запрет: group-write (020) и любые права для other (007) — читатель
+        # получает максимум r-- группы (0640/0440), запись — только у владельца.
+        if self._file_mode & 0o027:
+            raise InvalidConfig("NEMEQ_HISABU_DB_MODE too broad (group-write/other)")
         group_name = file_group if file_group is not None else os.environ.get("NEMEQ_HISABU_DB_GROUP", "").strip()
         self._file_gid: int | None = None
         if group_name:
@@ -243,7 +245,13 @@ class Hisabu:
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._secure_sidecars()
             self._init_schema()
+            # SQLite создаёт -wal/-shm лениво при первой записи (DDL выше) с
+            # ownership процесса (primary gid писателя). Повторно применяем
+            # mode+группу ПОСЛЕ появления sidecars — иначе apiserver (группа
+            # nemeq, не nemeq-idu) не откроет живую WAL-БД mode=ro.
+            self._secure_sidecars()
             self._seed_policy_version()
+            self._secure_sidecars()
         except BaseException:
             self._conn.close()
             self._closed = True

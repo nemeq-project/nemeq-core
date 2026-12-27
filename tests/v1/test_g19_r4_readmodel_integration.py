@@ -175,3 +175,73 @@ def test_nqctl_client_sends_bearer_from_env_and_file(tmp_path, monkeypatch):
     monkeypatch.setenv("NEMEQ_BFF_TOKEN_KEY", "NEMEQ_BFF_TOKEN_USER")
     nqctl_client._do_request("http://127.0.0.1:4096/x", "GET", None, "user", 5.0)
     assert seen[-1]["authorization"] == "Bearer u"
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="нужен root для смены uid писателя/читателя")
+def test_real_sidecar_creation_gets_target_group(tmp_path):
+    """Б1 приёмки (Веда): SQLite создаёт -wal/-shm лениво с primary gid писателя.
+
+    Писатель (uid 65534, primary gid 65534, supplementary группа target=root gid 0)
+    создаёт Hisabu-БД с file_mode=0640, file_group=root. После _init_schema
+    sidecars должны получить группу root (gid 0) и режим 0640, а читатель с
+    uid 65533/gid 65533 + supplementary root открывает живую WAL-БД mode=ro.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    root_dir = Path(tempfile.mkdtemp(prefix="g19r4_side_", dir="/tmp"))
+    os.chown(root_dir, 0, 0)
+    os.chmod(root_dir, 0o775)  # writer (supplementary root gid 0) создаёт файл с gid=65534
+    pkg_root = Path(tempfile.mkdtemp(prefix="g19r4_pkg2_", dir="/tmp"))
+    os.chmod(pkg_root, 0o755)
+    repo = Path(__file__).resolve().parents[2]
+    shutil.copytree(repo / "hisabu", pkg_root / "hisabu",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    apkg = pkg_root / "apiserver"
+    apkg.mkdir()
+    for name in ("__init__.py", "readmodel.py", "rbac.py"):
+        shutil.copy2(repo / "apiserver" / name, apkg / name)
+    for p in pkg_root.rglob("*"):
+        os.chmod(p, 0o755 if p.is_dir() else 0o644)
+    db = root_dir / "hisabu.sqlite"
+    writer_code = (
+        "import sys; sys.path.insert(0, %r); "
+        "from hisabu.store import Hisabu; "
+        "h = Hisabu(%r, file_mode=0o640, file_group='root'); "
+        "print('ready', flush=True); sys.stdin.readline(); h.close()"
+    ) % (str(pkg_root), str(db))
+    w = subprocess.Popen(["setpriv", "--reuid=65534", "--regid=65534", "--groups=0",
+                          "python3", "-c", writer_code], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        ready = w.stdout.readline().strip() if w.stdout else ""
+        assert ready == "ready", (ready, w.stderr.read()[-500:] if w.stderr else "")
+        wal = root_dir / "hisabu.sqlite-wal"
+        shm = root_dir / "hisabu.sqlite-shm"
+        assert wal.exists() and shm.exists(), "sidecars не созданы (WAL)"
+        for f in (db, wal, shm):
+            st = f.stat()
+            assert st.st_gid == 0, f"{f.name}: gid {st.st_gid} != 0 (target root)"
+            assert (st.st_mode & 0o777) == 0o640, f"{f.name}: mode {oct(st.st_mode & 0o777)}"
+        before = {f.name: (_sha(f), f.stat().st_size) for f in (db, wal, shm)}
+        reader_code = (
+            "import json, sys; sys.path.insert(0, %r); "
+            "from apiserver.readmodel import read_hisabu_usage; "
+            "r = read_hisabu_usage(%r, since=0.0, until=10**9); "
+            "print(json.dumps({'available': r['available']}))"
+        ) % (str(pkg_root), str(db))
+        r = subprocess.run(["setpriv", "--reuid=65533", "--regid=65533", "--groups=0",
+                            "python3", "-c", reader_code], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-500:]
+        assert json.loads(r.stdout.strip().splitlines()[-1]) == {"available": True}
+        after = {f.name: (_sha(f), f.stat().st_size) for f in (db, wal, shm)}
+        assert before == after
+    finally:
+        try:
+            if w.stdin:
+                w.stdin.write("\n"); w.stdin.flush()
+            w.wait(timeout=10)
+        except Exception:
+            w.kill()
+        shutil.rmtree(pkg_root, ignore_errors=True)
+        shutil.rmtree(root_dir, ignore_errors=True)
