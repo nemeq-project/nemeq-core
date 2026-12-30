@@ -15,7 +15,7 @@ R-10/N-20 (стенд).
 |---|---|---|
 | `zikru-zi` (память личности) | `materialized/zi/zikru-zi/baseline.md`, статичный, `-r--------` | **только чтение пакета**; личность не пишет, recall из него не идёт |
 | `zikru-su` (память тела) | `materialized/zikru-su/POLICY.md` (463 Б), статичный | только политика; личных данных нет |
-| `memory` tool | `MemoryStore` — **in-memory на процесс turn** | между уроками **не персистируется** |
+| `memory` tool | `MemoryStore` — **in-memory на один turn** (пересоздаётся в `_make_toolset` каждый вызов) | между уроками **не персистируется** |
 | `recall`-гейт | capability `memory` в allowlist `NEMEQ_AWILU_TOOLS` | гейт «инструмент разрешён/нет»; фильтра по классу/корню нет |
 | Сон | `awilu lesson` = wake → turn → sleep (drain + checkpoint + revoke lease) | технический сон; **консолидации нет** |
 | Дневной буфер (`now`) | отсутствует | **нет** |
@@ -52,7 +52,7 @@ R-10/N-20 (стенд).
 
 - `MemoryStore` — in-memory словарь `(session_id, key) → MemoryEntry(key, value, session_id, created_at, version)`.
 - `_make_toolset(session)` создаёт **новый** `MemoryTool(MemoryStore(), capability_check=lambda side, cap: cap in allowed)`
-  на каждый turn (`awilu_cli._run_turn_with_tools`). Значит `remember` из урока N не виден в уроке N+1.
+  на каждый turn (`awilu_cli._run_turn_with_tools`); хранилище живёт **один turn** (пересоздаётся каждый вызов). Значит `remember` из урока N не виден в уроке N+1.
 - ABI: `memory(action: recall|remember, key?, value?)`; описание — «Session memory: recall or remember entries».
   Провенанса (`source`), классификации (`personal/sealed`), `verified_at` в схеме **нет**.
 - Живое подтверждение (29–30.12): в уроке 7 Север сделал `remember("проверка-памяти", …)` и сразу
@@ -93,7 +93,9 @@ R-10/N-20 (стенд).
 
 ## 4. Предрегистрация проверки E-15
 
-Цель — проверить (не доказать) гипотезы о памяти/сне и дать критерии для следующего шага.
+> **Пометка (ревью 30.12, не-блокер З1):** H1–H4 — это **gap-confirmation checks** (что разрыв есть; H1 предопределён кодом: `MemoryStore` пересоздаётся в `_make_toolset` каждый turn). Настоящая предрегистрация — ниже, блок «Предрегистрация фикса (§6)»: те же 4 метрики на ожидаемых post-fix значениях.
+
+Цель — подтвердить (не доказать) разрывы в памяти/сне и зафиксировать критерии для следующего шага.
 
 - **H1 (персистентность memory).** Запись `memory remember(key,value)` в уроке/turn N **не** будет
   найдена `memory recall(key)` в turn N+1 (новый процесс). *Проверка:* в двух последовательных
@@ -107,6 +109,16 @@ R-10/N-20 (стенд).
   *Метрика:* `zikru_files_delta_after_sleep` (ожидается 0).
 - **H4 (буфер now).** Дневного буфера нет: между уроками и тактами нет места, куда пишутся
   текущие заметки, кроме `workspace/notes.md`. *Метрика:* наличие `now.md`/аналога (0/1).
+- **Канонический путь zikru авилу (З4):** до фикса — статические `materialized/zi/zikru-zi/baseline.md` и `materialized/zikru-su/POLICY.md`; для фикса (§6) канонические записываемые корни авилу — `/var/lib/nemeq/epishu/<name>/zikru-zi/` и `/var/lib/nemeq/epishu/<name>/zikru-su/` (метрика H3 post-fix считается по ним; `/root/zikru/zikru-zi|su` — эталон runtime, не путь авилу).
+
+### 4а. Предрегистрация фикса (§6) — post-fix значения
+
+| Метрика | Сейчас (gap-check) | Ожидание после фикса | Критерий |
+|---|---:|---:|---|
+| `recall_hit_between_turns` | 0 | **1** | `remember` в turn N найден `recall` в turn N+1 |
+| `facts_with_source_pct` | 0 % | **100 %** | каждый факт в zikru-zi имеет `source` (урок/такт/файл) |
+| `zikru_files_delta_after_sleep` | 0 | **> 0** | после `sleep` консолидация добавила/обновила запись в `/var/lib/nemeq/epishu/<name>/zikru-zi/` |
+| `now.md exists` | 0/1 = 0 | **1** | дневной буфер `/var/lib/nemeq/epishu/<name>/now.md` существует и пополняется тактами/уроками |
 
 **Критерии успеха документа E-15:** (1) замер повторяем командами §5; (2) сверка с zikru — таблица §3
 без неподтверждённых утверждений; (3) предрегистрация H1–H4 — с критериями и метриками;
@@ -121,7 +133,7 @@ for s in sever lira alba leo argus; do
     /var/lib/nemeq/epishu/$s/materialized/zikru-su/POLICY.md /var/lib/nemeq/epishu/$s/workspace/notes.md
 done
 # checkpoint
-python3 -c 'import json;d=json.load(open("/var/lib/nemeq/epishu/sever/checkpoints/sever.json"));print(d["commit_seq"],len(str(d["messages"])),len(str(d)))'
+python3 -c 'import json;d=json.load(open("/var/lib/nemeq/epishu/sever/checkpoints/sever.json"));print(d["commit_seq"],len(str(d["messages"])),len(str(d)),d["token_count"],len(str(d)))'
 # код memory tool: in-memory на turn
 grep -n "MemoryStore()" /opt/nemeq-p0/src/nemeq_harness/awilu_cli.py
 ```
@@ -133,7 +145,7 @@ grep -n "MemoryStore()" /opt/nemeq-p0/src/nemeq_harness/awilu_cli.py
 2. **Сон-консолидация:** после turn/дня — свёртка в карточки/инсайты с anchor/дедупликацией
    (перенос N-06 на авилу), плюс дневной буфер `now` (куда пишутся такты R-18 и откуда идёт сон).
 3. **Инструмент `memory`:** добавить `source` в ABI `remember` и фильтры `recall` (kind/scope);
-   связать с zikru-zi/su.
+   связать с zikru-zi/su (in-memory store живёт один turn — персистентность нужна на уровне zikru-воротов, не store).
 
 R-18 (такты) даёт журнал «своих пульсов» (`ts, kind, note`) — естественный вход для дневного буфера
 и сна; до п.1–2 записи тактов и памяти не переживают turn (кроме `notes.md` и журнала тактов).
@@ -142,3 +154,4 @@ R-18 (такты) даёт журнал «своих пульсов» (`ts, kind
 
 - **Автор документа:** Верста (куратор R-15), 30.12.2026.
 - **Запрос 1 ответа:** Веда — ревью документа и предрегистрации (приёмочный ответ).
+- **Ответ (30.12, Веда):** **ACCEPT, 0 блокеров**; 3 не-блокера (З1–З3) и рекомендация (З4) — внесены в этот же документ (метки gap-check + предрегистрация фикса §4а, `token_count` в §5, формулировка «in-memory на один turn», канонический путь zikru авилу).
