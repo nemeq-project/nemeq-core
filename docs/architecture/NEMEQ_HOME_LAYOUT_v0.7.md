@@ -744,7 +744,9 @@ rg -a --hidden --no-ignore -g '!.git' -n \
 
 ### 9.3 Health как инвариант, а не доступность
 
-`{instance, home_id, store_id, instance_id, rev, last_hash, fsck: clean, sandbox}`. До и после `restart`: `rev` не убывает, `last_hash` совпадает, идентификаторы те же.
+`{instance, home_id, store_id, instance_id, rev, last_hash, fsck: clean, store_state, read_only, sandbox}`. До и после `restart`: `rev` не убывает, `last_hash` совпадает, идентификаторы те же.
+
+**Health ≠ проверка целостности (N-32/#160).** `/healthz` не сканирует журнал и анкоры: это scan-free снимок `Store.health_status()`/`meta.json` (meta — только startup-fallback). `store_state` — `clean|read-only|unavailable`, `read_only` — fail-stop-флаг; `fsck` оставлен legacy-полем (fail-stop, НЕ результат `store_fsck.verify()`). Полная проверка — только явный `Store.fsck()` / `store_fsck.verify()`. `identity.json` кэшируется, `instance.toml` перечитывается на каждый запрос.
 
 **Мутант [M-9.3-a]:** подменить `instance_id` в `instance.toml` при живом сторе → health отдаёт non-200 с кодом 5 (а не просто «сервис лежит»).
 

@@ -4,6 +4,17 @@
 
 ### Added
 
+- **N-32 P0 (#160): лёгкий `/healthz` без полного скана.** `Store.health_status()` отдаёт
+  `rev`/`last_hash`/`fsck` из памяти; `apiserver/health.py` читает живой снимок Store или
+  только `meta.json` (startup-fallback), не вызывая `scan_store`/`store_fsck.verify`;
+  `/healthz` и стартовый `identity_snapshot` переведены на scan-free путь, полный fsck
+  остаётся `Store.fsck()`/`store_fsck.verify()`. Не-блокеры Веды: `store_state`
+  (`clean|read-only|unavailable`) + `read_only`, `fsck` помечен legacy (не проверка
+  целостности), `identity.json` кэшируется (instance.toml перечитывается), meta-путь
+  задокументирован как startup-only fallback, §9.3 обновлён. Тесты:
+  `tests/p0/test_health_light.py` + `tests/p0/test_healthz_http_light.py`,
+  вместе с существующими health-тестами 52 passed; full 1588 passed / 32 skipped,
+  2 baseline-падения multiprocessing на чистом `901522b`.
 - **G16-R6 (#322): admin surface + kill switch.** `egress/admin.py` (roles from JSON,
   `group.put`/`assign`/`unassign`/`policy.show`/`status`/`audit.list`/`kill_switch.on|off`,
   CLI `python3 -m egress.admin`, actor from OS uid), `egress/admin_uds.py` (UDS `/v1/admin/call`,

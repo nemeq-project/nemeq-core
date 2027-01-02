@@ -978,6 +978,34 @@ class Store:
     def read_only(self) -> bool:
         return self._read_only
 
+    def health_status(self) -> dict[str, Any]:
+        """Дешёвый снимок состояния из памяти; полный fsck не выполняет.
+
+        ``store_state`` — нормализованное состояние (``clean``/``read-only``/
+        ``unavailable``); ``read_only`` — флаг fail-stop. ``fsck`` оставлен
+        legacy-полем (``clean``/``dirty``/``unavailable``), это НЕ результат
+        проверки журнала/анкоров. Полный проход остаётся отдельно:
+        ``Store.fsck()`` / ``store_fsck.verify()``.
+        Стоимость вызова не зависит от размера store.
+        """
+        with self._lock:
+            read_only = bool(self._read_only)
+            status: dict[str, Any] = {
+                "rev": int(self._rev),
+                "last_hash": str(self._last_hash),
+                "fsck": "dirty" if read_only else "clean",
+                "store_state": "read-only" if read_only else "clean",
+                "read_only": read_only,
+                "sandbox": {},
+            }
+            if self._closed:
+                status["fsck"] = "unavailable"
+                status["store_state"] = "unavailable"
+                status["errors"] = ["store is closed"]
+            elif read_only and self._fail_reason:
+                status["errors"] = [self._fail_reason]
+            return status
+
     def close(self) -> None:
         if self._closed:
             return

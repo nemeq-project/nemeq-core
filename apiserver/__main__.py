@@ -9,6 +9,7 @@ from massaru.store import Store
 
 from apiserver.bff_auth import TokenStore
 from apiserver.handlers import Api
+from apiserver.health import store_status
 from apiserver.kalam import SessionLimitStore
 from apiserver.openapi import build_openapi
 from apiserver.server import serve
@@ -41,68 +42,27 @@ def resolve_store(args: argparse.Namespace) -> Path:
     return resolve_all(state_root=_STATE_ROOT).store
 
 
-def store_status(check_identity: bool = True) -> dict:
-    """Живое состояние стора для `/healthz` (§9.3).
-
-    `rev` и `last_hash` меняются при каждой записи, поэтому читаются НА
-    КАЖДЫЙ запрос — иначе они константы и «rev не убывает» непроверяемо.
-
-    Здесь же сверяется идентичность: `instance_id`/`store_id` из
-    `instance.toml` против метаданных стора (§6.1: авторитет — стор).
-    Проверка НЕ кэшируется на старте: подмена конфига при живом сторе обязана
-    давать код 5, и `rev`-запросы не должны её маскировать.
-    """
-    status: dict = {"rev": 0, "last_hash": "", "fsck": "clean", "sandbox": {}}
-    try:
-        from massaru import store_fsck
-        from massaru.layout import resolve_all
-
-        resolved = resolve_all(state_root=_STATE_ROOT)
-        if not resolved.store.is_dir():
-            # `verify()` на отсутствующем сторе возвращает ok=True/rev=0:
-            # «стора нет» было бы неотличимо от «стор пуст и здоров».
-            status["fsck"] = "missing"
-            status["errors"] = [f"store is missing: {resolved.store}"]
-            return status
-        report = store_fsck.verify(resolved.store)
-        status.update({
-            "rev": int(report.rev),
-            "last_hash": str(report.last_hash),
-            "fsck": "clean" if report.ok else "dirty",
-            "errors": list(report.errors),
-        })
-
-        if check_identity:
-            from massaru.instance import check_store_identity, load
-
-            info = load(resolved)
-            check = check_store_identity(resolved, info)
-            if check["mismatch"]:
-                status["identityMismatch"] = True
-                status["detail"] = check["detail"]
-    except Exception as exc:  # noqa: BLE001 - health не должен падать
-        status["fsck"] = "unavailable"
-        status["errors"] = [str(exc)]
-    return status
-
-
 def identity_snapshot() -> tuple[dict, dict]:
     """Снимок идентичности и состояния стора для `/healthz` (§9.3).
 
-    Значения читаются из РЕАЛЬНОГО стора через `store_fsck.verify()`:
-    `rev`, `last_hash` и `fsck` — это его фактические данные, а не константы.
-    Иначе требование «rev не убывает, last_hash совпадает» непроверяемо:
-    константы совпадают всегда.
-
-    `instance_id` сверяется с метаданными стора (§6.1: авторитет — стор).
-    Расхождение выставляет `identityMismatch`, и `/healthz` отдаёт код 5 —
-    «сервер лежит» и «identity разъехалась» обязаны различаться.
+    `rev`/`last_hash` читаются без полного скана: на старте — из `meta.json`
+    (его пишет уже открытый Store), а последующие `/healthz` получают живой
+    снимок из памяти Store. `instance_id` сверяется с метаданными стора
+    (§6.1: авторитет — стор); расхождение выставляет `identityMismatch`, и
+    `/healthz` отдаёт код 5 — «сервер лежит» и «identity разъехалась» обязаны
+    различаться.
 
     Отсутствие `instance.toml` — штатный режим «инстанса нет»: возвращается
     пустая identity, и health отвечает `status: no-instance`, а не `ok`.
+
+    Возвращаемый ``status`` — **стартовый fallback** (meta.json/no-Store путь)
+    для `/healthz`, если живой ``store_status_fn`` ещё не передан. Штатный
+    `/healthz` после старта использует ``Store.health_status()`` и не читает
+    meta.json.
     """
     identity: dict = {}
-    status: dict = {"rev": 0, "last_hash": "", "fsck": "clean", "sandbox": {}}
+    status: dict = {"rev": 0, "last_hash": "", "fsck": "clean",
+                    "store_state": "clean", "read_only": False, "sandbox": {}}
     try:
         from massaru.instance import check_store_identity, load
         from massaru.layout import resolve_all
@@ -116,7 +76,7 @@ def identity_snapshot() -> tuple[dict, dict]:
             "instance_id": info.instance_id,
         }
 
-        status.update(store_status())
+        status.update(store_status(check_identity=False, state_root=_STATE_ROOT))
 
         check = check_store_identity(resolved, info)
         if check["mismatch"]:
@@ -179,10 +139,21 @@ def main(argv: list[str] | None = None) -> int:
         if not bff_kalam_id:
             raise SystemExit("NEMEQ_BFF_KALAM_ID is required with NEMEQ_BFF_TOKENS")
         bff_auth = TokenStore.from_file(token_path)
+
+    identity_cache: dict = {}
+
+    def live_store_status() -> dict:
+        """Живой scan-free health из уже открытого Store (без verify/scan).
+
+        `identity.json` кэшируется; `instance.toml` перечитывается каждый раз.
+        """
+        return store_status(store=store, state_root=_STATE_ROOT,
+                            identity_cache=identity_cache)
+
     try:
         serve(api, host=args.host, port=args.port, openapi=build_openapi(),
               identity=identity, store_status=status,
-              store_status_fn=store_status,
+              store_status_fn=live_store_status,
               bff_auth=bff_auth, bff_kalam_id=bff_kalam_id)
     finally:
         store.close()
