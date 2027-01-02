@@ -7,6 +7,10 @@
 from __future__ import annotations
 
 import json
+import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -181,11 +185,13 @@ def test_r2_exact_origin_allowlist_not_sibling_host(tmp_path):
     f = _fetcher(tmp_path)
     with pytest.raises(FetchError) as ei:
         f.fetch(EP, "https://sub.example.com" + PATH, "GET", qatum="tok")
-    assert ei.value.code == "qatum_denied" or ei.value.code == "not_allowed"
+    # Строго origin-policy, не qatum/auth: sibling host запрещён именно здесь.
+    assert ei.value.code == "not_allowed"
     f2 = _fetcher(tmp_path, verifier=_OkVerifier())
     # при подменённом qatum-verifier (обход проверки подписи) — policy всё равно режет
-    with pytest.raises(FetchError):
+    with pytest.raises(FetchError) as ei2:
         f2.fetch(EP, "https://sub.example.com" + PATH, "GET", qatum="tok")
+    assert ei2.value.code == "not_allowed"
     assert _Conn.instances == []
 
 
@@ -361,34 +367,125 @@ def test_r6_unavailable_policy_store_fail_closed(tmp_path):
 # R7. Kill switch при остановленном шлюзе (durable, fail-closed)
 # =====================================================================
 
-def test_r7_kill_switch_survives_gateway_restart(tmp_path):
-    ks = KillSwitch(tmp_path / "kill_switch.json")
-    ks.enable("usr_admin", "redteam")
-    # «шлюз остановлен и поднят заново»: новый экземпляр читает durable-состояние
-    ks_restarted = KillSwitch(tmp_path / "kill_switch.json")
-    assert ks_restarted.is_enabled() is True
-    policy = _policy(tmp_path)
-    ledger = EgressLedger(tmp_path / "ledger.jsonl")
-    gate = EgressGate(policy, ledger)
-    calls = []
+def _gateway_script(tmp_path: Path) -> str:
+    return f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from pathlib import Path
+from egress.babu import BabuService
+from egress.babu_uds import serve_babu_uds
+from egress.killswitch import KillSwitch
+from egress.ledger import EgressGate, EgressLedger
+from egress.policy import PolicyStore
 
-    class _Fetcher:
-        def __init__(self):
-            self.calls = 0
+base = Path(sys.argv[1])
+sock = sys.argv[2]
+ks = KillSwitch(base / "kill_switch.json")
+ledger = EgressLedger(base / "ledger.jsonl")
+policy = PolicyStore(base / "policy.json")
+gate = EgressGate(policy, ledger)
 
-        def fetch_gated(self, *a, **k):
-            self.calls += 1
-            raise AssertionError("fetch_gated не должен вызываться при kill switch")
+class GuardFetcher:
+    def fetch_gated(self, *args, **kwargs):
+        (base / "FETCH_CALLED").write_text("called", encoding="utf-8")
+        raise AssertionError("fetch_gated must not be called")
+    def close(self):
+        pass
 
-    fetcher = _Fetcher()
-    babu = BabuService(fetcher, gate, _OkVerifier(), ledger,
-                       kill_switch=ks_restarted.is_enabled)
-    with pytest.raises(BabuError) as ei:
-        babu.handle(EP, ORIGIN + PATH, "GET", "tok")
-    assert ei.value.code == "kill_switch" and ei.value.http_status == 503
-    assert fetcher.calls == 0 and calls == []
-    rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
-    assert rows[-1]["decision"] == "deny" and rows[-1]["reason"] == "kill_switch"
+svc = BabuService(GuardFetcher(), gate, object(), ledger, kill_switch=ks.is_enabled)
+serve_babu_uds(svc, sock, mode=0o660)
+"""
+
+
+def _uds_http(path: str, target: str, body: bytes | None = None) -> tuple[int, dict]:
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(10)
+    client.connect(path)
+    headers = ["POST /v1/fetch HTTP/1.0", "Host: localhost", "Connection: close",
+               "Content-Type: application/json", f"Content-Length: {len(body or b'')}"]
+    client.sendall(("\r\n".join(headers) + "\r\n\r\n").encode() + (body or b""))
+    chunks = []
+    while True:
+        data = client.recv(4096)
+        if not data:
+            break
+        chunks.append(data)
+    client.close()
+    head, _, raw = b"".join(chunks).partition(b"\r\n\r\n")
+    return int(head.split(b" ")[1]), json.loads(raw or b"{}")
+
+
+def _start_gateway(tmp_path: Path):
+    sock = tmp_path / "babu.sock"
+    script = tmp_path / "gateway_process.py"
+    script.write_text(_gateway_script(tmp_path), encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, str(script), str(tmp_path), str(sock)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(f"gateway exited: {proc.stdout.read()}")
+        try:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(0.2)
+            client.connect(str(sock))
+            client.close()
+            return proc, sock
+        except OSError:
+            time.sleep(0.05)
+    proc.kill()
+    raise AssertionError("gateway did not open UDS")
+
+
+def _stop_gateway(proc, sock: Path) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    # Реальный service manager (systemd ExecStartPre) убирает stale-сокет.
+    try:
+        sock.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def test_r7_kill_switch_survives_real_gateway_stop_start(tmp_path):
+    ks_path = tmp_path / "kill_switch.json"
+    ledger_path = tmp_path / "ledger.jsonl"
+    _policy(tmp_path)
+    proc1, sock = _start_gateway(tmp_path)
+    try:
+        # Включаем kill switch, пока шлюз-процесс уже работает (durable-файл).
+        KillSwitch(ks_path).enable("usr_admin", "redteam")
+        assert KillSwitch(ks_path).is_enabled() is True
+        body = json.dumps({"epishu_id": EP, "url": ORIGIN + PATH,
+                           "method": "GET", "qatum": "tok"}).encode()
+        status, payload = _uds_http(str(sock), "/v1/fetch", body)
+        assert status == 503 and payload["code"] == "kill_switch"
+        assert not (tmp_path / "FETCH_CALLED").exists()
+        first_pid = proc1.pid
+    finally:
+        _stop_gateway(proc1, sock)
+
+    # Реальный stop/start: новый процесс читает durable kill_switch.
+    assert KillSwitch(ks_path).is_enabled() is True
+    proc2, sock2 = _start_gateway(tmp_path)
+    try:
+        assert proc2.pid != first_pid
+        status2, payload2 = _uds_http(str(sock2), "/v1/fetch", body)
+        assert status2 == 503 and payload2["code"] == "kill_switch"
+        assert not (tmp_path / "FETCH_CALLED").exists()
+    finally:
+        _stop_gateway(proc2, sock2)
+
+    rows = [json.loads(x) for x in ledger_path.read_text().splitlines()]
+    assert len(rows) >= 2
+    assert all(r["decision"] == "deny" and r["reason"] == "kill_switch"
+               for r in rows[-2:])
+    # kill_switch не сбросился рестартом
+    assert KillSwitch(ks_path).is_enabled() is True
 
 
 def test_r7_corrupt_kill_switch_state_fail_closed(tmp_path):
