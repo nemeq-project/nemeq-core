@@ -151,3 +151,69 @@ def test_real_store_health_status_and_thirty_live_calls_without_scan(
             assert status["last_hash"]
     finally:
         store.close()
+
+
+def test_store_state_and_read_only_are_exposed():
+    fake = FakeStore({"rev": 3, "last_hash": "sha256:x", "fsck": "dirty",
+                      "store_state": "read-only", "read_only": True,
+                      "sandbox": {}})
+    status = store_status(store=fake, check_identity=False)
+    assert status["store_state"] == "read-only"
+    assert status["read_only"] is True
+    assert status["fsck"] == "dirty"
+
+
+def test_meta_path_missing_store_is_unavailable_not_clean(tmp_path, monkeypatch):
+    _patch_no_scan(monkeypatch)
+    absent = tmp_path / "absent"
+    monkeypatch.setattr("massaru.layout.resolve_all",
+                        lambda *a, **kw: SimpleNamespace(store=absent))
+    status = store_status(check_identity=False)
+    assert status["store_state"] == "unavailable"
+    assert status["read_only"] is False
+    assert status["fsck"] == "missing"
+
+
+def test_identity_json_is_cached_instance_toml_reread_each_time(tmp_path, monkeypatch):
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    monkeypatch.setattr("massaru.layout.resolve_all",
+                        lambda *a, **kw: SimpleNamespace(store=store_dir))
+    monkeypatch.setattr("massaru.instance.store_identity_path",
+                        lambda resolved: store_dir / "identity.json")
+    calls = {"read": 0, "load": 0, "check": 0}
+    def fake_read(resolved):
+        calls["read"] += 1
+        return {"instance_id": "i1", "store_id": "s1"}
+    def fake_load(resolved):
+        calls["load"] += 1
+        return SimpleNamespace(instance_id="i1", store_id="s1")
+    def fake_check(resolved, info, *, stored=None):
+        calls["check"] += 1
+        assert stored == {"instance_id": "i1", "store_id": "s1"}
+        return {"mismatch": False, "detail": ""}
+    monkeypatch.setattr("massaru.instance.read_store_identity", fake_read)
+    monkeypatch.setattr("massaru.instance.load", fake_load)
+    monkeypatch.setattr("massaru.instance.check_store_identity", fake_check)
+    fake = FakeStore()
+    cache = {}
+    first = store_status(store=fake, identity_cache=cache)
+    second = store_status(store=fake, identity_cache=cache)
+    assert "identityMismatch" not in first and "identityMismatch" not in second
+    assert calls == {"read": 1, "load": 2, "check": 2}
+
+
+def test_real_store_health_status_reports_read_only_and_closed(tmp_path):
+    store = Store(tmp_path / "store")
+    try:
+        store._read_only = True  # fail-stop state (public flag is read-only)
+        status = store.health_status()
+        assert status["store_state"] == "read-only"
+        assert status["read_only"] is True
+        assert status["fsck"] == "dirty"
+    finally:
+        store.close()
+    closed = store.health_status()
+    assert closed["store_state"] == "unavailable"
+    assert closed["fsck"] == "unavailable"
+    assert closed["read_only"] is True

@@ -88,7 +88,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     status = self.server.store_status_fn()
                 except Exception as exc:  # noqa: BLE001 - health не падает
-                    status = {"fsck": "unavailable", "errors": [str(exc)]}
+                    status = {"fsck": "unavailable", "store_state": "unavailable",
+                              "read_only": False, "errors": [str(exc)]}
             code, payload = health_payload(self.server.identity, status)
             return self._send_json(code, payload)
         if path == "/openapi.json":
@@ -181,7 +182,9 @@ def health_payload(identity: dict | None, store_status: dict | None) -> tuple[in
     """`/healthz` как ИНВАРИАНТ, а не проверка доступности (§9.3).
 
     Возвращает `{instance, home_id, store_id, instance_id, rev, last_hash,
-    fsck, sandbox}` из памяти живого процесса. Идентификаторы читаются при
+    fsck, store_state, read_only, sandbox}` из памяти живого процесса.
+    ``fsck`` — legacy-поле fail-stop, НЕ результат проверки журнала; истинное
+    состояние — ``store_state`` (clean/read-only/unavailable). Идентификаторы читаются при
     старте (§6.1), а не на каждый запрос: подмена `instance.toml` на диске
     отражается на СЛЕДУЮЩЕМ старте, и это нормативное поведение.
 
@@ -221,8 +224,13 @@ def health_payload(identity: dict | None, store_status: dict | None) -> tuple[in
         }
 
     fsck = store_status.get("fsck", "clean")
+    store_state = store_status.get("store_state")
+    if store_state is None:
+        store_state = ("clean" if fsck == "clean"
+                       else "read-only" if fsck == "dirty" else "unavailable")
+    read_only = bool(store_status.get("read_only", store_state == "read-only"))
     payload = {
-        "status": "ok" if fsck == "clean" else "degraded",
+        "status": "ok" if store_state == "clean" and fsck == "clean" else "degraded",
         "instance": identity["instance"],
         "home_id": identity["home_id"],
         "store_id": identity["store_id"],
@@ -230,6 +238,8 @@ def health_payload(identity: dict | None, store_status: dict | None) -> tuple[in
         "rev": int(store_status.get("rev", 0)),
         "last_hash": store_status.get("last_hash", ""),
         "fsck": fsck,
+        "store_state": store_state,
+        "read_only": read_only,
         "sandbox": store_status.get("sandbox", {}),
     }
     return (200 if payload["status"] == "ok" else 503), payload

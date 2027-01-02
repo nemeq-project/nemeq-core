@@ -323,14 +323,18 @@ def read_store_identity(resolved: Resolved) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def check_store_identity(resolved: Resolved, info: "InstanceInfo") -> dict:
+def check_store_identity(resolved: Resolved, info: "InstanceInfo", *,
+                         stored: dict | None = None) -> dict:
     """Сверить `instance.toml` с метаданными стора (§6.1, §9.3).
 
     Возвращает `{"mismatch": bool, "detail": str}`. Стор — авторитет: если
     `instance_id` в конфиге не совпадает с записанным в стор, живой стор
     принадлежит ДРУГОМУ инстансу, и `/healthz` обязан отдать код 5, а не 200.
+    ``stored`` позволяет health-слою кэшировать `identity.json`, не читая
+    его на каждый запрос; `instance.toml` при этом всё равно читается заново.
     """
-    stored = read_store_identity(resolved)
+    if stored is None:
+        stored = read_store_identity(resolved)
     if not stored:
         # Метаданных ещё нет (стор создан до этой проверки) — сверять нечего.
         return {"mismatch": False, "detail": "store identity metadata absent"}

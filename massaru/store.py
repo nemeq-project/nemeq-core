@@ -979,24 +979,30 @@ class Store:
         return self._read_only
 
     def health_status(self) -> dict[str, Any]:
-        """Дешёвый снимок здоровья из памяти; полный fsck не выполняет.
+        """Дешёвый снимок состояния из памяти; полный fsck не выполняет.
 
-        `rev`/`last_hash` обновляются после каждого commit, `fsck` — по
-        startup-скану и fail-stop состоянию. Полный проход по журналу и
-        анкорам остаётся отдельно: ``Store.fsck()`` / ``store_fsck.verify()``.
+        ``store_state`` — нормализованное состояние (``clean``/``read-only``/
+        ``unavailable``); ``read_only`` — флаг fail-stop. ``fsck`` оставлен
+        legacy-полем (``clean``/``dirty``/``unavailable``), это НЕ результат
+        проверки журнала/анкоров. Полный проход остаётся отдельно:
+        ``Store.fsck()`` / ``store_fsck.verify()``.
         Стоимость вызова не зависит от размера store.
         """
         with self._lock:
+            read_only = bool(self._read_only)
             status: dict[str, Any] = {
                 "rev": int(self._rev),
                 "last_hash": str(self._last_hash),
-                "fsck": "dirty" if self._read_only else "clean",
+                "fsck": "dirty" if read_only else "clean",
+                "store_state": "read-only" if read_only else "clean",
+                "read_only": read_only,
                 "sandbox": {},
             }
             if self._closed:
                 status["fsck"] = "unavailable"
+                status["store_state"] = "unavailable"
                 status["errors"] = ["store is closed"]
-            elif self._read_only and self._fail_reason:
+            elif read_only and self._fail_reason:
                 status["errors"] = [self._fail_reason]
             return status
 

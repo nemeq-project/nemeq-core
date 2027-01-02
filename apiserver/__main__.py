@@ -54,9 +54,15 @@ def identity_snapshot() -> tuple[dict, dict]:
 
     Отсутствие `instance.toml` — штатный режим «инстанса нет»: возвращается
     пустая identity, и health отвечает `status: no-instance`, а не `ok`.
+
+    Возвращаемый ``status`` — **стартовый fallback** (meta.json/no-Store путь)
+    для `/healthz`, если живой ``store_status_fn`` ещё не передан. Штатный
+    `/healthz` после старта использует ``Store.health_status()`` и не читает
+    meta.json.
     """
     identity: dict = {}
-    status: dict = {"rev": 0, "last_hash": "", "fsck": "clean", "sandbox": {}}
+    status: dict = {"rev": 0, "last_hash": "", "fsck": "clean",
+                    "store_state": "clean", "read_only": False, "sandbox": {}}
     try:
         from massaru.instance import check_store_identity, load
         from massaru.layout import resolve_all
@@ -134,9 +140,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("NEMEQ_BFF_KALAM_ID is required with NEMEQ_BFF_TOKENS")
         bff_auth = TokenStore.from_file(token_path)
 
+    identity_cache: dict = {}
+
     def live_store_status() -> dict:
-        """Живой scan-free health из уже открытого Store (без verify/scan)."""
-        return store_status(store=store, state_root=_STATE_ROOT)
+        """Живой scan-free health из уже открытого Store (без verify/scan).
+
+        `identity.json` кэшируется; `instance.toml` перечитывается каждый раз.
+        """
+        return store_status(store=store, state_root=_STATE_ROOT,
+                            identity_cache=identity_cache)
 
     try:
         serve(api, host=args.host, port=args.port, openapi=build_openapi(),
