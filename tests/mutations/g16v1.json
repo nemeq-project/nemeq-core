@@ -40,5 +40,12 @@
     "old": "        with self._lock:\n            try:\n                self.audit_path.parent.mkdir(parents=True, exist_ok=True)",
     "new": "        with self._lock:\n            try:\n                return\n                self.audit_path.parent.mkdir(parents=True, exist_ok=True)",
     "test": "tests/egress/test_redteam_g16v1.py::test_r8_secret_in_path_not_leaked_to_journals"
+  },
+  {
+    "name": "G16V1-M7_sibling_host_allowed",
+    "file": "egress/policy.py",
+    "old": "            if rule[\"host\"] == host and method.upper() in rule[\"methods\"]:",
+    "new": "            if (rule[\"host\"] == host or host.endswith(\".\" + rule[\"host\"])) and method.upper() in rule[\"methods\"]:",
+    "test": "tests/egress/test_redteam_g16v1.py::test_r2_exact_origin_allowlist_not_sibling_host"
   }
 ]
