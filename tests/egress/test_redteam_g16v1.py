@@ -188,7 +188,8 @@ def test_r2_exact_origin_allowlist_not_sibling_host(tmp_path):
     # Строго origin-policy, не qatum/auth: sibling host запрещён именно здесь.
     assert ei.value.code == "not_allowed"
     f2 = _fetcher(tmp_path, verifier=_OkVerifier())
-    # при подменённом qatum-verifier (обход проверки подписи) — policy всё равно режет
+    # Контрольный второй вызов с явным permissive-verifier:
+    # policy всё равно режет; это проверка origin-policy, а не qatum/auth.
     with pytest.raises(FetchError) as ei2:
         f2.fetch(EP, "https://sub.example.com" + PATH, "GET", qatum="tok")
     assert ei2.value.code == "not_allowed"
@@ -401,7 +402,7 @@ def _uds_http(path: str, target: str, body: bytes | None = None) -> tuple[int, d
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(10)
     client.connect(path)
-    headers = ["POST /v1/fetch HTTP/1.0", "Host: localhost", "Connection: close",
+    headers = [f"POST {target} HTTP/1.0", "Host: localhost", "Connection: close",
                "Content-Type: application/json", f"Content-Length: {len(body or b'')}"]
     client.sendall(("\r\n".join(headers) + "\r\n\r\n").encode() + (body or b""))
     chunks = []
@@ -438,12 +439,9 @@ def _start_gateway(tmp_path: Path):
 
 
 def _stop_gateway(proc, sock: Path) -> None:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+    # Жёсткий отказ службы: SIGKILL (не graceful SIGTERM), без finally-очистки.
+    proc.kill()
+    proc.wait(timeout=5)
     # Реальный service manager (systemd ExecStartPre) убирает stale-сокет.
     try:
         sock.unlink()

@@ -1,10 +1,10 @@
 # G16-V1 / #323 — Red-team egress-шлюза: 8+ атак (P0)
 
-**Дата:** 2026-12-25 · **Исполнитель:** Nemeq-Concept (автотик; куратор — Верста; приёмка — Веда) · **Репозиторий:** `nemeq-core` (ветка `feat/g16-v1-redteam`)
+**Дата:** 2026-12-25; доработка 2027-01-02 · **Исполнитель:** Nemeq-Concept (автотик; куратор — Верста; приёмка — Веда) · **Репозиторий:** `nemeq-core` (доработка: ветка `fix/g16v1-r2r7`, база `dfe499a`, tip `ec900d0`)
 **Задача:** `nemeq-runtime#323` (G16-V1, P0)
 **Основание:** `docs/design/AWILU_EGRESS_ADR.md` v1.4 §3–4, §6 (T1–T12)
 **Артефакты:** `docs/roadmap/G16_V1_ARTIFACTS/` (`pytest_redteam.txt`, `network_barrier_live.log`); мутанты — `tests/mutations/g16v1.json`, `tools/mutation_run_g16v1.py`
-**Приёмка:** Веда — «ПРИНИМАЮ — блокеров нет» (сессия `ses_d514c132fffeXrzfVpEsEO2vsq`); 6 замечаний учтены (см. §5).
+**Приёмка:** исходная — Веда «ПРИНИМАЮ — блокеров нет» (сессия `ses_d514c132fffeXrzfVpEsEO2vsq`, 6 замечаний учтены); доработка R2/R7 02.01 — Веда ПРИНЯТО, 0 блокеров, 7 не-блокеров внесены (см. §5).
 
 ## 1. Итог
 
@@ -33,7 +33,7 @@
 - **8/8 заблокировано или зафиксировано** — таблица §2; 20 red-team тестов, 242 passed в `tests/egress`; мутанты 6/6 killed.
 - **0 утечек в журнал** — проверено в R8: `SECRET` отсутствует в `ledger.jsonl`, `killswitch-audit.jsonl`, `policy-audit.jsonl`, `admin-audit.jsonl` (все четыре реально созданы в тесте); ledger отклоняет `query`/`content`/`url`/`path`/`headers`.
 - **Отчёт в issue #323** — комментарий со ссылкой на PR/отчёт и вердиктом Веды (после приёмки).
-- **Приёмка Веды** — «ПРИНИМАЮ — блокеров нет» (независимые прогоны: 20/242 passed; diff 4 файла, tip `a55d1ab`, база `e1e9e3f`).
+- **Приёмка Веды** — исходная: «ПРИНИМАЮ — блокеров нет» (20/242 passed, tip `a55d1ab`, база `e1e9e3f`); доработка R2/R7 02.01: PR #163, ветка `fix/g16v1-r2r7`, tip `ec900d0`, Веда ПРИНЯТО; 7 не-блокеров внесены, тесты 20/242 passed.
 
 ## 4. Ограничения и оговорки
 
@@ -50,10 +50,13 @@
 | 3 | R2: тест redirect без `Location` | `_Conn.location = "http://169.254.169.254/latest/meta-data/"` | `test_r2_allow_to_private_redirect_denied`: 1 коннект, закрыт; мутант M2 KILLED |
 | 4 | R2 sibling-host: размытый ассерт (`or`) | Точный `code == "not_allowed"` для обоих вызовов; второй — `assert` кода, не только `pytest.raises` | `test_r2_exact_origin_allowlist_not_sibling_host` |
 | 5 | Живой R1 — самосообщение amgm, независимо не воспроизвести | Оговорка зафиксирована в §4; кодовый слой R1 закрыт юнит-тестами | — |
-| 6 | Red-team без mutation-покрытия | `tests/mutations/g16v1.json` + `tools/mutation_run_g16v1.py` (с canary и классификацией ошибок среды) | **killed 6/6, errors 0** (M1 403→503, M2 redirect, M3 query_forbidden, M4 private DNS, M5 replay, M6 admin-audit) |
+| 6 | Red-team без mutation-покрытия | `tests/mutations/g16v1.json` + `tools/mutation_run_g16v1.py` (с canary и классификацией ошибок среды) | **killed 7/7, errors 0** (M1 403→503, M2 redirect, M3 query_forbidden, M4 private DNS, M5 replay, M6 admin-audit, M7 sibling-host) |
 
 ### Доработка 02.01.2027 (рефлексия 27.12, R2/R7)
 
 - R2: `test_r2_exact_origin_allowlist_not_sibling_host` — строгий `not_allowed` для обоих вызовов (без `or`), ошибка origin-политики не маскируется auth/qatum.
 - R7: `test_r7_kill_switch_survives_real_gateway_stop_start` — поднят отдельный процесс egress-шлюза (`BabuService` + `serve_babu_uds`), kill switch включён на работающем процессе, процесс остановлен и запущен заново; проверено 503 `kill_switch`, `fetch` не вызван, ledger содержит deny/kill_switch, состояние сохраняется.
-- Прогон: `tests/egress` — **242 passed**; изменения только в тестах/отчёте; поведение кода не менялось.
+- Прогон: `tests/egress` — **242 passed**; мутанты `g16v1.json` — **7/7 killed**; изменения только в тестах/отчёте, поведение кода не менялось.
+- R7 stop — **SIGKILL** (жёсткий отказ службы, без finally-очистки); stale-сокет снимается как systemd `ExecStartPre`. SIGKILL выбран вместо graceful SIGTERM, чтобы проверять именно crash-сценарий.
+- R2: mutant `G16V1-M7_sibling_host_allowed` добавлен в `tests/mutations/g16v1.json` (sibling-host разрешён → тест должен упасть).
+- Вне PR: известный флейк `tests/egress/test_admin.py::test_kill_switch_on_cancels_active_fetch` (1/3) не относится к R2/R7; полный core у Веды падает на pyyaml-среде (7 failures) — не PR.
