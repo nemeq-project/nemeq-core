@@ -978,6 +978,28 @@ class Store:
     def read_only(self) -> bool:
         return self._read_only
 
+    def health_status(self) -> dict[str, Any]:
+        """Дешёвый снимок здоровья из памяти; полный fsck не выполняет.
+
+        `rev`/`last_hash` обновляются после каждого commit, `fsck` — по
+        startup-скану и fail-stop состоянию. Полный проход по журналу и
+        анкорам остаётся отдельно: ``Store.fsck()`` / ``store_fsck.verify()``.
+        Стоимость вызова не зависит от размера store.
+        """
+        with self._lock:
+            status: dict[str, Any] = {
+                "rev": int(self._rev),
+                "last_hash": str(self._last_hash),
+                "fsck": "dirty" if self._read_only else "clean",
+                "sandbox": {},
+            }
+            if self._closed:
+                status["fsck"] = "unavailable"
+                status["errors"] = ["store is closed"]
+            elif self._read_only and self._fail_reason:
+                status["errors"] = [self._fail_reason]
+            return status
+
     def close(self) -> None:
         if self._closed:
             return

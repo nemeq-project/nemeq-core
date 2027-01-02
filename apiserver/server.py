@@ -257,9 +257,10 @@ def make_server(api: Api, host: str = "127.0.0.1", port: int | None = None,
                 bff_kalam_id: str = "") -> Server:
     """Создать сервер; port=None -> DEFAULT_PORT, port=0 -> эфемерный порт.
 
-    `identity`/`store_status` — снимок идентичности и состояния стора,
-    снятый при СТАРТЕ по протоколу «лок → чтение → решение» (§6.1). `/healthz`
-    отдаёт его как инвариант (§9.3) и не перечитывает файлы на каждый запрос.
+    `identity` — снимок идентичности при СТАРТЕ по протоколу «лок → чтение →
+    решение» (§6.1); `store_status_fn` — живой scan-free снимок открытого
+    Store на каждый запрос. `/healthz` не запускает полный fsck: он остаётся
+    в `Store.fsck()` / `store_fsck.verify()`.
     """
     p = DEFAULT_PORT if port is None else port
     srv = Server((host, p), Handler)

@@ -163,8 +163,8 @@ def live_server(tmp_path, instance="alpha"):
             os.environ["NEMEQ_INSTANCE"] = old_inst
 
     api = Api(store, lambda: None)
-    # store_status_fn — живой читатель: rev/last_hash читаются на каждый
-    # запрос, иначе они остаются снимком старта (БЛОКЕР 1).
+    # store_status_fn — живой читатель: rev/last_hash читаются из открытого
+    # Store на каждый запрос (scan-free), иначе они остаются снимком старта.
     from apiserver.__main__ import store_status as live_status
 
     def reader():
@@ -172,7 +172,7 @@ def live_server(tmp_path, instance="alpha"):
         os.environ["NEMEQ_HOME"] = str(r.home)
         os.environ["NEMEQ_INSTANCE"] = instance
         try:
-            return live_status()
+            return live_status(store=store)
         finally:
             if old_h is None:
                 os.environ.pop("NEMEQ_HOME", None)
